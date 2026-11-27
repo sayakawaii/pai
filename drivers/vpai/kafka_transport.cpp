@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <unistd.h>
+
+#include <chrono>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <librdkafka/rdkafkacpp.h>
+
+#include "codec.h"
+#include "transport.h"
+
+namespace vpai {
+namespace {
+
+std::string opt(const Options& o, const std::string& k, const std::string& dflt) {
+    auto it = o.find(k);
+    return it == o.end() ? dflt : it->second;
+}
+
+class KafkaTransport final : public Transport {
+public:
+    bool init(const Options& opts, std::string& error) {
+        brokers_ = opt(opts, "brokers", "localhost:9092");
+        const int wait_s = std::stoi(opt(opts, "topic_wait_s", "30"));
+
+        std::unique_ptr<RdKafka::Conf> pc(RdKafka::Conf::create(RdKafka::Conf::CONF_GLOBAL));
+        if (pc->set("bootstrap.servers", brokers_, error) != RdKafka::Conf::CONF_OK) return false;
+        pc->set("linger.ms", "2", error);
+        pc->set("queue.buffering.max.messages", "1000000", error);
+        producer_.reset(RdKafka::Producer::create(pc.get(), error));
+        if (!producer_) return false;
+
+        std::unique_ptr<RdKafka::Conf> cc(RdKafka::Conf::create(RdKafka::Conf::CONF_GLOBAL));
+        cc->set("bootstrap.servers", brokers_, error);
+        cc->set("group.id", "vpai-" + opt(opts, "olt_id", "olt-1") + "-" + std::to_string(getpid()), error);
+        cc->set("enable.auto.commit", "false", error);
+        cc->set("enable.partition.eof", "false", error);
+        consumer_.reset(RdKafka::KafkaConsumer::create(cc.get(), error));
+        if (!consumer_) return false;
+
+        // Assign every partition at the log end instead of joining a group:
+        // no rebalance delay and no replay of stale history.
+        std::vector<RdKafka::TopicPartition*> parts;
+        for (const auto& t : {topic::kPloamUs, topic::kOmciUs, topic::kDbaSr, topic::kCommands}) {
+            int count = 0;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(wait_s);
+            while (count == 0) {
+                count = partition_count(t);
+                if (count > 0) break;
+                if (std::chrono::steady_clock::now() > deadline) {
+                    error = "topic " + t + " not found on " + brokers_;
+                    return false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            }
+            for (int p = 0; p < count; ++p)
+                parts.push_back(RdKafka::TopicPartition::create(t, p, RdKafka::Topic::OFFSET_END));
+        }
+        const auto rc = consumer_->assign(parts);
+        RdKafka::TopicPartition::destroy(parts);
+        if (rc != RdKafka::ERR_NO_ERROR) {
+            error = "assign failed: " + RdKafka::err2str(rc);
+            return false;
+        }
+        return true;
+    }
+
+    ~KafkaTransport() override {
+        if (consumer_) consumer_->close();
+        if (producer_) producer_->flush(2000);
+    }
+
+    void send(const std::string& t, const std::string& key, const std::string& value) override {
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            const auto rc = producer_->produce(t, RdKafka::Topic::PARTITION_UA, RdKafka::Producer::RK_MSG_COPY,
+                                               const_cast<char*>(value.data()), value.size(), key.data(),
+                                               key.size(), 0, nullptr);
+            if (rc != RdKafka::ERR__QUEUE_FULL) return;
+            producer_->poll(10);
+        }
+    }
+
+    void poll(int timeout_ms, std::vector<Message>& out) override {
+        producer_->poll(0);
+        int wait = timeout_ms;
+        for (int i = 0; i < 4096; ++i) {
+            std::unique_ptr<RdKafka::Message> m(consumer_->consume(wait));
+            wait = 0;
+            if (!m || m->err() == RdKafka::ERR__TIMED_OUT) break;
+            if (m->err() != RdKafka::ERR_NO_ERROR) continue;
+            Message msg;
+            msg.topic = m->topic_name();
+            if (m->key()) msg.key = *m->key();
+            msg.value.assign(static_cast<const char*>(m->payload()), m->len());
+            out.push_back(std::move(msg));
+        }
+    }
+
+    std::string describe() const override { return "kafka://" + brokers_; }
+
+private:
+    int partition_count(const std::string& t) {
+        std::unique_ptr<RdKafka::Topic> topic(RdKafka::Topic::create(producer_.get(), t, nullptr, err_));
+        RdKafka::Metadata* md = nullptr;
+        if (producer_->metadata(false, topic.get(), &md, 5000) != RdKafka::ERR_NO_ERROR || !md) return 0;
+        int count = 0;
+        for (const auto* tm : *md->topics())
+            if (tm->topic() == t && tm->err() == RdKafka::ERR_NO_ERROR)
+                count = static_cast<int>(tm->partitions()->size());
+        delete md;
+        return count;
+    }
+
+    std::string brokers_;
+    std::string err_;
+    std::unique_ptr<RdKafka::Producer> producer_;
+    std::unique_ptr<RdKafka::KafkaConsumer> consumer_;
+};
+
+}  // namespace
+
+std::unique_ptr<Transport> make_kafka_transport(const Options& opts, std::string& error) {
+    auto t = std::make_unique<KafkaTransport>();
+    if (!t->init(opts, error)) return nullptr;
+    return t;
+}
+
+}  // namespace vpai

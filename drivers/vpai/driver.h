@@ -1,0 +1,221 @@
+// vpai - virtual PON chip implementing the PAI southbound ABI.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Deliberately written in C++17 to show that a driver only needs the C header.
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include <pai/drv/pai_drv.h>
+
+#include "codec.h"
+#include "transport.h"
+
+namespace vpai {
+
+using Clock = std::chrono::steady_clock;
+
+enum class Step { Idle, WaitAssignAck, WaitRegistration, WaitRangingAck, Active };
+
+struct PonObj {
+    pai_object_id_t oid = 0;
+    std::uint32_t index = 0;
+    pai_pon_tech_t tech = PAI_PON_TECH_XGSPON;
+    bool admin = false;
+    pai_oper_status_t oper = PAI_OPER_STATUS_DOWN;
+    pai_auth_mode_t auth = PAI_AUTH_MODE_SERIAL_NUMBER;
+    bool encryption = false;
+    std::uint32_t key_rotate_sec = 0;
+    std::uint32_t keepalive_ms = 2000;
+    std::uint32_t los_threshold = 3;
+    std::uint8_t seq = 0;
+    std::uint64_t dba_cycle = 0;
+    Clock::time_point next_beacon{};
+    Clock::time_point next_dba{};
+    Clock::time_point next_key_rotate{};
+    std::map<Sn, pai_object_id_t> by_sn;
+    std::map<std::uint16_t, pai_object_id_t> by_id;
+    std::map<std::uint16_t, pai_object_id_t> alloc_ids;
+    std::map<std::uint16_t, pai_object_id_t> gem_ids;
+    std::map<Sn, Clock::time_point> last_seen;
+    std::map<Sn, Clock::time_point> discovered_at;
+    std::array<std::uint64_t, 6> stats{};
+};
+
+struct OnuObj {
+    pai_object_id_t oid = 0;
+    pai_object_id_t pon = 0;
+    Sn sn{};
+    std::uint16_t id = 0;
+    std::string password;
+    bool admin = false;
+    pai_onu_state_t state = PAI_ONU_STATE_O1;
+    Step step = Step::Idle;
+    Clock::time_point deadline{};
+    int retries = 0;
+    Clock::time_point last_rx{};
+    Clock::time_point last_probe{};
+    Clock::time_point next_probe{};
+    std::uint32_t missed = 0;
+    std::uint32_t eqd = 0;
+    std::uint32_t power_mw = 0;
+    pai_activation_fail_t last_fail = PAI_ACTIVATION_FAIL_NONE;
+    bool auth_blocked = false;
+    std::uint32_t alarms = 0;  // bit per pai_onu_alarm_t
+    std::uint8_t key_index = 0;
+    std::uint8_t key_seq = 0;
+    std::vector<pai_object_id_t> tconts;
+    std::array<std::uint64_t, 6> stats{};
+};
+
+struct TcontObj {
+    pai_object_id_t oid = 0;
+    pai_object_id_t onu = 0;
+    std::uint16_t alloc = 0;
+    pai_object_id_t profile = 0;
+    pai_tcont_state_t state = PAI_TCONT_STATE_PENDING;
+    bool ack_pending = false;
+    std::uint8_t ack_seq = 0;
+    Clock::time_point deadline{};
+    int retries = 0;
+    std::uint64_t pending_bytes = 0;
+    std::uint64_t granted_total = 0;
+    std::uint64_t reported_total = 0;
+    std::vector<pai_object_id_t> gems;
+};
+
+struct GemObj {
+    pai_object_id_t oid = 0;
+    pai_object_id_t tcont = 0;
+    std::uint16_t gem_id = 0;
+    pai_gem_direction_t direction = PAI_GEM_DIRECTION_BIDIRECTIONAL;
+    bool encrypted = false;
+};
+
+struct ProfileObj {
+    pai_object_id_t oid = 0;
+    std::uint64_t fixed = 0;
+    std::uint64_t assured = 0;
+    std::uint64_t max = 0;
+    pai_dba_additional_t additional = PAI_DBA_ADDITIONAL_BEST_EFFORT;
+    std::uint32_t users = 0;
+};
+
+struct TrxObj {
+    pai_object_id_t oid = 0;
+    pai_object_id_t pon = 0;
+};
+
+struct Settings {
+    std::string olt_id = "olt-1";
+    std::uint32_t max_pon_ports = 16;
+    int dba_cycle_ms = 500;
+    int beacon_ms = 1000;
+    int step_timeout_ms = 1000;
+    int step_retries = 3;
+    int discovery_holdoff_ms = 5000;
+};
+
+class Driver {
+public:
+    Driver() = default;
+    ~Driver();
+
+    pai_status_t init(const pai_drv_init_t* init, pai_object_id_t* olt);
+    void stop();
+
+    pai_status_t create(pai_object_type_t type, pai_object_id_t parent, std::uint32_t count,
+                        const pai_attribute_t* attrs, pai_object_id_t* oid);
+    pai_status_t remove(pai_object_id_t oid);
+    pai_status_t set(pai_object_id_t oid, const pai_attribute_t* attr);
+    pai_status_t get(pai_object_id_t oid, std::uint32_t count, pai_attribute_t* attrs);
+    pai_status_t stats(pai_object_id_t oid, std::uint32_t count, const pai_stat_id_t* ids,
+                       std::uint64_t* out);
+    pai_object_type_t type_of(pai_object_id_t oid) const;
+    pai_status_t capability(pai_object_type_t type, pai_attr_id_t attr, pai_attr_capability_t* cap);
+    pai_status_t omci_send(pai_object_id_t onu, const std::uint8_t* data, std::uint32_t len);
+
+    // Must be called without holding mu_.
+    void flush();
+
+private:
+    struct Pending {
+        pai_notification_t n{};
+        std::string payload;
+    };
+
+    pai_object_id_t make_oid(pai_object_type_t type) { return (std::uint64_t{type} << 48) | ++next_oid_; }
+
+    pai_status_t create_pon(std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
+    pai_status_t create_onu(PonObj& pon, std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
+    pai_status_t create_tcont(OnuObj& onu, std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
+    pai_status_t create_gem(TcontObj& t, std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
+    pai_status_t create_profile(std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
+    pai_status_t get_one(pai_object_id_t oid, pai_attribute_t& a);
+    pai_status_t set_pon(PonObj& pon, const pai_attribute_t& a);
+    pai_status_t set_onu(OnuObj& onu, const pai_attribute_t& a);
+
+    void worker();
+    void handle(const Message& m, Clock::time_point now);
+    void on_ploam(const PloamFrame& f, Clock::time_point now);
+    void on_serial_number(PonObj& pon, const PloamFrame& f, Clock::time_point now);
+    void on_ack(PonObj& pon, OnuObj& onu, const PloamFrame& f, Clock::time_point now);
+    void on_registration(PonObj& pon, OnuObj& onu, const PloamFrame& f, Clock::time_point now);
+    void on_omci(const std::string& text, Clock::time_point now);
+    void on_sr(const std::string& text, Clock::time_point now);
+    void on_command(const std::string& text);
+    void timers(Clock::time_point now);
+    void run_dba(PonObj& pon, Clock::time_point now);
+
+    void start_activation(PonObj& pon, OnuObj& onu, Clock::time_point now);
+    void send_step(PonObj& pon, OnuObj& onu, Clock::time_point now);
+    void activation_failed(PonObj& pon, OnuObj& onu, pai_activation_fail_t why);
+    void become_active(PonObj& pon, OnuObj& onu, Clock::time_point now);
+    void lose_onu(PonObj& pon, OnuObj& onu, bool send_deactivate);
+    void assign_alloc(PonObj& pon, OnuObj& onu, TcontObj& t, Clock::time_point now);
+    void rotate_key(PonObj& pon, OnuObj& onu);
+    void set_state(OnuObj& onu, pai_onu_state_t to);
+    void set_alarm(OnuObj& onu, pai_onu_alarm_t alarm, bool raised);
+    void set_tcont_state(OnuObj& onu, TcontObj& t, pai_tcont_state_t s);
+    void set_oper(PonObj& pon, pai_oper_status_t s);
+    std::uint8_t send_ploam(PonObj& pon, std::uint16_t onu, std::uint8_t msg, const std::string& kind,
+                            json data);
+
+    PonObj* pon_by_index(std::uint32_t index);
+    OnuObj* onu_on(PonObj& pon, std::uint16_t id);
+    void notify(const pai_notification_t& n, std::string payload = {});
+
+    Settings cfg_;
+    Options opts_;
+    pai_object_id_t olt_oid_ = 0;
+    std::uint64_t next_oid_ = 0;
+    pai_notification_fn notify_fn_ = nullptr;
+    void* notify_user_ = nullptr;
+
+    std::unique_ptr<Transport> tr_;
+    std::thread thread_;
+    std::atomic<bool> stopping_{false};
+
+    mutable std::mutex mu_;
+    std::mutex notify_mu_;
+    std::vector<Pending> pending_;
+
+    std::unordered_map<pai_object_id_t, PonObj> pons_;
+    std::unordered_map<pai_object_id_t, OnuObj> onus_;
+    std::unordered_map<pai_object_id_t, TcontObj> tconts_;
+    std::unordered_map<pai_object_id_t, GemObj> gems_;
+    std::unordered_map<pai_object_id_t, ProfileObj> profiles_;
+    std::unordered_map<pai_object_id_t, TrxObj> trxs_;
+};
+
+}  // namespace vpai
