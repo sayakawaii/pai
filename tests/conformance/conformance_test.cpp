@@ -1,0 +1,285 @@
+// Driver conformance suite. Runs against vpai's in-process loopback by default;
+// set PAI_CONFORMANCE_DRIVER (and PAI_CONFORMANCE_CONFIG="k=v,k=v") to point it
+// at another driver whose PON 0 has at least four ONUs connected.
+#include <coroutine>
+#include <expected>
+#include <variant>
+#include <cstdint>
+#include <chrono>
+#include <cstdlib>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+
+#include <vpai_ext.h>
+
+import pai;
+
+using namespace std::chrono_literals;
+using json = nlohmann::json;
+
+namespace {
+
+pai::Config config() {
+    if (const char* env = std::getenv("PAI_CONFORMANCE_CONFIG")) {
+        pai::Config c;
+        std::string s = env;
+        for (std::size_t pos = 0; pos <= s.size();) {
+            auto end = s.find(',', pos);
+            if (end == std::string::npos) end = s.size();
+            auto kv = s.substr(pos, end - pos);
+            if (auto eq = kv.find('='); eq != std::string::npos) c.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+            pos = end + 1;
+        }
+        return c;
+    }
+    return {{"transport", "loopback"},  {"loopback.onus", "4"},      {"loopback.sn_interval_ms", "50"},
+            {"beacon_ms", "200"},       {"dba_cycle_ms", "100"},     {"discovery_holdoff_ms", "500"},
+            {"step_timeout_ms", "300"}, {"loopback.stagger_ms", "1"}};
+}
+
+std::string driver() {
+    const char* env = std::getenv("PAI_CONFORMANCE_DRIVER");
+    return env ? env : PAI_CONFORMANCE_DEFAULT_DRIVER;
+}
+
+class Conformance : public ::testing::Test {
+protected:
+    void SetUp() override {
+        auto c = pai::Context::open(driver(), config());
+        ASSERT_TRUE(c) << c.error().describe();
+        ctx_ = std::move(*c);
+        auto prof = ctx_->create_dba_profile({.assured_bps = 1'000'000, .max_bps = 10'000'000});
+        ASSERT_TRUE(prof) << prof.error().describe();
+        profile_ = *prof;
+    }
+
+    template <class T>
+    T run(pai::Task<T> t) {
+        return ctx_->loop().block_on(std::move(t));
+    }
+
+    pai::PonPort pon(pai::AuthMode auth = pai::AuthMode::SerialNumber) {
+        auto p = ctx_->create_pon_port({.index = 0,
+                                        .tech = pai::Tech::XgsPon,
+                                        .admin_up = true,
+                                        .auth = auth,
+                                        .keepalive_ms = 200,
+                                        .los_threshold = 2});
+        EXPECT_TRUE(p) << p.error().describe();
+        return p ? *p : pai::PonPort{};
+    }
+
+    // Collects `n` distinct discovered serial numbers.
+    pai::Task<std::vector<pai::SerialNumber>> discover(pai::Subscription& sub, std::size_t n) {
+        std::vector<pai::SerialNumber> out;
+        while (out.size() < n) {
+            auto ev = co_await sub.next(10s);
+            if (!ev) break;
+            const auto& sn = ev->as<pai::OnuDiscovered>()->serial;
+            if (std::ranges::find(out, sn) == out.end()) out.push_back(sn);
+        }
+        co_return out;
+    }
+
+    pai::Task<std::optional<pai::Onu>> activate_one(pai::PonPort& p, std::uint16_t id) {
+        auto sub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuDiscovered), .pon = p.id()});
+        auto sns = co_await discover(sub, 1);
+        if (sns.empty()) co_return std::nullopt;
+        auto onu = p.create_onu({.serial = sns[0], .onu_id = id});
+        if (!onu) co_return std::nullopt;
+        auto r = co_await onu->activate(10s);
+        if (!r) co_return std::nullopt;
+        co_return *onu;
+    }
+
+    std::unique_ptr<pai::Context> ctx_;
+    pai::DbaProfile profile_;
+};
+
+pai::Task<bool> expect_event(pai::Subscription& sub, auto pred, pai::Clock::duration timeout = 10s) {
+    const auto deadline = pai::Clock::now() + timeout;
+    while (pai::Clock::now() < deadline) {
+        auto ev = co_await sub.next(deadline - pai::Clock::now());
+        if (!ev) co_return false;
+        if (pred(*ev)) co_return true;
+    }
+    co_return false;
+}
+
+TEST_F(Conformance, ReportsIdentityAndCapabilities) {
+    auto vendor = ctx_->olt_attr(PAI_OLT_ATTR_VENDOR);
+    ASSERT_TRUE(vendor);
+    EXPECT_FALSE(std::get<std::string>(*vendor).empty());
+    EXPECT_TRUE(ctx_->omci_format());
+    for (auto t : {pai::ObjectType::PonPort, pai::ObjectType::Onu, pai::ObjectType::Tcont, pai::ObjectType::GemPort,
+                   pai::ObjectType::DbaProfile})
+        EXPECT_TRUE(ctx_->supports(t)) << pai::to_string(t);
+    auto cap = ctx_->capability(pai::ObjectType::Onu, PAI_ONU_ATTR_ONU_ID);
+    ASSERT_TRUE(cap);
+    EXPECT_TRUE(cap->create_implemented);
+    EXPECT_TRUE(cap->has_range);
+}
+
+TEST_F(Conformance, DiscoversActivatesAndProvisions) {
+    auto p = pon();
+    auto onu = run(activate_one(p, 1));
+    ASSERT_TRUE(onu);
+    EXPECT_EQ(*onu->state(), pai::OnuState::O5);
+    EXPECT_EQ(*onu->onu_id(), 1);
+
+    auto sub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::TcontStateChanged)});
+    auto tc = onu->create_tcont({.alloc_id = 1025, .dba_profile = profile_.id()});
+    ASSERT_TRUE(tc) << tc.error().describe();
+    auto gem = tc->create_gem_port({.gem_id = 1025});
+    ASSERT_TRUE(gem) << gem.error().describe();
+    EXPECT_TRUE(run(expect_event(sub, [](const pai::Event& e) {
+        return e.as<pai::TcontStateChanged>()->state == pai::TcontState::Assigned;
+    })));
+    EXPECT_EQ(*tc->state(), pai::TcontState::Assigned);
+
+    auto pon_stats = p.stats(std::vector<pai::StatId>{PAI_PON_PORT_STAT_SN_RX, PAI_PON_PORT_STAT_DS_PLOAM_TX});
+    ASSERT_TRUE(pon_stats);
+    EXPECT_GT((*pon_stats)[0], 0u);
+    EXPECT_GT((*pon_stats)[1], 0u);
+}
+
+TEST_F(Conformance, EnforcesIdRangesAndUniqueness) {
+    auto p = pon();
+    auto sn = *pai::SerialNumber::parse("TEST00000001");
+    auto out_of_range = p.create_onu({.serial = sn, .onu_id = 1021});
+    ASSERT_FALSE(out_of_range);
+    EXPECT_EQ(out_of_range.error().status, pai::Status::InvalidAttrValue);
+    ASSERT_TRUE(p.create_onu({.serial = sn, .onu_id = 5}));
+    auto dup_id = p.create_onu({.serial = *pai::SerialNumber::parse("TEST00000002"), .onu_id = 5});
+    ASSERT_FALSE(dup_id);
+    EXPECT_EQ(dup_id.error().status, pai::Status::ItemAlreadyExists);
+    auto dup_sn = p.create_onu({.serial = sn, .onu_id = 6});
+    ASSERT_FALSE(dup_sn);
+    EXPECT_EQ(dup_sn.error().status, pai::Status::ItemAlreadyExists);
+}
+
+TEST_F(Conformance, RemoveRespectsDependencies) {
+    auto p = pon();
+    auto onu = p.create_onu({.serial = *pai::SerialNumber::parse("TEST00000003"), .onu_id = 7});
+    ASSERT_TRUE(onu);
+    auto tc = onu->create_tcont({.alloc_id = 1100, .dba_profile = profile_.id()});
+    ASSERT_TRUE(tc) << tc.error().describe();
+    auto in_use = onu->remove();
+    ASSERT_FALSE(in_use);
+    EXPECT_EQ(in_use.error().status, pai::Status::ObjectInUse);
+    EXPECT_FALSE(profile_.remove());
+    EXPECT_TRUE(tc->remove());
+    EXPECT_TRUE(onu->remove());
+    EXPECT_EQ(ctx_->type_of(onu->id()), pai::ObjectType::Null);
+}
+
+TEST_F(Conformance, OmciPassthroughMibUpload) {
+    auto p = pon();
+    auto onu = run(activate_one(p, 2));
+    ASSERT_TRUE(onu);
+    auto ch = onu->open_omci();
+    auto body = [](pai::OmciChannel& ch) -> pai::Task<int> {
+        auto req = [&](json j) -> pai::Task<std::optional<json>> {
+            const auto s = j.dump();
+            if (!ch.send(std::vector<std::uint8_t>(s.begin(), s.end()))) co_return std::nullopt;
+            for (;;) {
+                auto raw = co_await ch.receive(5s);
+                if (!raw) co_return std::nullopt;
+                auto rsp = json::parse(raw->begin(), raw->end(), nullptr, false);
+                if (rsp.value("tci", -1) == j["tci"]) co_return rsp;
+            }
+        };
+        auto reset = co_await req({{"tci", 1}, {"op", 0x0F}, {"class", 2}, {"instance", 0}});
+        if (!reset) co_return -1;
+        auto up = co_await req({{"tci", 2}, {"op", 0x0D}, {"class", 2}, {"instance", 0}});
+        if (!up) co_return -2;
+        const int count = (*up)["extra"].value("upload_count", 0);
+        for (int i = 0; i < count; ++i)
+            if (!co_await req({{"tci", 3 + i}, {"op", 0x0E}, {"class", 2}, {"instance", 0}})) co_return -3;
+        co_return count;
+    };
+    EXPECT_GT(run(body(ch)), 0);
+    auto st = onu->stats(std::vector<pai::StatId>{PAI_ONU_STAT_OMCI_TX, PAI_ONU_STAT_OMCI_RX});
+    ASSERT_TRUE(st);
+    EXPECT_GE((*st)[0], 3u);
+    EXPECT_GE((*st)[1], 3u);
+}
+
+TEST_F(Conformance, LosRaisedAndClearedOnRecovery) {
+    auto p = pon();
+    auto onu = run(activate_one(p, 3));
+    ASSERT_TRUE(onu);
+    auto sub = ctx_->subscribe({.object = onu->id()});
+    const json cmd = {{"kind", "inject_los"}, {"pon", 0}, {"onu", 3}};
+    const auto s = cmd.dump();
+    ASSERT_TRUE(ctx_->set(ctx_->olt(), pai::ObjectType::Olt, VPAI_OLT_ATTR_INJECT_COMMAND,
+                          std::vector<std::uint8_t>(s.begin(), s.end())));
+    EXPECT_TRUE(run(expect_event(sub, [](const pai::Event& e) {
+        auto* a = e.as<pai::OnuAlarmChanged>();
+        return a && a->alarm == pai::OnuAlarm::Los && a->raised;
+    })));
+    EXPECT_TRUE(run(expect_event(sub, [](const pai::Event& e) {
+        auto* a = e.as<pai::OnuAlarmChanged>();
+        return a && a->alarm == pai::OnuAlarm::Los && !a->raised;
+    })));
+    EXPECT_EQ(*onu->state(), pai::OnuState::O5);
+}
+
+TEST_F(Conformance, DyingGaspOnPowerOff) {
+    auto p = pon();
+    auto onu = run(activate_one(p, 4));
+    ASSERT_TRUE(onu);
+    auto sub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuAlarmChanged), .object = onu->id()});
+    const json cmd = {{"kind", "onu_power_off"}, {"pon", 0}, {"onu", 4}};
+    const auto s = cmd.dump();
+    ASSERT_TRUE(ctx_->set(ctx_->olt(), pai::ObjectType::Olt, VPAI_OLT_ATTR_INJECT_COMMAND,
+                          std::vector<std::uint8_t>(s.begin(), s.end())));
+    EXPECT_TRUE(run(expect_event(sub, [](const pai::Event& e) {
+        auto* a = e.as<pai::OnuAlarmChanged>();
+        return a->alarm == pai::OnuAlarm::DyingGasp && a->raised;
+    })));
+    EXPECT_TRUE(run(expect_event(sub, [](const pai::Event& e) {
+        auto* a = e.as<pai::OnuAlarmChanged>();
+        return a->alarm == pai::OnuAlarm::Los && a->raised;
+    })));
+}
+
+TEST_F(Conformance, PasswordMismatchFailsActivation) {
+    auto p = pon(pai::AuthMode::Password);
+    auto sub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuDiscovered)});
+    auto sns = run(discover(sub, 1));
+    ASSERT_EQ(sns.size(), 1u);
+    auto onu = p.create_onu({.serial = sns[0], .onu_id = 9, .password = "wrong-password"});
+    ASSERT_TRUE(onu);
+    auto r = run(onu->activate(10s));
+    ASSERT_FALSE(r);
+    EXPECT_EQ(*onu->get_as<std::uint32_t>(PAI_ONU_ATTR_LAST_FAIL), std::uint32_t{PAI_ACTIVATION_FAIL_AUTH});
+
+    auto good = p.create_onu({.serial = sns[0], .onu_id = 10});
+    EXPECT_FALSE(good) << "serial number must stay registered to the first ONU object";
+}
+
+TEST_F(Conformance, PasswordMatchActivates) {
+    auto p = pon(pai::AuthMode::Password);
+    auto sub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuDiscovered)});
+    auto sns = run(discover(sub, 1));
+    ASSERT_EQ(sns.size(), 1u);
+    auto onu = p.create_onu({.serial = sns[0], .onu_id = 11, .password = sns[0].to_string()});
+    ASSERT_TRUE(onu);
+    auto r = run(onu->activate(10s));
+    EXPECT_TRUE(r) << r.error().describe();
+}
+
+TEST_F(Conformance, AdminDownDeactivates) {
+    auto p = pon();
+    auto onu = run(activate_one(p, 12));
+    ASSERT_TRUE(onu);
+    ASSERT_TRUE(onu->deactivate());
+    EXPECT_NE(*onu->state(), pai::OnuState::O5);
+}
+
+}  // namespace

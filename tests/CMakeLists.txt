@@ -1,0 +1,42 @@
+find_package(GTest REQUIRED)
+include(GoogleTest)
+
+# The southbound header must stay plain C99 so any vendor toolchain can use it.
+add_library(pai_c99_check OBJECT unit/c99_header_check.c)
+set_target_properties(pai_c99_check PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+target_compile_options(pai_c99_check PRIVATE -Wall -Wextra -Werror -pedantic)
+target_link_libraries(pai_c99_check PRIVATE pai::drv_abi)
+
+add_executable(pai_unit_tests
+  unit/base_test.cpp
+  unit/metadata_test.cpp
+  unit/async_test.cpp
+  unit/context_test.cpp
+  $<TARGET_OBJECTS:pai_c99_check>)
+target_compile_features(pai_unit_tests PRIVATE cxx_std_26)
+target_link_libraries(pai_unit_tests PRIVATE pai::core GTest::gtest_main)
+gtest_discover_tests(pai_unit_tests PROPERTIES LABELS unit)
+
+if(PAI_BUILD_VPAI)
+  add_executable(pai_conformance conformance/conformance_test.cpp)
+  target_compile_features(pai_conformance PRIVATE cxx_std_26)
+  target_include_directories(pai_conformance PRIVATE ${PROJECT_SOURCE_DIR}/drivers/vpai)
+  find_package(nlohmann_json 3.10 REQUIRED)
+  target_link_libraries(pai_conformance PRIVATE pai::core nlohmann_json::nlohmann_json GTest::gtest_main)
+  add_dependencies(pai_conformance pai_drv_vpai)
+  # PAI_CONFORMANCE_DRIVER selects the driver under test; vpai loopback by default.
+  target_compile_definitions(pai_conformance PRIVATE
+    PAI_CONFORMANCE_DEFAULT_DRIVER="$<TARGET_FILE:pai_drv_vpai>")
+  gtest_discover_tests(pai_conformance PROPERTIES LABELS conformance TIMEOUT 120)
+endif()
+
+if(PAI_BUILD_TOOLS AND PAI_BUILD_VPAI)
+  add_test(NAME paictl_loopback_bringup
+    COMMAND paictl bringup --driver $<TARGET_FILE:pai_drv_vpai> -c transport=loopback -c loopback.onus=64
+            -c loopback.pons=2 --pons 2 --onus 64 --timeout 60 --mib-upload --fault-test)
+  set_tests_properties(paictl_loopback_bringup PROPERTIES LABELS tool TIMEOUT 120)
+
+  add_test(NAME e2e_gopon_1024
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/e2e/run.sh)
+  set_tests_properties(e2e_gopon_1024 PROPERTIES LABELS e2e TIMEOUT 1200 SKIP_RETURN_CODE 77)
+endif()
