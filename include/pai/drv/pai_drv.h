@@ -1,0 +1,458 @@
+/*
+ * PAI - PON Abstraction Interface
+ * Southbound driver ABI (pure C, C99).
+ *
+ * A chip vendor implements this header in a shared library and exports
+ * `pai_drv_get_api()`. The PAI core loads the library with dlopen() and talks
+ * to the chip exclusively through the function table returned there.
+ *
+ * Abstraction level: the driver owns everything below the object boundary
+ * (ONU activation, ranging, PLOAM, DBA, key exchange). The upper layer creates
+ * and configures objects and receives notifications.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#ifndef PAI_DRV_H_
+#define PAI_DRV_H_
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ------------------------------------------------------------------------ */
+/* Versioning                                                               */
+/* ------------------------------------------------------------------------ */
+
+#define PAI_API_VERSION_MAJOR 0
+#define PAI_API_VERSION_MINOR 1
+#define PAI_API_VERSION ((PAI_API_VERSION_MAJOR << 16) | PAI_API_VERSION_MINOR)
+
+/* Symbol every driver library must export. */
+#define PAI_DRV_ENTRY_SYMBOL "pai_drv_get_api"
+
+/* ------------------------------------------------------------------------ */
+/* Status codes                                                             */
+/* ------------------------------------------------------------------------ */
+
+typedef int32_t pai_status_t;
+
+#define PAI_STATUS_SUCCESS              0
+#define PAI_STATUS_FAILURE             (-1)
+#define PAI_STATUS_NOT_SUPPORTED       (-2)
+#define PAI_STATUS_NO_MEMORY           (-3)
+#define PAI_STATUS_INVALID_PARAMETER   (-4)
+#define PAI_STATUS_INVALID_OBJECT_ID   (-5)
+#define PAI_STATUS_INVALID_ATTRIBUTE   (-6)
+#define PAI_STATUS_INVALID_ATTR_VALUE  (-7)
+#define PAI_STATUS_MANDATORY_ATTR_MISSING (-8)
+#define PAI_STATUS_ATTR_NOT_SETTABLE   (-9)
+#define PAI_STATUS_ITEM_ALREADY_EXISTS (-10)
+#define PAI_STATUS_ITEM_NOT_FOUND      (-11)
+#define PAI_STATUS_OBJECT_IN_USE       (-12)
+#define PAI_STATUS_TABLE_FULL          (-13)
+#define PAI_STATUS_BUFFER_OVERFLOW     (-14)
+#define PAI_STATUS_BUSY                (-15)
+#define PAI_STATUS_UNINITIALIZED       (-16)
+#define PAI_STATUS_TIMEOUT             (-17)
+#define PAI_STATUS_VERSION_MISMATCH    (-18)
+
+/* ------------------------------------------------------------------------ */
+/* Identifiers                                                              */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * Object identifiers are opaque to the upper layer. Drivers are free to encode
+ * whatever they like, but 0 is reserved for "null object" and the object type
+ * must be recoverable through pai_drv_api_t::object_type_query.
+ */
+typedef uint64_t pai_object_id_t;
+#define PAI_NULL_OBJECT_ID ((pai_object_id_t)0)
+
+typedef enum pai_object_type_t {
+    PAI_OBJECT_TYPE_NULL = 0,
+    PAI_OBJECT_TYPE_OLT = 1,         /* the chip instance itself              */
+    PAI_OBJECT_TYPE_PON_PORT = 2,    /* channel termination                   */
+    PAI_OBJECT_TYPE_ONU = 3,
+    PAI_OBJECT_TYPE_TCONT = 4,       /* one Alloc-ID                          */
+    PAI_OBJECT_TYPE_GEM_PORT = 5,    /* GEM / XGEM port                       */
+    PAI_OBJECT_TYPE_DBA_PROFILE = 6, /* bandwidth envelope shared by T-CONTs  */
+    PAI_OBJECT_TYPE_TRANSCEIVER = 7, /* PON-side optics (DDM)                 */
+    PAI_OBJECT_TYPE_FLOW = 8,        /* classifier + VLAN action (reserved)   */
+    PAI_OBJECT_TYPE_MAX
+} pai_object_type_t;
+
+/* ------------------------------------------------------------------------ */
+/* Enumerations                                                             */
+/* ------------------------------------------------------------------------ */
+
+typedef enum pai_pon_tech_t {
+    PAI_PON_TECH_GPON = 0,     /* ITU-T G.984         */
+    PAI_PON_TECH_XGPON = 1,    /* ITU-T G.987         */
+    PAI_PON_TECH_XGSPON = 2,   /* ITU-T G.9807.1      */
+    PAI_PON_TECH_NGPON2 = 3,   /* ITU-T G.989         */
+    PAI_PON_TECH_50GPON = 4,   /* ITU-T G.9804        */
+    PAI_PON_TECH_EPON = 16,    /* reserved: IEEE 802.3ah  */
+    PAI_PON_TECH_10GEPON = 17  /* reserved: IEEE 802.3av  */
+} pai_pon_tech_t;
+
+/* ONU activation states as seen from the OLT (G.984.3 / G.9807.1 / G.989.3). */
+typedef enum pai_onu_state_t {
+    PAI_ONU_STATE_UNKNOWN = 0,
+    PAI_ONU_STATE_O1 = 1, /* initial                      */
+    PAI_ONU_STATE_O2 = 2, /* standby / serial number (O2-3) */
+    PAI_ONU_STATE_O3 = 3, /* serial number (GPON)         */
+    PAI_ONU_STATE_O4 = 4, /* ranging                      */
+    PAI_ONU_STATE_O5 = 5, /* operation                    */
+    PAI_ONU_STATE_O6 = 6, /* intermittent LODS            */
+    PAI_ONU_STATE_O7 = 7, /* emergency stop               */
+    PAI_ONU_STATE_O8 = 8, /* downstream tuning (NG-PON2)  */
+    PAI_ONU_STATE_O9 = 9  /* upstream tuning (NG-PON2)    */
+} pai_onu_state_t;
+
+typedef enum pai_oper_status_t {
+    PAI_OPER_STATUS_UNKNOWN = 0,
+    PAI_OPER_STATUS_UP = 1,
+    PAI_OPER_STATUS_DOWN = 2
+} pai_oper_status_t;
+
+typedef enum pai_auth_mode_t {
+    PAI_AUTH_MODE_SERIAL_NUMBER = 0, /* SN match only                      */
+    PAI_AUTH_MODE_PASSWORD = 1       /* SN + Registration ID (password)    */
+} pai_auth_mode_t;
+
+typedef enum pai_dba_additional_t {
+    PAI_DBA_ADDITIONAL_NONE = 0,
+    PAI_DBA_ADDITIONAL_NON_ASSURED = 1,
+    PAI_DBA_ADDITIONAL_BEST_EFFORT = 2
+} pai_dba_additional_t;
+
+typedef enum pai_gem_direction_t {
+    PAI_GEM_DIRECTION_BIDIRECTIONAL = 0,
+    PAI_GEM_DIRECTION_DOWNSTREAM = 1
+} pai_gem_direction_t;
+
+typedef enum pai_tcont_state_t {
+    PAI_TCONT_STATE_PENDING = 0,  /* waiting for the ONU to reach O5   */
+    PAI_TCONT_STATE_ASSIGNED = 1  /* Assign_Alloc-ID acknowledged       */
+} pai_tcont_state_t;
+
+typedef enum pai_omci_format_t {
+    PAI_OMCI_FORMAT_G988_BINARY = 0, /* baseline/extended OMCI frames   */
+    PAI_OMCI_FORMAT_JSON = 1         /* simulator envelope (vpai)        */
+} pai_omci_format_t;
+
+/* Defects detected at the OLT for one ONU (TR-385 items-detected-at-olt-for-v-ani). */
+typedef enum pai_onu_alarm_t {
+    PAI_ONU_ALARM_LOS = 0,        /* LOSi / LOBi: no upstream bursts from ONU */
+    PAI_ONU_ALARM_DYING_GASP = 1, /* DGi                                     */
+    PAI_ONU_ALARM_ROGUE = 2,      /* rogue ONU detected                       */
+    PAI_ONU_ALARM_SUF = 3,        /* start-up failure                         */
+    PAI_ONU_ALARM_DF = 4,         /* deactivation failure                     */
+    PAI_ONU_ALARM_AUTH_FAIL = 5,  /* registration ID mismatch                 */
+    PAI_ONU_ALARM_MAX
+} pai_onu_alarm_t;
+
+typedef enum pai_activation_fail_t {
+    PAI_ACTIVATION_FAIL_NONE = 0,
+    PAI_ACTIVATION_FAIL_TIMEOUT = 1,
+    PAI_ACTIVATION_FAIL_AUTH = 2,
+    PAI_ACTIVATION_FAIL_ADMIN_DOWN = 3,
+    PAI_ACTIVATION_FAIL_ID_CONFLICT = 4
+} pai_activation_fail_t;
+
+/* ------------------------------------------------------------------------ */
+/* Attributes                                                               */
+/* ------------------------------------------------------------------------ */
+
+typedef uint32_t pai_attr_id_t;
+
+/* Range reserved for vendor extensions in every object type. */
+#define PAI_ATTR_CUSTOM_RANGE_START 0x10000000u
+
+typedef struct pai_u8_list_t {
+    uint32_t count;
+    uint8_t *list;
+} pai_u8_list_t;
+
+typedef struct pai_serial_number_t {
+    uint8_t vendor_id[4]; /* ASCII, e.g. "ALCL" */
+    uint8_t vssn[4];
+} pai_serial_number_t;
+
+#define PAI_CHARDATA_LEN 64
+
+typedef union pai_attribute_value_t {
+    bool booldata;
+    uint8_t u8;
+    uint16_t u16;
+    uint32_t u32;
+    uint64_t u64;
+    int32_t s32;
+    pai_object_id_t oid;
+    pai_serial_number_t sn;
+    char chardata[PAI_CHARDATA_LEN]; /* NUL terminated */
+    pai_u8_list_t u8list;
+} pai_attribute_value_t;
+
+typedef struct pai_attribute_t {
+    pai_attr_id_t id;
+    pai_attribute_value_t value;
+} pai_attribute_t;
+
+/*
+ * Attribute flag legend used in the comments below:
+ *   MC  mandatory on create      CO  create only (not settable later)
+ *   CS  create and set           RO  read only
+ */
+
+typedef enum pai_olt_attr_t {
+    PAI_OLT_ATTR_VENDOR = 0,           /* chardata RO                        */
+    PAI_OLT_ATTR_MODEL = 1,            /* chardata RO                        */
+    PAI_OLT_ATTR_MAX_PON_PORTS = 2,    /* u32 RO                             */
+    PAI_OLT_ATTR_OMCI_FORMAT = 3,      /* u32 pai_omci_format_t RO           */
+    PAI_OLT_ATTR_DRIVER_VERSION = 4,   /* chardata RO                        */
+    PAI_OLT_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
+} pai_olt_attr_t;
+
+typedef enum pai_pon_port_attr_t {
+    PAI_PON_PORT_ATTR_INDEX = 0,            /* u32 MC CO                         */
+    PAI_PON_PORT_ATTR_TECH = 1,             /* u32 pai_pon_tech_t MC CO          */
+    PAI_PON_PORT_ATTR_ADMIN_STATE = 2,      /* bool CS, default false            */
+    PAI_PON_PORT_ATTR_OPER_STATUS = 3,      /* u32 pai_oper_status_t RO          */
+    PAI_PON_PORT_ATTR_AUTH_MODE = 4,        /* u32 pai_auth_mode_t CS            */
+    PAI_PON_PORT_ATTR_ENCRYPTION = 5,       /* bool CS: run key exchange         */
+    PAI_PON_PORT_ATTR_KEY_ROTATE_SEC = 6,   /* u32 CS, 0 = never                 */
+    PAI_PON_PORT_ATTR_KEEPALIVE_MS = 7,     /* u32 CS: ONU liveness probe period */
+    PAI_PON_PORT_ATTR_LOS_THRESHOLD = 8,    /* u32 CS: missed probes before LOS  */
+    PAI_PON_PORT_ATTR_ONU_COUNT = 9,        /* u32 RO                            */
+    PAI_PON_PORT_ATTR_MIN_ONU_ID = 10,      /* u16 RO                            */
+    PAI_PON_PORT_ATTR_MAX_ONU_ID = 11,      /* u16 RO                            */
+    PAI_PON_PORT_ATTR_MIN_ALLOC_ID = 12,    /* u16 RO                            */
+    PAI_PON_PORT_ATTR_MAX_ALLOC_ID = 13,    /* u16 RO                            */
+    PAI_PON_PORT_ATTR_MIN_GEM_ID = 14,      /* u16 RO                            */
+    PAI_PON_PORT_ATTR_MAX_GEM_ID = 15,      /* u16 RO                            */
+    PAI_PON_PORT_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
+} pai_pon_port_attr_t;
+
+typedef enum pai_onu_attr_t {
+    PAI_ONU_ATTR_PON_PORT = 0,        /* oid RO (parent)                       */
+    PAI_ONU_ATTR_SERIAL_NUMBER = 1,   /* sn MC CO                              */
+    PAI_ONU_ATTR_ONU_ID = 2,          /* u16 MC CO                             */
+    PAI_ONU_ATTR_PASSWORD = 3,        /* chardata CS (registration ID)         */
+    PAI_ONU_ATTR_ADMIN_STATE = 4,     /* bool CS: true = activate              */
+    PAI_ONU_ATTR_STATE = 5,           /* u32 pai_onu_state_t RO                */
+    PAI_ONU_ATTR_EQD = 6,             /* u32 RO: equalization delay (bits)     */
+    PAI_ONU_ATTR_OMCC_GEM_ID = 7,     /* u16 RO: OMCI channel port-ID          */
+    PAI_ONU_ATTR_POWER_MW = 8,        /* u32 RO: last power report             */
+    PAI_ONU_ATTR_LAST_FAIL = 9,       /* u32 pai_activation_fail_t RO          */
+    PAI_ONU_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
+} pai_onu_attr_t;
+
+typedef enum pai_tcont_attr_t {
+    PAI_TCONT_ATTR_ONU = 0,           /* oid RO (parent)                       */
+    PAI_TCONT_ATTR_ALLOC_ID = 1,      /* u16 MC CO                             */
+    PAI_TCONT_ATTR_DBA_PROFILE = 2,   /* oid CS                                */
+    PAI_TCONT_ATTR_STATE = 3,         /* u32 pai_tcont_state_t RO              */
+    PAI_TCONT_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
+} pai_tcont_attr_t;
+
+typedef enum pai_gem_port_attr_t {
+    PAI_GEM_PORT_ATTR_TCONT = 0,      /* oid RO (parent)                       */
+    PAI_GEM_PORT_ATTR_GEM_ID = 1,     /* u16 MC CO                             */
+    PAI_GEM_PORT_ATTR_DIRECTION = 2,  /* u32 pai_gem_direction_t CO            */
+    PAI_GEM_PORT_ATTR_ENCRYPTED = 3,  /* bool CS                               */
+    PAI_GEM_PORT_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
+} pai_gem_port_attr_t;
+
+typedef enum pai_dba_profile_attr_t {
+    PAI_DBA_PROFILE_ATTR_FIXED_BPS = 0,    /* u64 CS                           */
+    PAI_DBA_PROFILE_ATTR_ASSURED_BPS = 1,  /* u64 CS                           */
+    PAI_DBA_PROFILE_ATTR_MAX_BPS = 2,      /* u64 MC CS                        */
+    PAI_DBA_PROFILE_ATTR_ADDITIONAL = 3,   /* u32 pai_dba_additional_t CS      */
+    PAI_DBA_PROFILE_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
+} pai_dba_profile_attr_t;
+
+typedef enum pai_transceiver_attr_t {
+    PAI_TRANSCEIVER_ATTR_PON_PORT = 0,      /* oid MC CO                       */
+    PAI_TRANSCEIVER_ATTR_TEMPERATURE = 1,   /* s32 RO, 1/256 degC              */
+    PAI_TRANSCEIVER_ATTR_VOLTAGE = 2,       /* u32 RO, 100 uV                  */
+    PAI_TRANSCEIVER_ATTR_TX_BIAS = 3,       /* u32 RO, 2 uA                    */
+    PAI_TRANSCEIVER_ATTR_TX_POWER = 4,      /* s32 RO, 0.01 dBm                */
+    PAI_TRANSCEIVER_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
+} pai_transceiver_attr_t;
+
+typedef enum pai_flow_attr_t {
+    PAI_FLOW_ATTR_GEM_PORT = 0,             /* oid MC CO (reserved for 0.2)    */
+    PAI_FLOW_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
+} pai_flow_attr_t;
+
+/* ------------------------------------------------------------------------ */
+/* Statistics                                                               */
+/* ------------------------------------------------------------------------ */
+
+typedef uint32_t pai_stat_id_t;
+
+typedef enum pai_pon_port_stat_t {
+    PAI_PON_PORT_STAT_DS_PLOAM_TX = 0,
+    PAI_PON_PORT_STAT_US_PLOAM_RX = 1,
+    PAI_PON_PORT_STAT_SN_RX = 2,
+    PAI_PON_PORT_STAT_OMCI_TX = 3,
+    PAI_PON_PORT_STAT_OMCI_RX = 4,
+    PAI_PON_PORT_STAT_DBA_CYCLES = 5
+} pai_pon_port_stat_t;
+
+typedef enum pai_onu_stat_t {
+    PAI_ONU_STAT_ACTIVATIONS = 0,
+    PAI_ONU_STAT_LOS_EVENTS = 1,
+    PAI_ONU_STAT_OMCI_TX = 2,
+    PAI_ONU_STAT_OMCI_RX = 3,
+    PAI_ONU_STAT_PLOAM_RX = 4,
+    PAI_ONU_STAT_KEY_ROTATIONS = 5
+} pai_onu_stat_t;
+
+typedef enum pai_tcont_stat_t {
+    PAI_TCONT_STAT_GRANTED_BYTES = 0,
+    PAI_TCONT_STAT_REPORTED_BYTES = 1
+} pai_tcont_stat_t;
+
+/* ------------------------------------------------------------------------ */
+/* Capabilities                                                             */
+/* ------------------------------------------------------------------------ */
+
+typedef struct pai_attr_capability_t {
+    bool create_implemented;
+    bool set_implemented;
+    bool get_implemented;
+    bool has_range;
+    uint64_t min_value;
+    uint64_t max_value;
+} pai_attr_capability_t;
+
+/* ------------------------------------------------------------------------ */
+/* Notifications                                                            */
+/* ------------------------------------------------------------------------ */
+
+typedef enum pai_notification_type_t {
+    PAI_NOTIFICATION_ONU_DISCOVERED = 0,     /* SN seen with no matching ONU  */
+    PAI_NOTIFICATION_ONU_STATE_CHANGE = 1,
+    PAI_NOTIFICATION_ONU_ACTIVATION_FAILED = 2,
+    PAI_NOTIFICATION_ONU_ALARM = 3,
+    PAI_NOTIFICATION_OMCI_RX = 4,
+    PAI_NOTIFICATION_KEY_ROTATED = 5,
+    PAI_NOTIFICATION_PON_STATE_CHANGE = 6,
+    PAI_NOTIFICATION_TCONT_STATE_CHANGE = 7
+} pai_notification_type_t;
+
+typedef struct pai_notification_t {
+    pai_notification_type_t type;
+    pai_object_id_t pon_port; /* always set                                */
+    pai_object_id_t object;   /* ONU / T-CONT, NULL for PON-level events   */
+    union {
+        struct {
+            pai_serial_number_t sn;
+            uint8_t us_line_rate;
+        } onu_discovered;
+        struct {
+            pai_onu_state_t from;
+            pai_onu_state_t to;
+        } onu_state;
+        struct {
+            pai_activation_fail_t reason;
+        } activation_failed;
+        struct {
+            pai_onu_alarm_t alarm;
+            bool raised;
+        } onu_alarm;
+        struct {
+            const uint8_t *data; /* valid only for the duration of the callback */
+            uint32_t length;
+        } omci_rx;
+        struct {
+            uint8_t key_index;
+        } key_rotated;
+        struct {
+            pai_oper_status_t status;
+        } pon_state;
+        struct {
+            pai_tcont_state_t state;
+        } tcont_state;
+    } data;
+} pai_notification_t;
+
+/*
+ * Notification callback. Drivers may call it from any thread, but never
+ * concurrently with itself for the same driver instance, and never while
+ * holding a lock that an API entry point also takes.
+ */
+typedef void (*pai_notification_fn)(void *user_data, const pai_notification_t *n);
+
+/* ------------------------------------------------------------------------ */
+/* Driver API                                                               */
+/* ------------------------------------------------------------------------ */
+
+typedef struct pai_kv_t {
+    const char *key;
+    const char *value;
+} pai_kv_t;
+
+typedef struct pai_drv_init_t {
+    uint32_t api_version;     /* PAI_API_VERSION the core was built with */
+    uint32_t config_count;
+    const pai_kv_t *config;   /* driver-specific key/value pairs         */
+    pai_notification_fn notify;
+    void *notify_user_data;
+} pai_drv_init_t;
+
+typedef struct pai_drv_ctx_t pai_drv_ctx_t; /* opaque per-instance state */
+
+typedef struct pai_drv_api_t {
+    uint32_t api_version;     /* PAI_API_VERSION the driver was built with */
+    const char *name;
+
+    pai_status_t (*initialize)(const pai_drv_init_t *init, pai_drv_ctx_t **ctx,
+                               pai_object_id_t *olt);
+    void (*shutdown)(pai_drv_ctx_t *ctx);
+
+    pai_status_t (*create_object)(pai_drv_ctx_t *ctx, pai_object_type_t type,
+                                  pai_object_id_t parent, uint32_t attr_count,
+                                  const pai_attribute_t *attrs, pai_object_id_t *oid);
+    pai_status_t (*remove_object)(pai_drv_ctx_t *ctx, pai_object_id_t oid);
+    pai_status_t (*set_attribute)(pai_drv_ctx_t *ctx, pai_object_id_t oid,
+                                  const pai_attribute_t *attr);
+    /* For u8list values the caller provides the buffer; on overflow the driver
+     * sets count to the required size and returns PAI_STATUS_BUFFER_OVERFLOW. */
+    pai_status_t (*get_attribute)(pai_drv_ctx_t *ctx, pai_object_id_t oid,
+                                  uint32_t attr_count, pai_attribute_t *attrs);
+    pai_status_t (*get_stats)(pai_drv_ctx_t *ctx, pai_object_id_t oid, uint32_t count,
+                              const pai_stat_id_t *ids, uint64_t *counters);
+    pai_object_type_t (*object_type_query)(pai_drv_ctx_t *ctx, pai_object_id_t oid);
+
+    pai_status_t (*query_object_support)(pai_drv_ctx_t *ctx, pai_object_type_t type,
+                                         bool *supported);
+    pai_status_t (*query_attr_capability)(pai_drv_ctx_t *ctx, pai_object_type_t type,
+                                          pai_attr_id_t attr, pai_attr_capability_t *cap);
+
+    /* Raw OMCI towards one ONU, in the format reported by PAI_OLT_ATTR_OMCI_FORMAT. */
+    pai_status_t (*omci_send)(pai_drv_ctx_t *ctx, pai_object_id_t onu,
+                              const uint8_t *data, uint32_t length);
+
+    /* Optional (may be NULL): create many objects of one type in one call.
+     * statuses[i]/oids[i] report per-object results. */
+    pai_status_t (*create_objects_bulk)(pai_drv_ctx_t *ctx, pai_object_type_t type,
+                                        pai_object_id_t parent, uint32_t object_count,
+                                        const uint32_t *attr_counts,
+                                        const pai_attribute_t *const *attr_lists,
+                                        pai_status_t *statuses, pai_object_id_t *oids);
+} pai_drv_api_t;
+
+typedef const pai_drv_api_t *(*pai_drv_get_api_fn)(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* PAI_DRV_H_ */
