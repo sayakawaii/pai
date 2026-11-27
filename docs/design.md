@@ -1,0 +1,243 @@
+# PAI design
+
+PAI (PON Abstraction Interface) is a vendor-neutral programming interface for
+PON OLT MAC chips, in the spirit of SAI for switch ASICs. An OLT application
+written against PAI can drive any chip whose vendor ships a PAI driver.
+
+## Goals
+
+- One object/attribute model for the ITU-T PON family (GPON, XG-PON,
+  XGS-PON, NG-PON2), with room for 50G-PON and EPON in the enumerations.
+- A stable binary boundary that vendors can implement with the toolchains
+  they already have (C, C++14/17).
+- A modern application API: C++26 modules, coroutines, `std::expected`.
+- Testable without hardware: a virtual chip (`vpai`) and a driver-agnostic
+  conformance suite.
+
+Non-goals for 0.1: forwarding/QoS classification (the `Flow` object is a
+placeholder), EPON MPCP, protection switching and warm restart (designed
+below, not implemented).
+
+## Abstraction level
+
+PAI sits at the level of Broadcom BAL / the OpenOLT agent's southbound, not at
+the register or firmware-message level. Below the line, the driver owns:
+
+- the ONU activation state machine (serial number acquisition,
+  Assign_ONU-ID, ranging and EqD, Registration / password check),
+- PLOAM keep-alive and loss detection (LOBi, DGi, SUFi ...),
+- Alloc-ID assignment and the DBA engine,
+- data encryption key exchange,
+- the OMCC (OMCI channel) GEM port.
+
+Above the line, the application creates objects, sets administrative state
+and reacts to notifications. It never sees a PLOAM message. OMCI is the one
+exception: PAI exposes a raw OMCI channel per ONU because OMCI is end-to-end
+between the OLT management plane (or a vOMCI function, TR-451) and the ONU;
+the chip only transports it.
+
+See [ADR 0003](adr/0003-bal-level-abstraction.md) for the alternatives.
+
+## Layers
+
+```mermaid
+flowchart TB
+  App["OLT application / paictl / tests"] --> Mod["module pai (C++26)"]
+  Mod --> Core["pai core: validation, dispatch, run loop"]
+  Core --> Abi["pai_drv.h (C99 ABI, dlopen)"]
+  Abi --> Vpai["drivers/vpai (virtual chip)"]
+  Abi --> Vendor["vendor drivers"]
+  Vpai -->|"PLOAM / OMCI / DBA as JSON"| Kafka["Kafka (gopon topics)"]
+  Kafka --> Sim["gopon ont-simulator"]
+```
+
+### Northbound: `module pai`
+
+`import pai;` exports four partitions:
+
+| Partition | Content |
+| --- | --- |
+| `:base` | `Status`, `Error`, `Expected<T>`, `ObjectId`, enums, `SerialNumber` |
+| `:async` | `Task<T>`, `RunLoop`, `when_all` |
+| `:metadata` | attribute/stat metadata tables, `Value`, C conversion |
+| `:api` | `Context`, typed handles (`PonPort`, `Onu`, `Tcont` ...), events, `Subscription`, `OmciChannel` |
+
+Errors are values (`std::expected<T, pai::Error>`); exceptions are not used
+for control flow. Handles are cheap, copyable references to driver objects;
+lifetime is explicit through `remove()`, as in SAI.
+
+```cpp
+import pai;
+
+pai::Task<int> bring_up(pai::Context& ctx) {
+    auto profile = ctx.create_dba_profile({.assured_bps = 10'000'000, .max_bps = 100'000'000});
+    auto pon = ctx.create_pon_port({.index = 0, .tech = pai::Tech::XgsPon, .admin_up = true});
+    auto disc = ctx.subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuDiscovered)});
+
+    auto ev = co_await disc.next(10s);
+    auto onu = pon->create_onu({.serial = ev->as<pai::OnuDiscovered>()->serial, .onu_id = 1});
+    if (auto r = co_await onu->activate(); !r) co_return 1;      // PLOAM + ranging in the driver
+    auto tc = onu->create_tcont({.alloc_id = 1025, .dba_profile = profile->id()});
+    tc->create_gem_port({.gem_id = 1025});
+    co_return 0;
+}
+```
+
+### Southbound: `pai_drv.h`
+
+A plain C99 header. A driver is a shared library exporting one symbol,
+`pai_drv_get_api`, which returns a table of function pointers
+(`pai_drv_api_t`): `initialize`, `shutdown`, `create_object`,
+`remove_object`, `set_attribute`, `get_attribute`, `get_stats`,
+`object_type_query`, `query_object_support`, `query_attr_capability`,
+`omci_send`, and optional `create_objects_bulk`.
+
+The core validates every call against the metadata tables before it reaches
+the driver (unknown attribute, wrong value kind, read-only, missing
+mandatory). Drivers still validate semantic constraints (ID ranges,
+uniqueness, dependencies) and report them with SAI-like status codes.
+
+Notifications flow up through one callback registered at `initialize`. The
+core copies the payload and marshals it onto the application's `RunLoop`, so
+application code never runs on a driver thread.
+
+See [ADR 0002](adr/0002-two-layer-abi.md).
+
+## Concurrency model
+
+- One `RunLoop` per `Context` (or a shared one passed to `Context::open`).
+  It is a single-threaded executor with timers; `block_on` runs it until a
+  task completes.
+- `Task<T>` is a lazy coroutine with symmetric transfer. `RunLoop::spawn`
+  starts detached tasks; `when_all` joins a batch.
+- `Subscription` is a bounded queue of filtered events. It starts buffering
+  when created, so subscribe *before* triggering the action you wait for
+  (`Onu::activate` does exactly that). Overflow drops the oldest event and is
+  counted in `dropped()`.
+- Driver entry points are synchronous and must be thread-safe; drivers do
+  their own work on internal threads and report completion through
+  notifications.
+
+`stdexec` was in the original plan; see
+[ADR 0004](adr/0004-own-coroutine-runtime.md) for why 0.1 ships its own small
+runtime instead.
+
+## Activation flow (as implemented by vpai)
+
+```mermaid
+sequenceDiagram
+  participant App
+  participant Core as pai core
+  participant Drv as driver
+  participant ONU
+  Drv->>ONU: Burst_Profile (periodic, per enabled PON)
+  ONU->>Drv: Serial_Number_ONU
+  Drv-->>App: OnuDiscovered(sn)
+  App->>Core: create ONU {sn, onu_id}
+  App->>Core: Onu::activate() = set admin_state=up, wait O5
+  Drv->>ONU: Assign_ONU-ID
+  ONU->>Drv: Acknowledge
+  Drv-->>App: OnuStateChanged(O1->O4)
+  opt auth_mode = password
+    Drv->>ONU: Request_Registration
+    ONU->>Drv: Registration(password)
+  end
+  Drv->>ONU: Ranging_Time(EqD)
+  ONU->>Drv: Acknowledge
+  Drv-->>App: OnuStateChanged(O4->O5)  (= OnuActivated)
+  App->>Core: create T-CONT {alloc_id, profile}
+  Drv->>ONU: Assign_Alloc-ID
+  ONU->>Drv: Acknowledge
+  Drv-->>App: TcontStateChanged(Assigned)
+```
+
+Each step is retried (`step_retries`) after `step_timeout_ms`; when retries
+run out the driver raises SUF and emits `OnuActivationFailed(Timeout)`.
+A password mismatch emits `OnuActivationFailed(Auth)`, raises the
+authentication alarm and blocks the serial number until the ONU object is
+recreated.
+
+## Fault detection
+
+| Condition | Detection in vpai | PAI event |
+| --- | --- | --- |
+| Loss of signal / PLOAM (LOBi) | `los_threshold` consecutive keep-alive probes (Power_Consumption_Inquiry every `keepalive_ms`) without a reply, or an active ONU re-announcing its serial number | `OnuAlarmChanged(Los, raised)`, `OnuStateChanged(O5->O1)`, T-CONTs back to `Pending` |
+| Dying gasp (DGi) | Power-off event on the `commands` topic (the simulator does not model the DG flag in upstream bursts) | `OnuAlarmChanged(DyingGasp, raised)` |
+| Start-up failure (SUFi) | Activation step retries exhausted | `OnuAlarmChanged(StartupFailure)`, `OnuActivationFailed(Timeout)` |
+| Authentication | Registration password mismatch | `OnuAlarmChanged(AuthFailure)`, `OnuActivationFailed(Auth)` |
+
+All alarms clear when the ONU next reaches O5. Real chips detect LOBi and DGi
+in hardware; the contract at the PAI boundary is the same.
+
+## DBA
+
+The driver owns the DBA engine. `DbaProfile` carries the TR-385 / G.983.4
+style traffic descriptor (fixed, assured, maximum, additional eligibility).
+vpai implements a three-pass allocator per cycle (`dba_cycle_ms`): fixed
+bandwidth first, then assured up to the reported queue occupancy, then the
+remainder water-filled among non-assured / best-effort T-CONTs up to their
+maximum. Grants are published as a `GrantBatch` on `dba.grants`.
+
+## Versioning
+
+`PAI_API_VERSION` is `major << 16 | minor`. The core refuses drivers with a
+different major. Minor additions must be backward compatible:
+
+- new object types, attributes, stats and notification types are appended;
+- new function-table members are appended at the end of `pai_drv_api_t`
+  and are optional (NULL = not supported); the core checks the driver's minor
+  before touching them;
+- a driver advertises optional behaviour through `query_object_support` and
+  `query_attr_capability`, never through version checks in applications.
+
+Vendor extensions use attribute IDs from `PAI_ATTR_CUSTOM_RANGE_START`
+(0x10000000); the core passes them through without metadata validation.
+
+## Designed, not implemented in 0.1
+
+### Warm restart
+
+Modelled on SAI warm boot. On a planned restart the application calls
+`shutdown` with a `warm=true` option; the driver persists its object table
+(IDs, attributes, Alloc/GEM assignments) and leaves the PON MAC forwarding.
+After restart `initialize` receives `warm_boot=1` and the persisted state;
+the application replays its intended configuration as `create` calls, which
+the driver reconciles against what is live (same attributes: return the
+existing OID; different: apply as `set`; missing: create). Objects not
+replayed within a reconcile window are removed. ONUs stay in O5 throughout;
+ranging is not repeated.
+
+### Type-B protection
+
+A `ProtectionGroup` object binding two `PonPort`s (working, protect) with
+attributes `mode` (revertive / non-revertive), `wtr_sec`, `hold_off_ms` and
+read-only `active_port`. ONU, T-CONT and GEM objects are created once on the
+group and mirrored by the driver; a switchover emits
+`ProtectionSwitched{from, to, reason}`. Detection (LOS on the working
+channel termination) is the driver's job, matching TR-385's
+channel-pair model.
+
+### Multiple OLT chips
+
+One `Context` per chip instance. Contexts can share a `RunLoop`, so an
+application drives a whole shelf from one thread. The driver configuration
+selects the instance (`olt_id`, PCI address ...). No global state exists in
+the core.
+
+### Mapping to SAI
+
+The `Flow` object (classification, VLAN actions, GEM mapping) is reserved.
+The intent is that the forwarding side of an OLT is described with SAI objects
+(ports, bridge ports, VLANs, ACLs, policers) and that a GEM port appears to SAI
+as a sub-port of the PON port: `pai GemPort` maps to a SAI bridge port with
+the GEM ID as its tag, and `pai DbaProfile` provides the upstream scheduler
+parameters that SAI QoS objects cannot express.
+
+## Testing strategy
+
+| Level | What | Where |
+| --- | --- | --- |
+| Unit | serial numbers, metadata tables, run loop, core validation against a mock driver, C99 header compile | `tests/unit` |
+| Conformance | activation, provisioning, ID ranges, dependencies, OMCI passthrough, LOS, dying gasp, authentication, admin down; runs against any driver (`PAI_CONFORMANCE_DRIVER`) | `tests/conformance` |
+| Tool | `paictl bringup` over vpai's loopback transport with 64 ONUs | `tests/CMakeLists.txt` |
+| End-to-end | `paictl bringup` over Kafka against gopon's ont-simulator with 1024 ONUs, plus LOS and dying gasp | `tests/e2e/run.sh` |

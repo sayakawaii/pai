@@ -1,0 +1,143 @@
+# PAI object model (API 0.1)
+
+Every object has a type, a 64-bit object ID assigned by the driver, a parent,
+and attributes. Attribute flags follow SAI:
+
+| Flag | Meaning |
+| --- | --- |
+| MC | mandatory on create |
+| CO | create only (cannot be set later) |
+| CS | create and set |
+| RO | read only |
+
+The authoritative table is `src/core/metadata.cpp`; the C identifiers live in
+`include/pai/drv/pai_drv.h`.
+
+```mermaid
+flowchart TB
+  OLT --> PON["PonPort (channel termination)"]
+  OLT --> PROF[DbaProfile]
+  PON --> ONU
+  PON --> TRX[Transceiver]
+  ONU --> TC["Tcont (Alloc-ID)"]
+  TC --> GEM[GemPort]
+  TC -.uses.-> PROF
+  GEM -.reserved.-> FLOW[Flow]
+```
+
+## Olt (implicit, created by `initialize`)
+
+| Attribute | Type | Flags | Notes |
+| --- | --- | --- | --- |
+| vendor | chardata | RO | |
+| model | chardata | RO | |
+| max_pon_ports | u32 | RO | |
+| omci_format | u32 | RO | `G988_BINARY` (baseline/extended message bytes) or `JSON` (vpai, gopon envelope) |
+| driver_version | chardata | RO | |
+
+## PonPort
+
+Parent: OLT. One per channel termination (per wavelength pair for NG-PON2).
+
+| Attribute | Type | Flags | Notes |
+| --- | --- | --- | --- |
+| index | u32 | MC, CO | physical port index |
+| tech | u32 | MC, CO | GPON, XG-PON, XGS-PON, NG-PON2, 50G-PON; EPON values reserved |
+| admin_state | bool | CS | enabling starts discovery |
+| oper_status | u32 | RO | |
+| auth_mode | u32 | CS | serial number only, or serial number + password (Registration) |
+| encryption | bool | CS | run key exchange when ONUs activate |
+| key_rotate_sec | u32 | CS | 0 = no periodic rotation |
+| keepalive_ms | u32 | CS | ONU liveness probe period |
+| los_threshold | u32 | CS | missed probes before LOS |
+| onu_count | u32 | RO | |
+| min/max_onu_id, min/max_alloc_id, min/max_gem_id | u16 | RO | technology ranges |
+
+Stats: ds_ploam_tx, us_ploam_rx, sn_rx, omci_tx, omci_rx, dba_cycles.
+
+## Onu
+
+Parent: PonPort. Created by the application, usually in reaction to
+`OnuDiscovered`. Pre-provisioning (creating an ONU before it is seen) is
+allowed.
+
+| Attribute | Type | Flags | Notes |
+| --- | --- | --- | --- |
+| pon_port | oid | RO | |
+| serial_number | sn | MC, CO | unique per OLT |
+| onu_id | u16 | MC, CO | unique per PON; 0..253 GPON, 0..1020 XG(S)-PON / NG-PON2 |
+| password | chardata | CS | Registration ID when auth_mode = password |
+| admin_state | bool | CS | up = activate, down = Deactivate_ONU-ID |
+| state | u32 | RO | O1..O9 per G.9807.1 |
+| eqd | u32 | RO | assigned equalization delay |
+| omcc_gem_id | u16 | RO | OMCC port, equals the ONU-ID in XG(S)-PON |
+| power_mw | u32 | RO | last Power_Consumption_Report |
+| last_fail | u32 | RO | last activation failure reason |
+
+Stats: activations, los_events, omci_tx, omci_rx, ploam_rx, key_rotations.
+
+## Tcont
+
+Parent: Onu.
+
+| Attribute | Type | Flags | Notes |
+| --- | --- | --- | --- |
+| onu | oid | RO | |
+| alloc_id | u16 | MC, CO | unique per PON; 256..4095 GPON, 1024..16383 otherwise |
+| dba_profile | oid | MC, CS | |
+| state | u32 | RO | pending until the ONU acknowledges Assign_Alloc-ID |
+
+Stats: granted_bytes, reported_bytes.
+
+## GemPort
+
+Parent: Tcont.
+
+| Attribute | Type | Flags | Notes |
+| --- | --- | --- | --- |
+| tcont | oid | RO | |
+| gem_id | u16 | MC, CO | unique per PON; 256..4094 GPON, 1024..65534 otherwise |
+| direction | u32 | CO | bidirectional or downstream-only (multicast) |
+| encrypted | bool | CS | |
+
+## DbaProfile
+
+Parent: OLT. Traffic descriptor shared by T-CONTs.
+
+| Attribute | Type | Flags | Notes |
+| --- | --- | --- | --- |
+| fixed_bps | u64 | CS | |
+| assured_bps | u64 | CS | |
+| max_bps | u64 | CS | must be ≥ fixed + assured |
+| additional | u32 | CS | none, non-assured, best-effort |
+
+A profile in use by a T-CONT cannot be removed (`OBJECT_IN_USE`).
+
+## Transceiver
+
+Parent: PonPort. Read-only DDM values (temperature, voltage, tx_bias,
+tx_power).
+
+## Flow (reserved)
+
+Type ID allocated so drivers can report "not supported" through
+`query_object_support`. See design.md, "Mapping to SAI".
+
+## Notifications
+
+| Notification | Object | Payload |
+| --- | --- | --- |
+| ONU_DISCOVERED | NULL | serial number, upstream line rate |
+| ONU_STATE_CHANGE | ONU | from, to (reaching O5 is "OnuActivated") |
+| ONU_ACTIVATION_FAILED | ONU | timeout, auth, admin-down, ID conflict |
+| ONU_ALARM | ONU | LOS, dying gasp, rogue, SUF, DF, auth failure; raised/cleared |
+| OMCI_RX | ONU | raw OMCI bytes |
+| KEY_ROTATED | ONU | key index |
+| PON_STATE_CHANGE | PON | oper status |
+| TCONT_STATE_CHANGE | T-CONT | pending / assigned |
+
+## Removal rules
+
+An object cannot be removed while it has children or is referenced:
+PonPort with ONUs, ONU with T-CONTs, T-CONT with GEM ports, DbaProfile used by
+a T-CONT. The driver returns `PAI_STATUS_OBJECT_IN_USE`.
