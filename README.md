@@ -53,6 +53,12 @@ build/dev/tools/paictl/paictl bringup --driver build/dev/drivers/vpai/libpai_drv
 GOPON_DIR=~/project/gopon tests/e2e/run.sh
 ```
 
+Reference run (WSL2 laptop, gopon ont-simulator, 1024 ONUs on 16 XGS-PON
+ports): all ONUs discovered, activated (O5), given a T-CONT and GEM port, and
+MIB-uploaded over OMCI in 31.5 s end to end; per-ONU activation p50 795 ms,
+p99 1318 ms. LOS (`inject_los`) and dying gasp (`onu_power_off`) on PON 0 were
+both reported and the ONUs re-activated.
+
 ## API at a glance
 
 ```cpp
