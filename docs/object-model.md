@@ -17,6 +17,9 @@ The authoritative table is `src/core/metadata.cpp`; the C identifiers live in
 flowchart TB
   OLT --> PON["PonPort (channel termination)"]
   OLT --> PROF[DbaProfile]
+  OLT --> PG[ProtectionGroup]
+  PG -.working / protect.-> PON
+  PG --> ONU
   PON --> ONU
   PON --> TRX[Transceiver]
   ONU --> TC["Tcont (Alloc-ID)"]
@@ -120,6 +123,23 @@ A profile in use by a T-CONT cannot be removed (`OBJECT_IN_USE`).
 Parent: PonPort. Read-only DDM values (temperature, voltage, tx_bias,
 tx_power).
 
+## ProtectionGroup (0.2)
+
+Parent: OLT. A Type-B pair of PON ports; see design.md, "Type-B protection".
+
+| Attribute | Type | Flags | Notes |
+| --- | --- | --- | --- |
+| working_port | oid | MC CO | idle PON port (no ONUs), not in another group |
+| protect_port | oid | MC CO | same technology as the working port |
+| revertive | bool | CS | default true |
+| wtr_sec | u32 | CS | wait-to-restore, default 300 |
+| hold_off_ms | u32 | CS | default 0 |
+| active_port | oid | RO | |
+| command | u32 | CS | `CLEAR`, `LOCKOUT`, `FORCED_SWITCH`, `MANUAL_SWITCH` (G.808.1) |
+| switch_count | u32 | RO | |
+
+ONUs created under a group report the group as their `pon_port`.
+
 ## Flow (reserved)
 
 Type ID allocated so drivers can report "not supported" through
@@ -137,9 +157,10 @@ Type ID allocated so drivers can report "not supported" through
 | KEY_ROTATED | ONU | key index |
 | PON_STATE_CHANGE | PON | oper status |
 | TCONT_STATE_CHANGE | T-CONT | pending / assigned |
+| PROTECTION_SWITCH (0.2) | ProtectionGroup | previously active port, reason (signal fail, WTR expired, command); `pon_port` is the new active port |
 
 ## Removal rules
 
 An object cannot be removed while it has children or is referenced:
-PonPort with ONUs, ONU with T-CONTs, T-CONT with GEM ports, DbaProfile used by
-a T-CONT. The driver returns `PAI_STATUS_OBJECT_IN_USE`.
+PonPort with ONUs or in a protection group, ProtectionGroup with ONUs, ONU
+with T-CONTs, T-CONT with GEM ports, DbaProfile used by a T-CONT. The driver returns `PAI_STATUS_OBJECT_IN_USE`.

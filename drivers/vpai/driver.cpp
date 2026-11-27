@@ -220,6 +220,7 @@ pai_object_type_t Driver::type_of(pai_object_id_t oid) const {
     case PAI_OBJECT_TYPE_GEM_PORT: exists = gems_.count(oid) != 0; break;
     case PAI_OBJECT_TYPE_DBA_PROFILE: exists = profiles_.count(oid) != 0; break;
     case PAI_OBJECT_TYPE_TRANSCEIVER: exists = trxs_.count(oid) != 0; break;
+    case PAI_OBJECT_TYPE_PROTECTION_GROUP: exists = groups_.count(oid) != 0; break;
     default: break;
     }
     return exists ? static_cast<pai_object_type_t>(oid >> 48) : PAI_OBJECT_TYPE_NULL;
@@ -246,10 +247,13 @@ pai_status_t Driver::create_locked(pai_object_type_t type, pai_object_id_t paren
         rc = parent == olt_oid_ ? create_pon(count, attrs, oid) : PAI_STATUS_INVALID_OBJECT_ID;
         break;
     case PAI_OBJECT_TYPE_ONU: {
-        auto it = pons_.find(parent);
-        rc = it == pons_.end() ? PAI_STATUS_INVALID_OBJECT_ID : create_onu(it->second, count, attrs, oid);
+        auto* home = onu_home(parent);
+        rc = home ? create_onu(*home, parent, count, attrs, oid) : PAI_STATUS_INVALID_OBJECT_ID;
         break;
     }
+    case PAI_OBJECT_TYPE_PROTECTION_GROUP:
+        rc = parent == olt_oid_ ? create_group(count, attrs, oid) : PAI_STATUS_INVALID_OBJECT_ID;
+        break;
     case PAI_OBJECT_TYPE_TCONT: {
         auto it = onus_.find(parent);
         rc = it == onus_.end() ? PAI_STATUS_INVALID_OBJECT_ID : create_tcont(it->second, count, attrs, oid);
@@ -307,8 +311,8 @@ pai_status_t Driver::create_pon(std::uint32_t count, const pai_attribute_t* attr
     return PAI_STATUS_SUCCESS;
 }
 
-pai_status_t Driver::create_onu(PonObj& pon, std::uint32_t count, const pai_attribute_t* attrs,
-                                pai_object_id_t* oid) {
+pai_status_t Driver::create_onu(PonObj& pon, pai_object_id_t parent, std::uint32_t count,
+                                const pai_attribute_t* attrs, pai_object_id_t* oid) {
     const auto* sn = find(count, attrs, PAI_ONU_ATTR_SERIAL_NUMBER);
     const auto* id = find(count, attrs, PAI_ONU_ATTR_ONU_ID);
     if (!sn || !id) return PAI_STATUS_MANDATORY_ATTR_MISSING;
@@ -319,6 +323,7 @@ pai_status_t Driver::create_onu(PonObj& pon, std::uint32_t count, const pai_attr
     OnuObj onu;
     onu.oid = make_oid(PAI_OBJECT_TYPE_ONU);
     onu.pon = pon.oid;
+    onu.parent = parent;
     onu.sn = s;
     onu.id = id->value.u16;
     if (const auto* pw = find(count, attrs, PAI_ONU_ATTR_PASSWORD))
@@ -417,7 +422,7 @@ pai_status_t Driver::remove(pai_object_id_t oid) {
 pai_status_t Driver::remove_locked(pai_object_id_t oid) {
     pai_status_t rc = PAI_STATUS_INVALID_OBJECT_ID;
     if (auto it = pons_.find(oid); it != pons_.end()) {
-        if (!it->second.by_id.empty()) {
+        if (!it->second.by_id.empty() || it->second.group) {
             rc = PAI_STATUS_OBJECT_IN_USE;
         } else {
             for (auto t = trxs_.begin(); t != trxs_.end();)
@@ -464,6 +469,8 @@ pai_status_t Driver::remove_locked(pai_object_id_t oid) {
         rc = it->second.users ? PAI_STATUS_OBJECT_IN_USE : (profiles_.erase(it), PAI_STATUS_SUCCESS);
     } else if (trxs_.erase(oid)) {
         rc = PAI_STATUS_SUCCESS;
+    } else if (groups_.count(oid)) {
+        rc = remove_group(oid);
     }
     if (rc == PAI_STATUS_SUCCESS) unconfirmed_.erase(oid);
     return rc;
@@ -529,6 +536,8 @@ pai_status_t Driver::set(pai_object_id_t oid, const pai_attribute_t* attr) {
             }
         } else if (trxs_.count(oid)) {
             rc = PAI_STATUS_ATTR_NOT_SETTABLE;
+        } else if (auto gr = groups_.find(oid); gr != groups_.end()) {
+            rc = set_group(gr->second, *attr);
         }
     }
     flush();
@@ -545,7 +554,7 @@ pai_status_t Driver::set_pon(PonObj& pon, const pai_attribute_t& a) {
             pon.next_beacon = now;
             pon.next_dba = now + milliseconds(cfg_.dba_cycle_ms);
             if (pon.key_rotate_sec) pon.next_key_rotate = now + std::chrono::seconds(pon.key_rotate_sec);
-            set_oper(pon, PAI_OPER_STATUS_UP);
+            update_oper(pon);
         } else {
             for (auto& [_, oid] : pon.by_id) {
                 auto& onu = onus_.at(oid);
@@ -574,6 +583,10 @@ pai_status_t Driver::set_pon(PonObj& pon, const pai_attribute_t& a) {
     case PAI_PON_PORT_ATTR_INDEX:
     case PAI_PON_PORT_ATTR_TECH:
         return PAI_STATUS_ATTR_NOT_SETTABLE;
+    case VPAI_PON_ATTR_TRUNK_FAIL:
+        pon.trunk_fail = a.value.booldata;
+        update_oper(pon);
+        return PAI_STATUS_SUCCESS;
     default:
         return a.id < PAI_ATTR_CUSTOM_RANGE_START ? PAI_STATUS_ATTR_NOT_SETTABLE : PAI_STATUS_INVALID_ATTRIBUTE;
     }
@@ -650,6 +663,7 @@ pai_status_t Driver::get_one(pai_object_id_t oid, pai_attribute_t& a) {
         case PAI_PON_PORT_ATTR_MAX_ALLOC_ID: v.u16 = r.alloc_max; break;
         case PAI_PON_PORT_ATTR_MIN_GEM_ID: v.u16 = r.gem_min; break;
         case PAI_PON_PORT_ATTR_MAX_GEM_ID: v.u16 = r.gem_max; break;
+        case VPAI_PON_ATTR_TRUNK_FAIL: v.booldata = p.trunk_fail; break;
         default: return PAI_STATUS_INVALID_ATTRIBUTE;
         }
         return PAI_STATUS_SUCCESS;
@@ -657,7 +671,7 @@ pai_status_t Driver::get_one(pai_object_id_t oid, pai_attribute_t& a) {
     if (auto it = onus_.find(oid); it != onus_.end()) {
         const auto& o = it->second;
         switch (a.id) {
-        case PAI_ONU_ATTR_PON_PORT: v.oid = o.pon; break;
+        case PAI_ONU_ATTR_PON_PORT: v.oid = o.parent; break;
         case PAI_ONU_ATTR_SERIAL_NUMBER: v.sn = sn_c(o.sn); break;
         case PAI_ONU_ATTR_ONU_ID: v.u16 = o.id; break;
         case PAI_ONU_ATTR_PASSWORD: put_chars(a, o.password); break;
@@ -718,6 +732,7 @@ pai_status_t Driver::get_one(pai_object_id_t oid, pai_attribute_t& a) {
         }
         return PAI_STATUS_SUCCESS;
     }
+    if (auto it = groups_.find(oid); it != groups_.end()) return get_group(it->second, a);
     return PAI_STATUS_INVALID_OBJECT_ID;
 }
 
@@ -759,6 +774,10 @@ pai_status_t Driver::capability(pai_object_type_t type, pai_attr_id_t attr, pai_
         cap->get_implemented = attr != VPAI_OLT_ATTR_INJECT_COMMAND;
         return PAI_STATUS_SUCCESS;
     case PAI_OBJECT_TYPE_PON_PORT:
+        if (attr == VPAI_PON_ATTR_TRUNK_FAIL) {
+            cap->set_implemented = true;
+            return PAI_STATUS_SUCCESS;
+        }
         if (attr > PAI_PON_PORT_ATTR_MAX_GEM_ID) return PAI_STATUS_INVALID_ATTRIBUTE;
         cap->create_implemented = attr <= PAI_PON_PORT_ATTR_LOS_THRESHOLD && attr != PAI_PON_PORT_ATTR_OPER_STATUS;
         cap->set_implemented = cap->create_implemented && attr >= PAI_PON_PORT_ATTR_ADMIN_STATE;
@@ -789,6 +808,13 @@ pai_status_t Driver::capability(pai_object_type_t type, pai_attr_id_t attr, pai_
     case PAI_OBJECT_TYPE_TRANSCEIVER:
         if (attr > PAI_TRANSCEIVER_ATTR_TX_POWER) return PAI_STATUS_INVALID_ATTRIBUTE;
         cap->create_implemented = attr == PAI_TRANSCEIVER_ATTR_PON_PORT;
+        return PAI_STATUS_SUCCESS;
+    case PAI_OBJECT_TYPE_PROTECTION_GROUP:
+        if (attr > PAI_PROTECTION_GROUP_ATTR_SWITCH_COUNT) return PAI_STATUS_INVALID_ATTRIBUTE;
+        cap->create_implemented = attr != PAI_PROTECTION_GROUP_ATTR_ACTIVE_PORT &&
+                                  attr != PAI_PROTECTION_GROUP_ATTR_SWITCH_COUNT;
+        cap->set_implemented = cap->create_implemented && attr >= PAI_PROTECTION_GROUP_ATTR_REVERTIVE;
+        if (attr == PAI_PROTECTION_GROUP_ATTR_COMMAND) range(0, PAI_PROTECTION_COMMAND_MANUAL_SWITCH);
         return PAI_STATUS_SUCCESS;
     default:
         return PAI_STATUS_NOT_SUPPORTED;
@@ -879,7 +905,7 @@ void Driver::handle(const Message& m, Clock::time_point now) {
 
 void Driver::on_ploam(const PloamFrame& f, Clock::time_point now) {
     auto* pon = pon_by_index(f.pon);
-    if (!pon || !pon->admin) return;
+    if (!pon || !pon->admin || upstream_blocked(*pon)) return;
     ++pon->stats[PAI_PON_PORT_STAT_US_PLOAM_RX];
     if (f.msg_id == us::kSerialNumberOnu) {
         on_serial_number(*pon, f, now);
@@ -943,8 +969,8 @@ void Driver::send_step(PonObj& pon, OnuObj& onu, Clock::time_point now) {
         send_ploam(pon, onu.id, ds::kRequestRegistration, "request_registration", json::object());
         break;
     case Step::WaitRangingAck:
-        // Synthetic equalization delay in bit periods at 2.48832 Gbit/s.
-        onu.eqd = 24000 + (onu.id * 37u) % 5000;
+    case Step::Reranging:
+        onu.eqd = eqd_for(onu);
         send_ploam(pon, onu.id, ds::kRangingTime, "ranging_time",
                    json{{"equalization_delay", onu.eqd}, {"delay_kind", 1}, {"delay_sign", 0}});
         break;
@@ -963,6 +989,8 @@ void Driver::on_ack(PonObj& pon, OnuObj& onu, const PloamFrame& f, Clock::time_p
         send_step(pon, onu, now);
     } else if (acked == ds::kRangingTime && onu.step == Step::WaitRangingAck) {
         become_active(pon, onu, now);
+    } else if (acked == ds::kRangingTime && onu.step == Step::Reranging) {
+        finish_rerange(pon, onu, now);
     } else if (acked == ds::kAssignAllocId) {
         for (auto toid : onu.tconts) {
             auto& t = tconts_.at(toid);
@@ -1027,7 +1055,9 @@ void Driver::become_active(PonObj& pon, OnuObj& onu, Clock::time_point now) {
 
 void Driver::lose_onu(PonObj& pon, OnuObj& onu, bool send_deactivate) {
     const bool was_active = onu.step == Step::Active;
-    if (send_deactivate && onu.step != Step::Idle && onu.step != Step::WaitAssignAck)
+    // Also while waiting for the Assign_ONU-ID ack: the ONU may hold the ID
+    // with its ack lost, and would otherwise sit in O3 without re-announcing.
+    if (send_deactivate && onu.step != Step::Idle)
         send_ploam(pon, onu.id, ds::kDeactivateOnuId, "deactivate_onu_id", json{{"mode", 0}});
     onu.step = Step::Idle;
     onu.key_seq = 0;
@@ -1059,8 +1089,10 @@ void Driver::rotate_key(PonObj& pon, OnuObj& onu) {
 
 void Driver::timers(Clock::time_point now) {
     if (reconciling_ && cfg_.reconcile_window_ms > 0 && now >= reconcile_deadline_) end_reconcile_locked();
+    for (auto& [_, g] : groups_) group_timers(g, now);
     for (auto& [_, pon] : pons_) {
-        if (!pon.admin) continue;
+        if (!pon.admin || standby(pon)) continue;
+        const bool hold = switch_pending(pon);
         if (now >= pon.next_beacon) {
             send_ploam(pon, kBroadcastOnuId, ds::kBurstProfile, "burst_profile",
                        json{{"profile_index", 0}, {"speed_bit", 1}});
@@ -1081,6 +1113,7 @@ void Driver::timers(Clock::time_point now) {
             case Step::WaitAssignAck:
             case Step::WaitRegistration:
             case Step::WaitRangingAck:
+            case Step::Reranging:
                 if (now < onu.deadline) break;
                 if (++onu.retries <= cfg_.step_retries) {
                     send_step(pon, onu, now);
@@ -1091,6 +1124,9 @@ void Driver::timers(Clock::time_point now) {
                 }
                 break;
             case Step::Active:
+                // Signal fail on the active port of a group: the switchover,
+                // not per-ONU LOS, handles it.
+                if (hold) break;
                 for (auto toid : onu.tconts) {
                     auto& t = tconts_.at(toid);
                     if (t.ack_pending && now >= t.deadline) assign_alloc(pon, onu, t, now);
@@ -1187,7 +1223,7 @@ void Driver::on_omci(const std::string& text, Clock::time_point now) {
     auto r = routing_of(msg);
     if (!r || (!r->olt.empty() && r->olt != cfg_.olt_id)) return;
     auto* pon = pon_by_index(r->pon);
-    if (!pon) return;
+    if (!pon || upstream_blocked(*pon)) return;
     auto* onu = onu_on(*pon, r->onu);
     if (!onu || onu->step != Step::Active) return;
     onu->last_rx = now;
@@ -1205,7 +1241,7 @@ void Driver::on_sr(const std::string& text, Clock::time_point now) {
     auto r = routing_of(sr);
     if (!r || (!r->olt.empty() && r->olt != cfg_.olt_id)) return;
     auto* pon = pon_by_index(r->pon);
-    if (!pon) return;
+    if (!pon || upstream_blocked(*pon)) return;
     auto* onu = onu_on(*pon, r->onu);
     if (!onu || onu->step != Step::Active) return;
     onu->last_rx = now;

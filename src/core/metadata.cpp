@@ -83,6 +83,15 @@ constexpr AttrMeta kAttrs[] = {
     {ObjectType::Transceiver, PAI_TRANSCEIVER_ATTR_TX_POWER, "tx_power", S32, RO},
 
     {ObjectType::Flow, PAI_FLOW_ATTR_GEM_PORT, "gem_port", Oid, MC | CO},
+
+    {ObjectType::ProtectionGroup, PAI_PROTECTION_GROUP_ATTR_WORKING_PORT, "working_port", Oid, MC | CO},
+    {ObjectType::ProtectionGroup, PAI_PROTECTION_GROUP_ATTR_PROTECT_PORT, "protect_port", Oid, MC | CO},
+    {ObjectType::ProtectionGroup, PAI_PROTECTION_GROUP_ATTR_REVERTIVE, "revertive", Bool, CS},
+    {ObjectType::ProtectionGroup, PAI_PROTECTION_GROUP_ATTR_WTR_SEC, "wtr_sec", U32, CS},
+    {ObjectType::ProtectionGroup, PAI_PROTECTION_GROUP_ATTR_HOLD_OFF_MS, "hold_off_ms", U32, CS},
+    {ObjectType::ProtectionGroup, PAI_PROTECTION_GROUP_ATTR_ACTIVE_PORT, "active_port", Oid, RO},
+    {ObjectType::ProtectionGroup, PAI_PROTECTION_GROUP_ATTR_COMMAND, "command", U32, CS},
+    {ObjectType::ProtectionGroup, PAI_PROTECTION_GROUP_ATTR_SWITCH_COUNT, "switch_count", U32, RO},
 };
 
 constexpr StatMeta kStats[] = {
@@ -142,6 +151,7 @@ std::string_view to_string(ObjectType type) noexcept {
     case ObjectType::DbaProfile: return "dba_profile";
     case ObjectType::Transceiver: return "transceiver";
     case ObjectType::Flow: return "flow";
+    case ObjectType::ProtectionGroup: return "protection_group";
     }
     return "unknown";
 }

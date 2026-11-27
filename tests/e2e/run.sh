@@ -10,6 +10,7 @@
 #   ONUS, PONS  fleet size                  (default: 1024 over 16 PONs)
 #   BUILD_DIR   pai build tree, repo-relative (default: build/dev)
 #   KEEP_STACK  leave containers running when set
+#   PAICTL_TESTS  bring-up checks (default: all of them)
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -19,6 +20,7 @@ PONS="${PONS:-16}"
 BUILD_DIR="${BUILD_DIR:-build/dev}"
 IMAGE="${PAI_DEV_IMAGE:-pai-dev}"
 TIMEOUT="${TIMEOUT:-600}"
+PAICTL_TESTS="${PAICTL_TESTS:---mib-upload --fault-test --protection-test --warm-restart-test}"
 
 command -v docker >/dev/null || { echo "docker not available, skipping"; exit 77; }
 [[ -f "$GOPON_DIR/docker-compose.yml" ]] || { echo "gopon not found at $GOPON_DIR, skipping"; exit 77; }
@@ -43,8 +45,11 @@ EOF
 
 compose() { docker compose --project-directory "$GOPON_DIR" -f "$GOPON_DIR/docker-compose.yml" -f "$WORK/override.yml" "$@"; }
 
+# The simulator's consumer group resumes from its committed offset, so it must
+# drain what paictl sent last (cold stop deactivates every ONU) before it
+# stops, or the next run's simulator replays it.
 cleanup() {
-  if [[ -z "${KEEP_STACK:-}" ]]; then compose stop ont-simulator >/dev/null 2>&1 || true; fi
+  if [[ -z "${KEEP_STACK:-}" ]]; then sleep 2; compose stop ont-simulator >/dev/null 2>&1 || true; fi
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -56,12 +61,13 @@ fi
 
 compose up -d --no-build --wait redpanda
 compose up -d --no-build --force-recreate ont-simulator
+sleep 3  # join the consumer group and consume any backlog before bring-up
 NETWORK="$(docker inspect gopon-redpanda --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}')"
 
 echo "running paictl bringup: $ONUS ONUs over $PONS PONs on network $NETWORK"
 docker run --rm --network "$NETWORK" -v "$REPO:/src" -w /src "$IMAGE" \
   "$BUILD_DIR/tools/paictl/paictl" bringup \
     --driver "$BUILD_DIR/drivers/vpai/libpai_drv_vpai.so" \
-    -c transport=kafka -c brokers=redpanda:9092 -c olt_id=olt-1 \
+    -c transport=kafka -c brokers=redpanda:9092 -c olt_id=olt-1 -c max_pon_ports=32 \
     --pons "$PONS" --onus "$ONUS" --timeout "$TIMEOUT" \
-    --mib-upload --fault-test --warm-restart-test
+    $PAICTL_TESTS

@@ -247,17 +247,50 @@ Function-table members added in 0.2 (`shutdown_warm`, `reconcile_end`) are
 only read from drivers whose minor version is at least 2;
 `Context::supports_warm_restart()` reports the result.
 
+## Type-B protection (API 0.2)
+
+Type B protects the OLT port and the feeder fibre: two PON ports reach the
+same ODN through a 2:N splitter, and one of them is active at a time
+(G.984.1 / G.987.1 / G.9807.1). Switching criteria and operator commands
+follow G.808.1 linear protection.
+
+```mermaid
+flowchart LR
+  W["PonPort working"] --- S((2:N splitter))
+  P["PonPort protect"] --- S
+  S --- O1[ONU] & O2[ONU] & O3[ONU]
+  G[ProtectionGroup] -.working.-> W
+  G -.protect.-> P
+  G --> O1 & O2 & O3
+```
+
+- A `ProtectionGroup` binds two idle PON ports of the same technology.
+  ONUs are created with the group as parent (`ProtectionGroup::create_onu`);
+  the member ports no longer accept ONUs of their own and cannot be removed
+  while grouped. Discovery events for the ODN carry the working port.
+- Signal fail (SF) is loss of all upstream on a port, i.e. the OLT-side view
+  of a feeder cut. With SF on the active port and the other port healthy,
+  the driver waits `hold_off_ms`, then switches. While the hold-off runs,
+  per-ONU LOS detection is suspended so that a switchover is not reported as
+  N independent ONU losses.
+- On a switchover each operational ONU sees a downstream interruption (O6);
+  the newly active port re-ranges it with Ranging_Time and it returns to O5
+  with its ONU-ID, Alloc-IDs and GEM ports unchanged. Applications see
+  `ProtectionSwitched{from, reason}` on the group (with `Event::pon` = the new
+  active port) and an O5→O6→O5 pair per ONU, but no LOS and no T-CONT change.
+- Request priority is lockout > forced switch > SF > manual switch >
+  wait-to-restore. In revertive mode the group returns to working after it
+  has been healthy for `wtr_sec`; non-revertive groups stay where they are.
+  Signal degrade is not modelled.
+- Both ports failed: no switch, and ONUs go LOS as on an unprotected PON.
+
+vpai emulates the feeder cut with the `VPAI_PON_ATTR_TRUNK_FAIL` extension
+attribute (upstream through the port stops and its oper status goes down).
+Because the simulated ONUs have a single PON index, vpai addresses the ODN by
+the working port's index whichever port is active; the protect port's own
+index carries no traffic.
+
 ## Designed, not yet implemented
-
-### Type-B protection
-
-A `ProtectionGroup` object binding two `PonPort`s (working, protect) with
-attributes `mode` (revertive / non-revertive), `wtr_sec`, `hold_off_ms` and
-read-only `active_port`. ONU, T-CONT and GEM objects are created once on the
-group and mirrored by the driver; a switchover emits
-`ProtectionSwitched{from, to, reason}`. Detection (LOS on the working
-channel termination) is the driver's job, matching TR-385's
-channel-pair model.
 
 ### Multiple OLT chips
 
@@ -280,6 +313,6 @@ parameters that SAI QoS objects cannot express.
 | Level | What | Where |
 | --- | --- | --- |
 | Unit | serial numbers, metadata tables, run loop, core validation against a mock driver, C99 header compile | `tests/unit` |
-| Conformance | activation, provisioning, ID ranges, dependencies, OMCI passthrough, LOS, dying gasp, authentication, admin down, warm restart; runs against any driver (`PAI_CONFORMANCE_DRIVER`) | `tests/conformance` |
-| Tool | `paictl bringup` over vpai's loopback transport with 64 ONUs; a warm restart of 32 provisioned ONUs | `tests/CMakeLists.txt` |
-| End-to-end | `paictl bringup` over Kafka against gopon's ont-simulator with 1024 ONUs, plus LOS, dying gasp and a warm restart under the live PON | `tests/e2e/run.sh` |
+| Conformance | activation, provisioning, ID ranges, dependencies, OMCI passthrough, LOS, dying gasp, authentication, admin down, feeder cut, Type-B switchover and commands, warm restart; runs against any driver (`PAI_CONFORMANCE_DRIVER`) | `tests/conformance` |
+| Tool | `paictl bringup` over vpai's loopback transport with 64 ONUs; Type-B switchover and revert plus a warm restart of 32 provisioned ONUs | `tests/CMakeLists.txt` |
+| End-to-end | `paictl bringup` over Kafka against gopon's ont-simulator with 1024 ONUs, plus LOS, dying gasp, a Type-B switchover of 64 ONUs and a warm restart under the live PON | `tests/e2e/run.sh` |

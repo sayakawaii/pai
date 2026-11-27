@@ -30,6 +30,7 @@ std::string_view to_string(EventKind k) noexcept {
     case EventKind::KeyRotated: return "key-rotated";
     case EventKind::PonStateChanged: return "pon-state";
     case EventKind::TcontStateChanged: return "tcont-state";
+    case EventKind::ProtectionSwitched: return "protection-switch";
     }
     return "unknown";
 }
@@ -49,6 +50,11 @@ std::string describe(const Event& e) {
         return std::format("{} oper={}", head, p->status == OperStatus::Up ? "up" : "down");
     if (auto* t = e.as<TcontStateChanged>())
         return std::format("{} {}", head, t->state == TcontState::Assigned ? "assigned" : "pending");
+    if (auto* p = e.as<ProtectionSwitched>()) {
+        constexpr std::string_view reasons[] = {"signal-fail", "wtr-expired", "command"};
+        const auto r = static_cast<std::size_t>(p->reason);
+        return std::format("{} from=0x{:x} reason={}", head, p->from.raw, r < 3 ? reasons[r] : "unknown");
+    }
     return head;
 }
 
@@ -109,6 +115,26 @@ Expected<std::uint32_t> PonPort::index() const { return get_as<std::uint32_t>(PA
 Subscription PonPort::subscribe(EventFilter filter) {
     filter.pon = id_;
     return ctx_->subscribe(filter);
+}
+
+// --- ProtectionGroup ------------------------------------------------------
+
+Expected<Onu> ProtectionGroup::create_onu(const OnuSpec& spec) {
+    auto id = ctx_->create(ObjectType::Onu, id_, onu_attrs(spec));
+    if (!id) return std::unexpected(id.error());
+    return Onu(ctx_, *id);
+}
+
+Expected<ObjectId> ProtectionGroup::active_port() const {
+    return get_as<ObjectId>(PAI_PROTECTION_GROUP_ATTR_ACTIVE_PORT);
+}
+
+Expected<void> ProtectionGroup::command(ProtectionCommand cmd) {
+    return set(PAI_PROTECTION_GROUP_ATTR_COMMAND, static_cast<std::uint32_t>(cmd));
+}
+
+Expected<std::uint32_t> ProtectionGroup::switch_count() const {
+    return get_as<std::uint32_t>(PAI_PROTECTION_GROUP_ATTR_SWITCH_COUNT);
 }
 
 // --- Onu ------------------------------------------------------------------

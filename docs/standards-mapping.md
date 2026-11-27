@@ -30,6 +30,14 @@ of the standard recognizes the objects.
 | ROGUE | G.9807.1 rogue ONU behaviour, TR-385 rogue detection | Reserved in vpai. |
 | AUTH_FAIL | Registration ID mismatch | |
 
+## Protection
+
+| PAI | Standard | Notes |
+| --- | --- | --- |
+| ProtectionGroup (working / protect port) | G.984.1, G.987.1, G.9807.1 PON protection, Type B (duplicated OLT ports and feeder fibre) | ONUs keep their registration; the new port re-ranges them. |
+| `command`, `revertive`, `wtr_sec`, `hold_off_ms`, request priority | G.808.1 linear protection (lockout of protection, forced switch, manual switch, wait-to-restore, hold-off) | Signal degrade is not modelled. |
+| Signal fail | Loss of all upstream bursts on the active port | Suppresses per-ONU LOBi while the hold-off timer runs. |
+
 ## Management channel
 
 | PAI | Standard | Notes |

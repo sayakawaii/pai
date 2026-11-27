@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -283,6 +284,146 @@ TEST_F(Conformance, AdminDownDeactivates) {
     ASSERT_TRUE(onu);
     ASSERT_TRUE(onu->deactivate());
     EXPECT_NE(*onu->state(), pai::OnuState::O5);
+}
+
+// Type-B protection. Fibre cuts are injected through vpai's TRUNK_FAIL hook,
+// so these run against vpai only.
+class Protection : public Conformance {
+protected:
+    void SetUp() override {
+        Conformance::SetUp();
+        if (ctx_->driver_name() != "vpai") GTEST_SKIP() << "needs vpai's trunk-fail hook";
+        if (!ctx_->supports(pai::ObjectType::ProtectionGroup)) GTEST_SKIP() << "no protection support";
+    }
+
+    pai::PonPort protect_port() {
+        auto p = ctx_->create_pon_port(
+            {.index = 1, .tech = pai::Tech::XgsPon, .admin_up = true, .keepalive_ms = 200, .los_threshold = 2});
+        EXPECT_TRUE(p) << p.error().describe();
+        return p ? *p : pai::PonPort{};
+    }
+
+    void cut(const pai::PonPort& p, bool fail) {
+        ASSERT_TRUE(ctx_->set(p.id(), pai::ObjectType::PonPort, VPAI_PON_ATTR_TRUNK_FAIL, fail));
+    }
+
+    // Waits for a switchover to `to`, then for every ONU to be back in O5.
+    pai::Task<std::optional<pai::ProtectionSwitched>> switched(pai::Subscription& sub, pai::ObjectId to,
+                                                               std::vector<pai::Onu> onus) {
+        std::optional<pai::ProtectionSwitched> sw;
+        std::set<pai::ObjectId> back;
+        const auto deadline = pai::Clock::now() + 10s;
+        while (pai::Clock::now() < deadline && (!sw || back.size() < onus.size())) {
+            auto ev = co_await sub.next(deadline - pai::Clock::now());
+            if (!ev) break;
+            if (auto* p = ev->as<pai::ProtectionSwitched>(); p && ev->pon == to) sw = *p;
+            if (auto* s = ev->as<pai::OnuStateChanged>(); s && sw && s->to == pai::OnuState::O5) back.insert(ev->object);
+            if (auto* a = ev->as<pai::OnuAlarmChanged>(); a && a->alarm == pai::OnuAlarm::Los && a->raised)
+                co_return std::nullopt;
+        }
+        if (back.size() < onus.size()) co_return std::nullopt;
+        co_return sw;
+    }
+};
+
+TEST_F(Conformance, TrunkFailureWithoutProtectionLosesOnus) {
+    if (ctx_->driver_name() != "vpai") GTEST_SKIP() << "needs vpai's trunk-fail hook";
+    auto p = pon();
+    auto onu = run(activate_one(p, 13));
+    ASSERT_TRUE(onu);
+    auto sub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuAlarmChanged)});
+    ASSERT_TRUE(ctx_->set(p.id(), pai::ObjectType::PonPort, VPAI_PON_ATTR_TRUNK_FAIL, true));
+    EXPECT_EQ(*p.oper_status(), pai::OperStatus::Down);
+    EXPECT_TRUE(run(expect_event(sub, [](const pai::Event& e) {
+        auto* a = e.as<pai::OnuAlarmChanged>();
+        return a->alarm == pai::OnuAlarm::Los && a->raised;
+    })));
+}
+
+TEST_F(Protection, SwitchesOnSignalFailAndReverts) {
+    auto w = pon();
+    auto p = protect_port();
+    auto g = ctx_->create_protection_group(
+        {.working = w.id(), .protect = p.id(), .revertive = true, .wtr_sec = 1, .hold_off_ms = 50});
+    ASSERT_TRUE(g) << g.error().describe();
+    EXPECT_EQ(*g->active_port(), w.id());
+
+    auto disc = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuDiscovered), .pon = w.id()});
+    auto sns = run(discover(disc, 3));
+    ASSERT_EQ(sns.size(), 3u);
+    EXPECT_FALSE(w.create_onu({.serial = sns[2], .onu_id = 3})) << "ONUs of a grouped port belong to the group";
+    std::vector<pai::Onu> onus;
+    for (std::uint16_t i = 0; i < 2; ++i) {
+        auto onu = g->create_onu({.serial = sns[i], .onu_id = static_cast<std::uint16_t>(i + 1)});
+        ASSERT_TRUE(onu) << onu.error().describe();
+        ASSERT_TRUE(run(onu->activate(10s)));
+        EXPECT_EQ(*onu->get_as<pai::ObjectId>(PAI_ONU_ATTR_PON_PORT), g->id());
+        onus.push_back(*onu);
+    }
+    auto tc = onus[0].create_tcont({.alloc_id = 1030, .dba_profile = profile_.id()});
+    ASSERT_TRUE(tc);
+    auto tsub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::TcontStateChanged)});
+    ASSERT_TRUE(run(expect_event(tsub, [](const pai::Event&) { return true; })));
+
+    auto sub = ctx_->subscribe({.kinds = pai::EventFilter::mask({pai::EventKind::ProtectionSwitched,
+                                                                 pai::EventKind::OnuStateChanged,
+                                                                 pai::EventKind::OnuAlarmChanged})});
+    cut(w, true);
+    auto sw = run(switched(sub, p.id(), onus));
+    ASSERT_TRUE(sw) << "no switchover to protect, or an ONU went LOS";
+    EXPECT_EQ(sw->from, w.id());
+    EXPECT_EQ(sw->reason, pai::SwitchReason::SignalFail);
+    EXPECT_EQ(*g->active_port(), p.id());
+    EXPECT_EQ(*g->switch_count(), 1u);
+    EXPECT_EQ(*tc->state(), pai::TcontState::Assigned);
+    EXPECT_EQ(*onus[0].onu_id(), 1);
+
+    // Revertive: back to working once it has been healthy for WTR.
+    cut(w, false);
+    const auto repaired = pai::Clock::now();
+    sw = run(switched(sub, w.id(), onus));
+    ASSERT_TRUE(sw);
+    EXPECT_EQ(sw->reason, pai::SwitchReason::WtrExpired);
+    EXPECT_GE(pai::Clock::now() - repaired, 1s);
+    EXPECT_EQ(*g->active_port(), w.id());
+}
+
+TEST_F(Protection, OperatorCommands) {
+    auto w = pon();
+    auto p = protect_port();
+    auto g = ctx_->create_protection_group({.working = w.id(), .protect = p.id(), .revertive = false});
+    ASSERT_TRUE(g);
+    auto onu = run(activate_one(w, 1));
+    ASSERT_FALSE(onu) << "the working port no longer takes ONUs directly";
+
+    auto disc = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuDiscovered)});
+    auto sns = run(discover(disc, 1));
+    ASSERT_EQ(sns.size(), 1u);
+    auto o = g->create_onu({.serial = sns[0], .onu_id = 1});
+    ASSERT_TRUE(o);
+    ASSERT_TRUE(run(o->activate(10s)));
+    auto sub = ctx_->subscribe({.kinds = pai::EventFilter::mask({pai::EventKind::ProtectionSwitched,
+                                                                 pai::EventKind::OnuStateChanged,
+                                                                 pai::EventKind::OnuAlarmChanged})});
+
+    ASSERT_TRUE(g->command(pai::ProtectionCommand::ForcedSwitch));
+    auto sw = run(switched(sub, p.id(), {*o}));
+    ASSERT_TRUE(sw);
+    EXPECT_EQ(sw->reason, pai::SwitchReason::Command);
+
+    // Non-revertive: clearing the command leaves traffic on protect.
+    ASSERT_TRUE(g->command(pai::ProtectionCommand::Clear));
+    EXPECT_FALSE(run(expect_event(sub, [](const pai::Event& e) { return e.kind == pai::EventKind::ProtectionSwitched; },
+                                  500ms)));
+    EXPECT_EQ(*g->active_port(), p.id());
+
+    // Lockout pulls traffic back to working and holds it there under SF.
+    ASSERT_TRUE(g->command(pai::ProtectionCommand::Lockout));
+    sw = run(switched(sub, w.id(), {*o}));
+    ASSERT_TRUE(sw);
+    EXPECT_EQ(*g->active_port(), w.id());
+    EXPECT_FALSE(g->remove()) << "a group with ONUs cannot be removed";
+    EXPECT_FALSE(w.remove()) << "a grouped port cannot be removed";
 }
 
 // Warm restart needs the emulated fibre to survive the driver, which only the

@@ -27,7 +27,8 @@ namespace vpai {
 
 using Clock = std::chrono::steady_clock;
 
-enum class Step { Idle, WaitAssignAck, WaitRegistration, WaitRangingAck, Active };
+// Reranging: an operational ONU re-ranged after a protection switchover (O6).
+enum class Step { Idle, WaitAssignAck, WaitRegistration, WaitRangingAck, Active, Reranging };
 
 struct PonObj {
     pai_object_id_t oid = 0;
@@ -40,6 +41,8 @@ struct PonObj {
     std::uint32_t key_rotate_sec = 0;
     std::uint32_t keepalive_ms = 2000;
     std::uint32_t los_threshold = 3;
+    pai_object_id_t group = 0;  // protection group this port belongs to
+    bool trunk_fail = false;    // emulated feeder fibre cut
     std::uint8_t seq = 0;
     std::uint64_t dba_cycle = 0;
     Clock::time_point next_beacon{};
@@ -56,7 +59,8 @@ struct PonObj {
 
 struct OnuObj {
     pai_object_id_t oid = 0;
-    pai_object_id_t pon = 0;
+    pai_object_id_t pon = 0;     // wire port (the working port under a group)
+    pai_object_id_t parent = 0;  // PON port or protection group
     Sn sn{};
     std::uint16_t id = 0;
     std::string password;
@@ -118,6 +122,23 @@ struct TrxObj {
     pai_object_id_t pon = 0;
 };
 
+// Type-B pair. ONUs live on the working port's wire index (the shared ODN);
+// the protect port carries no traffic of its own.
+struct GroupObj {
+    pai_object_id_t oid = 0;
+    pai_object_id_t working = 0;
+    pai_object_id_t protect = 0;
+    pai_object_id_t active = 0;
+    bool revertive = true;
+    std::uint32_t wtr_sec = 300;
+    std::uint32_t hold_off_ms = 0;
+    pai_protection_command_t command = PAI_PROTECTION_COMMAND_CLEAR;
+    std::uint32_t switches = 0;
+    bool holding = false;  // signal fail on the active port, hold-off running
+    Clock::time_point hold_off_until{};
+    Clock::time_point wtr_until{};
+};
+
 struct Settings {
     std::string olt_id = "olt-1";
     std::uint32_t max_pon_ports = 16;
@@ -167,7 +188,7 @@ private:
     pai_status_t create_locked(pai_object_type_t type, pai_object_id_t parent, std::uint32_t count,
                                const pai_attribute_t* attrs, pai_object_id_t* oid);
     pai_status_t create_pon(std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
-    pai_status_t create_onu(PonObj& pon, std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
+    pai_status_t create_onu(PonObj& pon, pai_object_id_t parent, std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
     pai_status_t create_tcont(OnuObj& onu, std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
     pai_status_t create_gem(TcontObj& t, std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
     pai_status_t create_profile(std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
@@ -185,6 +206,22 @@ private:
     // Removes `oid` and everything below it; returns the number of objects removed.
     std::uint32_t remove_tree(pai_object_id_t oid);
     std::uint32_t end_reconcile_locked();
+
+    // Protection (protection.cpp).
+    pai_status_t create_group(std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
+    pai_status_t remove_group(pai_object_id_t oid);
+    pai_status_t set_group(GroupObj& g, const pai_attribute_t& a);
+    pai_status_t get_group(const GroupObj& g, pai_attribute_t& a) const;
+    void group_timers(GroupObj& g, Clock::time_point now);
+    void switch_group(GroupObj& g, pai_object_id_t to, pai_protection_switch_reason_t why, Clock::time_point now);
+    void finish_rerange(PonObj& pon, OnuObj& onu, Clock::time_point now);
+    // The port an ONU created under `parent` is addressed on, or null.
+    PonObj* onu_home(pai_object_id_t parent);
+    bool upstream_blocked(const PonObj& wire) const;
+    bool switch_pending(const PonObj& wire) const;
+    bool standby(const PonObj& pon) const;
+    std::uint32_t eqd_for(const OnuObj& onu) const;
+    void update_oper(PonObj& pon);
 
     void worker();
     void handle(const Message& m, Clock::time_point now);
@@ -237,6 +274,7 @@ private:
     std::unordered_map<pai_object_id_t, GemObj> gems_;
     std::unordered_map<pai_object_id_t, ProfileObj> profiles_;
     std::unordered_map<pai_object_id_t, TrxObj> trxs_;
+    std::unordered_map<pai_object_id_t, GroupObj> groups_;
 
     bool warm_boot_ = false;
     bool reconciling_ = false;

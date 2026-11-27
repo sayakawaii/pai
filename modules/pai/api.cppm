@@ -45,6 +45,20 @@ enum class EventKind : std::uint32_t {
     KeyRotated = PAI_NOTIFICATION_KEY_ROTATED,
     PonStateChanged = PAI_NOTIFICATION_PON_STATE_CHANGE,
     TcontStateChanged = PAI_NOTIFICATION_TCONT_STATE_CHANGE,
+    ProtectionSwitched = PAI_NOTIFICATION_PROTECTION_SWITCH,
+};
+
+enum class ProtectionCommand : std::uint32_t {
+    Clear = PAI_PROTECTION_COMMAND_CLEAR,
+    Lockout = PAI_PROTECTION_COMMAND_LOCKOUT,
+    ForcedSwitch = PAI_PROTECTION_COMMAND_FORCED_SWITCH,
+    ManualSwitch = PAI_PROTECTION_COMMAND_MANUAL_SWITCH,
+};
+
+enum class SwitchReason : std::uint32_t {
+    SignalFail = PAI_PROTECTION_SWITCH_SIGNAL_FAIL,
+    WtrExpired = PAI_PROTECTION_SWITCH_WTR_EXPIRED,
+    Command = PAI_PROTECTION_SWITCH_COMMAND,
 };
 
 std::string_view to_string(EventKind k) noexcept;
@@ -76,6 +90,11 @@ struct PonStateChanged {
 struct TcontStateChanged {
     TcontState state = TcontState::Pending;
 };
+// Event::object is the group, Event::pon the newly active port.
+struct ProtectionSwitched {
+    ObjectId from;
+    SwitchReason reason = SwitchReason::SignalFail;
+};
 
 struct Event {
     EventKind kind;
@@ -83,7 +102,7 @@ struct Event {
     ObjectId object;
     Clock::time_point at;
     std::variant<OnuDiscovered, OnuStateChanged, OnuActivationFailed, OnuAlarmChanged,
-                 OmciReceived, KeyRotated, PonStateChanged, TcontStateChanged>
+                 OmciReceived, KeyRotated, PonStateChanged, TcontStateChanged, ProtectionSwitched>
         data;
 
     template <class T>
@@ -230,6 +249,15 @@ struct DbaProfileSpec {
     AttrList extra;
 };
 
+struct ProtectionGroupSpec {
+    ObjectId working;
+    ObjectId protect;
+    std::optional<bool> revertive;          // driver default: true
+    std::optional<std::uint32_t> wtr_sec;   // driver default: 300
+    std::optional<std::uint32_t> hold_off_ms;
+    AttrList extra;
+};
+
 struct TcontSpec {
     std::uint16_t alloc_id = 0;
     ObjectId dba_profile{};
@@ -356,6 +384,18 @@ public:
     Subscription subscribe(EventFilter filter = {});
 };
 
+// Type-B protected pair of PON ports. ONUs created here survive a switchover.
+class ProtectionGroup : public ObjectHandle {
+public:
+    ProtectionGroup() = default;
+    ProtectionGroup(Context* c, ObjectId id) : ObjectHandle(c, ObjectType::ProtectionGroup, id) {}
+
+    Expected<Onu> create_onu(const OnuSpec& spec);
+    Expected<ObjectId> active_port() const;
+    Expected<void> command(ProtectionCommand cmd);
+    Expected<std::uint32_t> switch_count() const;
+};
+
 // ---------------------------------------------------------------------------
 // Context: one loaded driver instance (= one OLT chip)
 // ---------------------------------------------------------------------------
@@ -395,6 +435,7 @@ public:
 
     Expected<PonPort> create_pon_port(const PonPortSpec& spec);
     Expected<DbaProfile> create_dba_profile(const DbaProfileSpec& spec);
+    Expected<ProtectionGroup> create_protection_group(const ProtectionGroupSpec& spec);
 
     Subscription subscribe(EventFilter filter = {}, std::size_t capacity = 8192);
 

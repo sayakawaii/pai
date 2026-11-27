@@ -18,4 +18,11 @@
 /* OLT, read-only, chardata: transport description ("loopback", "kafka://..."). */
 #define VPAI_OLT_ATTR_TRANSPORT (PAI_OLT_ATTR_CUSTOM_RANGE_START + 2)
 
+/*
+ * PON port, CS, bool: emulate a cut of the feeder fibre between this port and
+ * the splitter. Upstream through the port stops (its ONUs go LOS unless a
+ * protection group switches them over) and its oper status goes down.
+ */
+#define VPAI_PON_ATTR_TRUNK_FAIL (PAI_PON_PORT_ATTR_CUSTOM_RANGE_START + 1)
+
 #endif /* VPAI_EXT_H_ */

@@ -92,6 +92,10 @@ Event to_event(const pai_notification_t& n) {
     case PAI_NOTIFICATION_TCONT_STATE_CHANGE:
         e.data = TcontStateChanged{static_cast<TcontState>(n.data.tcont_state.state)};
         break;
+    case PAI_NOTIFICATION_PROTECTION_SWITCH:
+        e.data = ProtectionSwitched{ObjectId{n.data.protection_switch.from},
+                                    static_cast<SwitchReason>(n.data.protection_switch.reason)};
+        break;
     }
     return e;
 }
@@ -428,6 +432,17 @@ Expected<void> Context::omci_send(ObjectId onu, std::span<const std::uint8_t> fr
     return check(impl_->api->omci_send(impl_->drv, onu.raw, frame.data(),
                                        static_cast<std::uint32_t>(frame.size())),
                  "omci_send");
+}
+
+Expected<ProtectionGroup> Context::create_protection_group(const ProtectionGroupSpec& s) {
+    AttrList a{{PAI_PROTECTION_GROUP_ATTR_WORKING_PORT, s.working}, {PAI_PROTECTION_GROUP_ATTR_PROTECT_PORT, s.protect}};
+    if (s.revertive) a.emplace_back(PAI_PROTECTION_GROUP_ATTR_REVERTIVE, *s.revertive);
+    if (s.wtr_sec) a.emplace_back(PAI_PROTECTION_GROUP_ATTR_WTR_SEC, *s.wtr_sec);
+    if (s.hold_off_ms) a.emplace_back(PAI_PROTECTION_GROUP_ATTR_HOLD_OFF_MS, *s.hold_off_ms);
+    a.insert(a.end(), s.extra.begin(), s.extra.end());
+    auto id = create(ObjectType::ProtectionGroup, impl_->olt, a);
+    if (!id) return std::unexpected(id.error());
+    return ProtectionGroup(this, *id);
 }
 
 Expected<PonPort> Context::create_pon_port(const PonPortSpec& s) {

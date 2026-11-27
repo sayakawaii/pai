@@ -86,6 +86,7 @@ typedef enum pai_object_type_t {
     PAI_OBJECT_TYPE_DBA_PROFILE = 6, /* bandwidth envelope shared by T-CONTs  */
     PAI_OBJECT_TYPE_TRANSCEIVER = 7, /* PON-side optics (DDM)                 */
     PAI_OBJECT_TYPE_FLOW = 8,        /* classifier + VLAN action (reserved)   */
+    PAI_OBJECT_TYPE_PROTECTION_GROUP = 9, /* Type-B pair of PON ports (0.2)   */
     PAI_OBJECT_TYPE_MAX
 } pai_object_type_t;
 
@@ -291,6 +292,38 @@ typedef enum pai_transceiver_attr_t {
     PAI_TRANSCEIVER_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
 } pai_transceiver_attr_t;
 
+/*
+ * Type-B protection (G.984.1 / G.987.1 / G.9807.1 clause on PON protection):
+ * two PON ports reaching the same ODN through a 2:N splitter. ONUs are created
+ * with the group as parent and stay registered across a switchover; the
+ * driver re-ranges them on the newly active port. Switching criteria and
+ * commands follow G.808.1 linear protection.
+ */
+typedef enum pai_protection_command_t {
+    PAI_PROTECTION_COMMAND_CLEAR = 0,
+    PAI_PROTECTION_COMMAND_LOCKOUT = 1,       /* stay on working             */
+    PAI_PROTECTION_COMMAND_FORCED_SWITCH = 2, /* to protect, even under SF-W */
+    PAI_PROTECTION_COMMAND_MANUAL_SWITCH = 3  /* to protect if it is healthy */
+} pai_protection_command_t;
+
+typedef enum pai_protection_switch_reason_t {
+    PAI_PROTECTION_SWITCH_SIGNAL_FAIL = 0, /* active port lost all upstream */
+    PAI_PROTECTION_SWITCH_WTR_EXPIRED = 1, /* revertive return to working   */
+    PAI_PROTECTION_SWITCH_COMMAND = 2      /* lockout, forced or manual     */
+} pai_protection_switch_reason_t;
+
+typedef enum pai_protection_group_attr_t {
+    PAI_PROTECTION_GROUP_ATTR_WORKING_PORT = 0, /* oid MC CO                    */
+    PAI_PROTECTION_GROUP_ATTR_PROTECT_PORT = 1, /* oid MC CO                    */
+    PAI_PROTECTION_GROUP_ATTR_REVERTIVE = 2,    /* bool CS, default true        */
+    PAI_PROTECTION_GROUP_ATTR_WTR_SEC = 3,      /* u32 CS, default 300          */
+    PAI_PROTECTION_GROUP_ATTR_HOLD_OFF_MS = 4,  /* u32 CS, default 0            */
+    PAI_PROTECTION_GROUP_ATTR_ACTIVE_PORT = 5,  /* oid RO                       */
+    PAI_PROTECTION_GROUP_ATTR_COMMAND = 6,      /* u32 pai_protection_command_t CS */
+    PAI_PROTECTION_GROUP_ATTR_SWITCH_COUNT = 7, /* u32 RO                       */
+    PAI_PROTECTION_GROUP_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
+} pai_protection_group_attr_t;
+
 typedef enum pai_flow_attr_t {
     PAI_FLOW_ATTR_GEM_PORT = 0,             /* oid MC CO (reserved for 0.2)    */
     PAI_FLOW_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
@@ -350,13 +383,16 @@ typedef enum pai_notification_type_t {
     PAI_NOTIFICATION_OMCI_RX = 4,
     PAI_NOTIFICATION_KEY_ROTATED = 5,
     PAI_NOTIFICATION_PON_STATE_CHANGE = 6,
-    PAI_NOTIFICATION_TCONT_STATE_CHANGE = 7
+    PAI_NOTIFICATION_TCONT_STATE_CHANGE = 7,
+    PAI_NOTIFICATION_PROTECTION_SWITCH = 8   /* 0.2; pon_port = new active  */
 } pai_notification_type_t;
 
 typedef struct pai_notification_t {
     pai_notification_type_t type;
     pai_object_id_t pon_port; /* always set                                */
-    pai_object_id_t object;   /* ONU / T-CONT, NULL for PON-level events   */
+    pai_object_id_t object;   /* ONU / T-CONT / protection group, NULL for
+                                 PON-level events. ONUs under a protection
+                                 group report the working port.           */
     union {
         struct {
             pai_serial_number_t sn;
@@ -386,6 +422,10 @@ typedef struct pai_notification_t {
         struct {
             pai_tcont_state_t state;
         } tcont_state;
+        struct {
+            pai_object_id_t from; /* previously active port */
+            pai_protection_switch_reason_t reason;
+        } protection_switch;
     } data;
 } pai_notification_t;
 

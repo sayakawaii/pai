@@ -103,6 +103,7 @@ enum class ObjectType : std::uint32_t {
     DbaProfile = PAI_OBJECT_TYPE_DBA_PROFILE,
     Transceiver = PAI_OBJECT_TYPE_TRANSCEIVER,
     Flow = PAI_OBJECT_TYPE_FLOW,
+    ProtectionGroup = PAI_OBJECT_TYPE_PROTECTION_GROUP,
 };
 
 enum class Tech : std::uint32_t {

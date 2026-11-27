@@ -35,7 +35,7 @@ bool Driver::save_state(std::string& error) const {
                         {"stats", p.stats}});
     auto& onus = st["onus"] = json::array();
     for (const auto& [_, o] : onus_)
-        onus.push_back({{"oid", o.oid}, {"pon", o.pon}, {"sn", o.sn}, {"id", o.id}, {"password", o.password},
+        onus.push_back({{"oid", o.oid}, {"pon", o.pon}, {"parent", o.parent}, {"sn", o.sn}, {"id", o.id}, {"password", o.password},
                         {"admin", o.admin}, {"active", o.step == Step::Active}, {"eqd", o.eqd},
                         {"power_mw", o.power_mw}, {"alarms", o.alarms}, {"key_index", o.key_index},
                         {"key_seq", o.key_seq}, {"auth_blocked", o.auth_blocked}, {"last_fail", o.last_fail},
@@ -55,6 +55,11 @@ bool Driver::save_state(std::string& error) const {
                             {"additional", p.additional}});
     auto& trxs = st["transceivers"] = json::array();
     for (const auto& [_, t] : trxs_) trxs.push_back({{"oid", t.oid}, {"pon", t.pon}});
+    auto& groups = st["protection_groups"] = json::array();
+    for (const auto& [_, g] : groups_)
+        groups.push_back({{"oid", g.oid}, {"working", g.working}, {"protect", g.protect}, {"active", g.active},
+                          {"revertive", g.revertive}, {"wtr_sec", g.wtr_sec}, {"hold_off_ms", g.hold_off_ms},
+                          {"command", g.command}, {"switches", g.switches}});
 
     const std::string tmp = cfg_.state_path + ".tmp";
     {
@@ -114,6 +119,7 @@ bool Driver::load_state(std::string& error) {
             OnuObj o;
             o.oid = as<pai_object_id_t>(j, "oid");
             o.pon = as<pai_object_id_t>(j, "pon");
+            o.parent = as<pai_object_id_t>(j, "parent");
             o.sn = j.at("sn").get<Sn>();
             o.id = as<std::uint16_t>(j, "id");
             o.password = j.at("password").get<std::string>();
@@ -182,6 +188,20 @@ bool Driver::load_state(std::string& error) {
             TrxObj t{as<pai_object_id_t>(j, "oid"), as<pai_object_id_t>(j, "pon")};
             trxs_[t.oid] = t;
         }
+        for (const auto& j : st.at("protection_groups")) {
+            GroupObj g;
+            g.oid = as<pai_object_id_t>(j, "oid");
+            g.working = as<pai_object_id_t>(j, "working");
+            g.protect = as<pai_object_id_t>(j, "protect");
+            g.active = as<pai_object_id_t>(j, "active");
+            g.revertive = j.at("revertive").get<bool>();
+            g.wtr_sec = as<std::uint32_t>(j, "wtr_sec");
+            g.hold_off_ms = as<std::uint32_t>(j, "hold_off_ms");
+            g.command = as<pai_protection_command_t>(j, "command");
+            g.switches = as<std::uint32_t>(j, "switches");
+            pons_.at(g.working).group = pons_.at(g.protect).group = g.oid;
+            groups_[g.oid] = g;
+        }
         next_oid_ = as<std::uint64_t>(st, "next_oid");
         olt_oid_ = as<pai_object_id_t>(st, "olt_oid");
     } catch (const std::exception& e) {
@@ -191,6 +211,7 @@ bool Driver::load_state(std::string& error) {
         gems_.clear();
         profiles_.clear();
         trxs_.clear();
+        groups_.clear();
         error = std::string("corrupt state: ") + e.what();
         return false;
     }
@@ -202,6 +223,7 @@ bool Driver::load_state(std::string& error) {
     for (const auto& [oid, _] : gems_) unconfirmed_.insert(oid);
     for (const auto& [oid, _] : profiles_) unconfirmed_.insert(oid);
     for (const auto& [oid, _] : trxs_) unconfirmed_.insert(oid);
+    for (const auto& [oid, _] : groups_) unconfirmed_.insert(oid);
     return true;
 }
 
@@ -242,13 +264,14 @@ pai_status_t Driver::reconcile_create(pai_object_type_t type, pai_object_id_t pa
     case PAI_OBJECT_TYPE_ONU: {
         const auto* sn = find(count, attrs, PAI_ONU_ATTR_SERIAL_NUMBER);
         const auto* id = find(count, attrs, PAI_ONU_ATTR_ONU_ID);
-        auto pit = pons_.find(parent);
-        if (!sn || !id || pit == pons_.end()) break;
-        auto& pon = pit->second;
+        auto* home = onu_home(parent);
+        if (!sn || !id || !home) break;
+        auto& pon = *home;
         const Sn s = sn_of(sn->value.sn);
         auto by_id = pon.by_id.find(id->value.u16);
         auto by_sn = pon.by_sn.find(s);
-        if (by_id != pon.by_id.end() && by_sn != pon.by_sn.end() && by_id->second == by_sn->second) {
+        if (by_id != pon.by_id.end() && by_sn != pon.by_sn.end() && by_id->second == by_sn->second &&
+            onus_.at(by_id->second).parent == parent) {
             if (!unconfirmed_.count(by_id->second)) break;
             auto& onu = onus_.at(by_id->second);
             return confirm(onu.oid, {PAI_ONU_ATTR_SERIAL_NUMBER, PAI_ONU_ATTR_ONU_ID},
@@ -330,6 +353,20 @@ pai_status_t Driver::reconcile_create(pai_object_type_t type, pai_object_id_t pa
         }
         break;
     }
+    case PAI_OBJECT_TYPE_PROTECTION_GROUP: {
+        const auto* w = find(count, attrs, PAI_PROTECTION_GROUP_ATTR_WORKING_PORT);
+        const auto* p = find(count, attrs, PAI_PROTECTION_GROUP_ATTR_PROTECT_PORT);
+        if (parent != olt_oid_ || !w || !p) break;
+        auto wi = pons_.find(w->value.oid);
+        if (wi == pons_.end() || !wi->second.group || !unconfirmed_.count(wi->second.group)) break;
+        auto& g = groups_.at(wi->second.group);
+        if (g.working != w->value.oid || g.protect != p->value.oid) {
+            stale(g.oid);
+            break;
+        }
+        return confirm(g.oid, {PAI_PROTECTION_GROUP_ATTR_WORKING_PORT, PAI_PROTECTION_GROUP_ATTR_PROTECT_PORT},
+                       [&](const pai_attribute_t& a) { return set_group(g, a); });
+    }
     case PAI_OBJECT_TYPE_TRANSCEIVER: {
         const auto* p = find(count, attrs, PAI_TRANSCEIVER_ATTR_PON_PORT);
         if (!p) break;
@@ -353,8 +390,12 @@ std::uint32_t Driver::remove_tree(pai_object_id_t oid) {
     std::vector<pai_object_id_t> children;
     if (auto it = pons_.find(oid); it != pons_.end()) {
         for (const auto& [_, c] : it->second.by_id) children.push_back(c);
+        if (it->second.group) children.push_back(it->second.group);
         for (const auto& [toid, t] : trxs_)
             if (t.pon == oid) children.push_back(toid);
+    } else if (groups_.count(oid)) {
+        for (const auto& [ooid, o] : onus_)
+            if (o.parent == oid) children.push_back(ooid);
     } else if (auto it = onus_.find(oid); it != onus_.end()) {
         children = it->second.tconts;
     } else if (auto it = tconts_.find(oid); it != tconts_.end()) {
@@ -376,6 +417,7 @@ std::uint32_t Driver::end_reconcile_locked() {
             if (objects.count(oid)) n += remove_tree(oid);
     };
     sweep(pons_);
+    sweep(groups_);
     sweep(onus_);
     sweep(tconts_);
     sweep(gems_);
