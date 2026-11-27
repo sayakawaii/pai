@@ -1,0 +1,11 @@
+# PAI development toolchain: GCC 15 (C++26 + modules), CMake >= 3.30, Ninja.
+FROM gcc:15
+
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      cmake ninja-build pkg-config git \
+      librdkafka-dev nlohmann-json3-dev libgtest-dev libgmock-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+ENV CC=gcc CXX=g++
+WORKDIR /src
