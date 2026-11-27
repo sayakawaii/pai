@@ -6,10 +6,12 @@
 # network. glob (gopon's OLT) must not run at the same time: vpai takes its
 # place on the PLOAM/OMCI/DBA topics.
 #
-#   GOPON_DIR   gopon checkout              (default: ../gopon next to this repo)
-#   ONUS, PONS  fleet size                  (default: 1024 over 16 PONs)
-#   BUILD_DIR   pai build tree, repo-relative (default: build/dev)
-#   KEEP_STACK  leave containers running when set
+#   GOPON_DIR     gopon checkout              (default: ../gopon next to this repo)
+#   ONUS, PONS    fleet size per OLT          (default: 1024 over 16 PONs)
+#   OLTS          1, or 2 to add gopon's ont-simulator-2 (olt-2) and drive
+#                 both chips from one paictl process
+#   BUILD_DIR     pai build tree, repo-relative (default: build/dev)
+#   KEEP_STACK    leave containers running when set
 #   PAICTL_TESTS  bring-up checks (default: all of them)
 set -euo pipefail
 
@@ -17,6 +19,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 GOPON_DIR="${GOPON_DIR:-$REPO/../gopon}"
 ONUS="${ONUS:-1024}"
 PONS="${PONS:-16}"
+OLTS="${OLTS:-1}"
 BUILD_DIR="${BUILD_DIR:-build/dev}"
 IMAGE="${PAI_DEV_IMAGE:-pai-dev}"
 TIMEOUT="${TIMEOUT:-600}"
@@ -25,49 +28,76 @@ PAICTL_TESTS="${PAICTL_TESTS:---mib-upload --fault-test --protection-test --warm
 command -v docker >/dev/null || { echo "docker not available, skipping"; exit 77; }
 [[ -f "$GOPON_DIR/docker-compose.yml" ]] || { echo "gopon not found at $GOPON_DIR, skipping"; exit 77; }
 [[ -x "$REPO/$BUILD_DIR/tools/paictl/paictl" ]] || { echo "build $BUILD_DIR first"; exit 1; }
+[[ "$OLTS" == 1 || "$OLTS" == 2 ]] || { echo "OLTS must be 1 or 2"; exit 1; }
 
 WORK="$(mktemp -d)"
-FLEET="$WORK/onts.yaml"
-# Same format as gopon's scripts/gen-onts.sh.
-{
+
+# Same format as gopon's scripts/gen-onts.sh; one vendor ID per OLT keeps
+# serial numbers unique across chips.
+gen_fleet() {
   echo "onus:"
   for ((i = 1; i <= ONUS; i++)); do
-    printf -- "  - { serial_number: SIMS%08x, pon: %d, vendor: SIMS, auto_activate: true }\n" "$i" $(((i - 1) % PONS))
+    printf -- "  - { serial_number: %s%08x, pon: %d, vendor: %s, auto_activate: true }\n" \
+      "$1" "$i" $(((i - 1) % PONS)) "$1"
   done
-} >"$FLEET"
+}
 
-cat >"$WORK/override.yml" <<EOF
-services:
-  ont-simulator:
-    volumes:
-      - $FLEET:/etc/onts.yaml:ro
-EOF
+SIMS=(ont-simulator)
+OLT_IDS=olt-1
+gen_fleet SIMS >"$WORK/onts-1.yaml"
+{
+  echo "services:"
+  echo "  ont-simulator:"
+  echo "    volumes:"
+  echo "      - $WORK/onts-1.yaml:/etc/onts.yaml:ro"
+} >"$WORK/override.yml"
+if [[ "$OLTS" == 2 ]]; then
+  SIMS+=(ont-simulator-2)
+  OLT_IDS=olt-1,olt-2
+  gen_fleet SIMT >"$WORK/onts-2.yaml"
+  # Reuse the ont-simulator image instead of building a second one.
+  {
+    echo "  ont-simulator-2:"
+    echo "    image: gopon-ont-simulator:latest"
+    echo "    volumes:"
+    echo "      - $WORK/onts-2.yaml:/etc/onts.yaml:ro"
+  } >>"$WORK/override.yml"
+fi
 
-compose() { docker compose --project-directory "$GOPON_DIR" -f "$GOPON_DIR/docker-compose.yml" -f "$WORK/override.yml" "$@"; }
+compose() {
+  docker compose --project-directory "$GOPON_DIR" -f "$GOPON_DIR/docker-compose.yml" -f "$WORK/override.yml" \
+    --profile multi-olt "$@"
+}
 
-# The simulator's consumer group resumes from its committed offset, so it must
-# drain what paictl sent last (cold stop deactivates every ONU) before it
-# stops, or the next run's simulator replays it.
 cleanup() {
-  if [[ -z "${KEEP_STACK:-}" ]]; then sleep 2; compose stop ont-simulator >/dev/null 2>&1 || true; fi
+  [[ -n "${KEEP_STACK:-}" ]] || compose stop "${SIMS[@]}" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
 
-if docker ps --format '{{.Names}}' | grep -qx gopon-glob; then
-  echo "stopping gopon-glob for the duration of the test"
-  compose stop glob >/dev/null
-fi
+for olt in glob:gopon-glob glob2:gopon-glob2; do
+  if docker ps --format '{{.Names}}' | grep -qx "${olt#*:}"; then
+    echo "stopping ${olt#*:} for the duration of the test"
+    compose stop "${olt%%:*}" >/dev/null
+  fi
+done
 
 compose up -d --no-build --wait redpanda
-compose up -d --no-build --force-recreate ont-simulator
-sleep 3  # join the consumer group and consume any backlog before bring-up
+# The simulators' consumer groups resume from their committed offsets; skip
+# whatever earlier runs left behind, or the simulators replay it (cold stops
+# deactivate every ONU) and stall discovery.
+compose stop "${SIMS[@]}" >/dev/null 2>&1 || true
+for id in ${OLT_IDS//,/ }; do
+  docker exec gopon-redpanda rpk group seek "ont-sim-$id" --to end >/dev/null 2>&1 || true
+done
+compose up -d --no-build --force-recreate "${SIMS[@]}"
+sleep 3  # join the consumer groups before bring-up
 NETWORK="$(docker inspect gopon-redpanda --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}')"
 
-echo "running paictl bringup: $ONUS ONUs over $PONS PONs on network $NETWORK"
+echo "running paictl bringup on $OLT_IDS: $ONUS ONUs over $PONS PONs each, network $NETWORK"
 docker run --rm --network "$NETWORK" -v "$REPO:/src" -w /src "$IMAGE" \
   "$BUILD_DIR/tools/paictl/paictl" bringup \
     --driver "$BUILD_DIR/drivers/vpai/libpai_drv_vpai.so" \
-    -c transport=kafka -c brokers=redpanda:9092 -c olt_id=olt-1 -c max_pon_ports=32 \
+    -c transport=kafka -c brokers=redpanda:9092 -c max_pon_ports=32 --olt-ids "$OLT_IDS" \
     --pons "$PONS" --onus "$ONUS" --timeout "$TIMEOUT" \
     $PAICTL_TESTS

@@ -43,6 +43,7 @@ struct Options {
     bool fault_test = false;
     bool warm_restart_test = false;
     bool protection = false;
+    std::vector<std::string> olt_ids;  // empty: one OLT, olt_id from -c or driver default
     bool encryption = false;
     pai::Tech tech = pai::Tech::XgsPon;
     std::uint32_t keepalive_ms = 1000;
@@ -70,6 +71,8 @@ options:
   --mib-upload           OMCI MIB reset + upload on every ONU
   --fault-test           after bring-up: inject LOS and power-off on two ONUs and check alarms
   --warm-restart-test    after bring-up: warm-restart the driver, replay, and check no ONU dropped
+  --olt-ids A,B,...      drive several OLT chips (one context each, one thread);
+                         --pons/--onus apply per OLT
   --protection-test      pair PON i with a protect port at index pons+i (Type-B), then cut
                          the working feeder of PON 0 and check switchover and revert
   --keepalive-ms N       ONU liveness probe period (default 1000)
@@ -99,6 +102,15 @@ std::optional<Options> parse(int argc, char** argv) {
         else if (a == "--fault-test") o.fault_test = true;
         else if (a == "--warm-restart-test") o.warm_restart_test = true;
         else if (a == "--protection-test") o.protection = true;
+        else if (a == "--olt-ids") {
+            const std::string list(next());
+            for (std::size_t pos = 0; pos < list.size();) {
+                auto end = list.find(',', pos);
+                if (end == std::string::npos) end = list.size();
+                if (end > pos) o.olt_ids.push_back(list.substr(pos, end - pos));
+                pos = end + 1;
+            }
+        }
         else if (a == "--keepalive-ms") o.keepalive_ms = std::stoul(std::string(next()));
         else if (a == "--los-threshold") o.los_threshold = std::stoul(std::string(next()));
         else if (a == "--tech") {
@@ -166,6 +178,7 @@ struct OnuRecord {
 struct Bringup {
     pai::Context* ctx;
     const Options& opt;
+    pai::Config config;  // this OLT's driver configuration
     pai::DbaProfile profile;
     std::vector<pai::PonPort> pons;
     std::vector<pai::PonPort> protect_ports;
@@ -324,38 +337,38 @@ pai::Task<json> fault_test(Bringup& b, std::shared_ptr<OnuRecord> los_onu, std::
 }
 
 pai::Task<json> warm_restart_test(std::unique_ptr<pai::Context>& ctx, Bringup& b);
+
+std::string olt_name(const pai::Config& cfg) {
+    std::string id;
+    for (const auto& [k, v] : cfg)
+        if (k == "olt_id") id = v;
+    return id;
+}
 pai::Task<json> protection_test(Bringup& b);
 
-pai::Task<int> run_bringup(std::unique_ptr<pai::Context>& owner, const Options& opt) {
+pai::Task<json> run_bringup(std::unique_ptr<pai::Context>& owner, const Options& opt, pai::Config config) {
     auto& ctx = *owner;
-    Bringup b{&ctx, opt};
+    Bringup b{&ctx, opt, std::move(config)};
     auto prof = ctx.create_dba_profile(kProfile);
-    if (!prof) {
-        std::println(stderr, "dba profile: {}", prof.error().describe());
-        co_return 1;
-    }
+    if (!prof) co_return json{{"error", "dba profile: " + prof.error().describe()}, {"passed", false}};
     b.profile = *prof;
 
     auto disc = ctx.subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuDiscovered)});
     for (std::uint32_t i = 0; i < opt.pons; ++i) {
         auto pon = ctx.create_pon_port(pon_spec(opt, i));
-        if (!pon) {
-            std::println(stderr, "pon {}: {}", i, pon.error().describe());
-            co_return 1;
-        }
+        if (!pon) co_return json{{"error", std::format("pon {}: {}", i, pon.error().describe())}, {"passed", false}};
         b.pons.push_back(*pon);
         b.pon_index[pon->id()] = i;
     }
     if (opt.protection) {
-        if (auto r = create_groups(ctx, b); !r) {
-            std::println(stderr, "protection groups: {}", r.error().describe());
-            co_return 1;
-        }
+        if (auto r = create_groups(ctx, b); !r)
+            co_return json{{"error", "protection groups: " + r.error().describe()}, {"passed", false}};
     }
 
     const auto start = Clock::now();
     const auto deadline = start + std::chrono::seconds(opt.timeout_s);
-    std::println("bring-up: {} PON(s), expecting {} ONU(s), driver {}", opt.pons, opt.onus, ctx.driver_name());
+    std::println("bring-up: {} PON(s), expecting {} ONU(s), driver {} {}", opt.pons, opt.onus, ctx.driver_name(),
+                 olt_name(b.config));
     auto last_report = start;
     while (Clock::now() < deadline && (b.onus.size() < opt.onus || b.finished < b.onus.size())) {
         auto ev = co_await disc.next(200ms);
@@ -382,7 +395,7 @@ pai::Task<int> run_bringup(std::unique_ptr<pai::Context>& owner, const Options& 
         }
         if (Clock::now() - last_report > 5s) {
             last_report = Clock::now();
-            std::println("  discovered {} / finished {} ({}s)", b.onus.size(), b.finished,
+            std::println("  {} discovered {} / finished {} ({}s)", olt_name(b.config), b.onus.size(), b.finished,
                          std::chrono::duration_cast<std::chrono::seconds>(last_report - start).count());
         }
     }
@@ -440,8 +453,7 @@ pai::Task<int> run_bringup(std::unique_ptr<pai::Context>& owner, const Options& 
         summary["warm_restart_test"] = wr;
     }
     summary["passed"] = ok;
-    std::println("SUMMARY {}", summary.dump());
-    co_return ok ? 0 : 2;
+    co_return summary;
 }
 
 // Warm-restarts the driver under a live PON: saves state, reopens with
@@ -451,12 +463,12 @@ pai::Task<json> warm_restart_test(std::unique_ptr<pai::Context>& ctx, Bringup& b
     const auto& opt = b.opt;
     auto ms = [](Clock::duration d) { return std::chrono::duration_cast<std::chrono::milliseconds>(d).count(); };
     if (!ctx->supports_warm_restart()) co_return json{{"error", "driver does not support warm restart"}};
-    std::println("warm restart test: {} ONU(s)", b.onus.size());
+    std::println("warm restart test {}: {} ONU(s)", olt_name(b.config), b.onus.size());
 
     const auto t0 = Clock::now();
     if (auto r = ctx->shutdown_warm(); !r) co_return json{{"error", "shutdown_warm: " + r.error().describe()}};
     const auto t1 = Clock::now();
-    auto cfg = opt.config;
+    auto cfg = b.config;
     cfg.emplace_back(PAI_CONFIG_WARM_BOOT, "1");
     cfg.emplace_back(PAI_CONFIG_RECONCILE_WINDOW_MS, "0");
     auto next = pai::Context::open(opt.driver, cfg, &ctx->loop());
@@ -568,7 +580,7 @@ pai::Task<json> protection_test(Bringup& b) {
         if (r->pon_index == 0 && r->provisioned) members.insert(r->onu.id());
     if (b.groups.empty() || members.empty()) co_return json{{"error", "no provisioned ONUs on group 0"}};
     auto& g = b.groups[0];
-    std::println("protection test: {} ONU(s) on group 0x{:x}", members.size(), g.id().raw);
+    std::println("protection test {}: {} ONU(s) on group 0x{:x}", olt_name(b.config), members.size(), g.id().raw);
     auto sub = ctx.subscribe({.kinds = pai::EventFilter::mask({pai::EventKind::ProtectionSwitched,
                                                                pai::EventKind::OnuStateChanged,
                                                                pai::EventKind::OnuAlarmChanged})});
@@ -670,15 +682,51 @@ int main(int argc, char** argv) {
         usage();
         return 64;
     }
-    // Owned here rather than by the context so it survives a warm restart.
+    // Owned here rather than by a context: it is shared by every OLT and
+    // survives a warm restart.
     pai::RunLoop loop;
-    auto ctx = pai::Context::open(opt->driver, opt->config, &loop);
-    if (!ctx) {
-        std::println(stderr, "paictl: {}", ctx.error().describe());
-        return 1;
+    std::vector<std::string> ids = opt->olt_ids;
+    if (ids.empty()) ids.emplace_back();
+    std::vector<pai::Config> configs;
+    std::vector<std::unique_ptr<pai::Context>> ctxs;
+    for (const auto& id : ids) {
+        auto cfg = opt->config;
+        if (!id.empty()) cfg.emplace_back("olt_id", id);
+        auto ctx = pai::Context::open(opt->driver, cfg, &loop);
+        if (!ctx) {
+            std::println(stderr, "paictl: {}{}", id.empty() ? "" : id + ": ", ctx.error().describe());
+            return 1;
+        }
+        configs.push_back(std::move(cfg));
+        ctxs.push_back(std::move(*ctx));
     }
-    auto& c = **ctx;
+    auto& c = *ctxs.front();
     if (opt->command == "info") return run_info(c);
     if (opt->command == "events") return loop.block_on(run_events(c, *opt));
-    return loop.block_on(run_bringup(*ctx, *opt));
+
+    if (ctxs.size() == 1) {
+        auto summary = loop.block_on(run_bringup(ctxs.front(), *opt, configs.front()));
+        std::println("SUMMARY {}", summary.dump());
+        return summary.value("passed", false) ? 0 : 2;
+    }
+    // Every OLT concurrently on the one loop thread.
+    std::vector<json> results(ctxs.size());
+    std::size_t done = 0;
+    auto one = [&](std::size_t i) -> pai::Task<void> {
+        results[i] = co_await run_bringup(ctxs[i], *opt, configs[i]);
+        ++done;
+    };
+    for (std::size_t i = 0; i < ctxs.size(); ++i) loop.spawn(one(i));
+    loop.block_on([&]() -> pai::Task<void> {
+        while (done < ctxs.size()) co_await loop.sleep_for(50ms);
+    }());
+    json summary = {{"olts", json::object()}};
+    bool ok = true;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        ok = ok && results[i].value("passed", false);
+        summary["olts"][ids[i]] = results[i];
+    }
+    summary["passed"] = ok;
+    std::println("SUMMARY {}", summary.dump());
+    return ok ? 0 : 2;
 }

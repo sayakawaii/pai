@@ -224,6 +224,7 @@ private:
     void update_oper(PonObj& pon);
 
     void worker();
+    bool foreign_key(const std::string& key) const;
     void handle(const Message& m, Clock::time_point now);
     void on_ploam(const PloamFrame& f, Clock::time_point now);
     void on_serial_number(PonObj& pon, const PloamFrame& f, Clock::time_point now);

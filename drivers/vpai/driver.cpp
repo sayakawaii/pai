@@ -891,7 +891,15 @@ void Driver::worker() {
     }
 }
 
+bool Driver::foreign_key(const std::string& key) const {
+    // Upstream keys are "<olt>" or "<olt>/<pon>/<onu>"; an empty key carries no routing.
+    if (key.empty() || cfg_.olt_id.empty()) return false;
+    const auto& id = cfg_.olt_id;
+    return key.compare(0, id.size(), id) != 0 || (key.size() > id.size() && key[id.size()] != '/');
+}
+
 void Driver::handle(const Message& m, Clock::time_point now) {
+    if (m.topic != topic::kCommands && foreign_key(m.key)) return;
     if (m.topic == topic::kPloamUs) {
         if (auto f = decode_ploam(m.value); f && (f->olt.empty() || f->olt == cfg_.olt_id)) on_ploam(*f, now);
     } else if (m.topic == topic::kOmciUs) {

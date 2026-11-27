@@ -17,6 +17,7 @@ module;
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -38,9 +39,15 @@ struct Context::Impl {
     RunLoop* loop = nullptr;
 
     // Outlives the Impl in callbacks already queued on a shared loop.
+    // Subscriptions filtering on one object are indexed by it, so per-ONU
+    // channels cost O(1) per event instead of a scan over every channel.
     struct Hub {
+        using Subs = std::vector<std::weak_ptr<detail::SubState>>;
         std::mutex mu;
-        std::vector<std::weak_ptr<detail::SubState>> subs;
+        Subs any;
+        std::unordered_map<std::uint64_t, Subs> by_object;
+        std::size_t adds = 0;
+        void add(const std::shared_ptr<detail::SubState>& s);
         void dispatch(const Event& e);
     };
     std::shared_ptr<Hub> hub = std::make_shared<Hub>();
@@ -178,13 +185,33 @@ void Context::Impl::on_notify(void* user, const pai_notification_t* n) {
     });
 }
 
+namespace {
+constexpr auto expired = [](const auto& w) { return w.expired(); };
+}
+
+void Context::Impl::Hub::add(const std::shared_ptr<detail::SubState>& s) {
+    std::lock_guard lk(mu);
+    if (++adds % 1024 == 0)
+        std::erase_if(by_object, [](auto& kv) {
+            std::erase_if(kv.second, expired);
+            return kv.second.empty();
+        });
+    if (s->filter.object.is_null()) any.push_back(s);
+    else by_object[s->filter.object.raw].push_back(s);
+}
+
 void Context::Impl::Hub::dispatch(const Event& e) {
     std::vector<std::shared_ptr<detail::SubState>> targets;
-    {
-        std::lock_guard lk(mu);
-        std::erase_if(subs, [](const auto& w) { return w.expired(); });
+    auto collect = [&](Subs& subs) {
+        std::erase_if(subs, expired);
         for (const auto& w : subs)
             if (auto s = w.lock(); s && s->filter.matches(e)) targets.push_back(std::move(s));
+    };
+    {
+        std::lock_guard lk(mu);
+        collect(any);
+        if (!e.object.is_null())
+            if (auto it = by_object.find(e.object.raw); it != by_object.end()) collect(it->second);
     }
     for (auto& s : targets) s->deliver(e);
 }
@@ -296,8 +323,7 @@ Subscription Context::subscribe(EventFilter filter, std::size_t capacity) {
     st->loop = impl_->loop;
     st->filter = filter;
     st->capacity = std::max<std::size_t>(capacity, 1);
-    std::lock_guard lk(impl_->hub->mu);
-    impl_->hub->subs.push_back(st);
+    impl_->hub->add(st);
     return Subscription(std::move(st));
 }
 

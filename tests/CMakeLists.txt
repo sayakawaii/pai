@@ -41,6 +41,11 @@ if(PAI_BUILD_TOOLS AND PAI_BUILD_VPAI)
             -c pai.state_path=${CMAKE_CURRENT_BINARY_DIR}/paictl-warm.state.json
             --pons 2 --onus 32 --timeout 60 --keepalive-ms 200 --protection-test --warm-restart-test)
   set_tests_properties(paictl_loopback_warm_restart PROPERTIES LABELS tool TIMEOUT 120)
+  add_test(NAME paictl_loopback_multi_olt
+    COMMAND paictl bringup --driver $<TARGET_FILE:pai_drv_vpai> --olt-ids paictl-multi-a,paictl-multi-b
+            -c transport=loopback -c loopback.onus=16 -c loopback.pons=2 -c loopback.persist=1
+            --pons 2 --onus 16 --timeout 60 --keepalive-ms 200 --fault-test --protection-test --warm-restart-test)
+  set_tests_properties(paictl_loopback_multi_olt PROPERTIES LABELS tool TIMEOUT 120)
 
   add_test(NAME e2e_gopon_1024
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/e2e/run.sh)

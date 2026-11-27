@@ -290,14 +290,39 @@ Because the simulated ONUs have a single PON index, vpai addresses the ODN by
 the working port's index whichever port is active; the protect port's own
 index carries no traffic.
 
+## Multiple OLT chips
+
+One `Context` per chip instance. The driver configuration selects the
+instance (`olt_id` for vpai; a PCI address or chip index for hardware
+drivers). Contexts opened with the same `RunLoop*` share it, so an application
+drives a whole shelf from one thread:
+
+```cpp
+pai::RunLoop loop;
+auto a = pai::Context::open("vpai", {{"olt_id", "olt-1"}, ...}, &loop);
+auto b = pai::Context::open("vpai", {{"olt_id", "olt-2"}, ...}, &loop);
+loop.spawn(bring_up(**a));
+loop.spawn(bring_up(**b));
+```
+
+- The core has no global state. Each context owns its driver instance and
+  event hub; a hub outlives its context for callbacks already queued on the
+  shared loop.
+- A driver library is `dlopen`ed once per context; the loader shares the
+  mapping, so the driver must keep its state per `pai_drv_ctx_t`. vpai's only
+  process-wide state is the loopback transport's optional persist registry
+  (keyed by `olt_id`, for warm-restart tests).
+- Event dispatch indexes subscriptions by object, so per-ONU subscriptions
+  (OMCI channels, activation waits) cost O(1) per event rather than a scan
+  over every channel of the chip.
+- On a shared bus, vpai drops another OLT's upstream traffic by Kafka key
+  (`<olt>` or `<olt>/<pon>/<onu>`) before parsing it.
+
+`paictl bringup --olt-ids a,b` brings up several OLTs concurrently on one
+loop, and `OLTS=2 tests/e2e/run.sh` runs the full end-to-end suite against
+gopon's two simulators (2 × 1024 ONUs).
+
 ## Designed, not yet implemented
-
-### Multiple OLT chips
-
-One `Context` per chip instance. Contexts can share a `RunLoop`, so an
-application drives a whole shelf from one thread. The driver configuration
-selects the instance (`olt_id`, PCI address ...). No global state exists in
-the core.
 
 ### Mapping to SAI
 
@@ -314,5 +339,5 @@ parameters that SAI QoS objects cannot express.
 | --- | --- | --- |
 | Unit | serial numbers, metadata tables, run loop, core validation against a mock driver, C99 header compile | `tests/unit` |
 | Conformance | activation, provisioning, ID ranges, dependencies, OMCI passthrough, LOS, dying gasp, authentication, admin down, feeder cut, Type-B switchover and commands, warm restart; runs against any driver (`PAI_CONFORMANCE_DRIVER`) | `tests/conformance` |
-| Tool | `paictl bringup` over vpai's loopback transport with 64 ONUs; Type-B switchover and revert plus a warm restart of 32 provisioned ONUs | `tests/CMakeLists.txt` |
-| End-to-end | `paictl bringup` over Kafka against gopon's ont-simulator with 1024 ONUs, plus LOS, dying gasp, a Type-B switchover of 64 ONUs and a warm restart under the live PON | `tests/e2e/run.sh` |
+| Tool | `paictl bringup` over vpai's loopback transport with 64 ONUs; Type-B switchover and revert plus a warm restart of 32 provisioned ONUs; two OLTs on one run loop | `tests/CMakeLists.txt` |
+| End-to-end | `paictl bringup` over Kafka against gopon's ont-simulator with 1024 ONUs, plus LOS, dying gasp, a Type-B switchover of 64 ONUs and a warm restart under the live PON; `OLTS=2` repeats all of it on two OLTs at once | `tests/e2e/run.sh` |

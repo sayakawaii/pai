@@ -426,6 +426,54 @@ TEST_F(Protection, OperatorCommands) {
     EXPECT_FALSE(w.remove()) << "a grouped port cannot be removed";
 }
 
+// One context per chip; several chips driven from one RunLoop thread.
+pai::Task<std::size_t> bring_up(pai::Context& c, std::size_t n, std::set<pai::ObjectId>& seen_by_others,
+                                std::size_t& done) {
+    std::size_t active = 0;
+    auto p = c.create_pon_port({.index = 0, .tech = pai::Tech::XgsPon, .admin_up = true});
+    if (!p) co_return 0;
+    auto sub = c.subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuDiscovered)});
+    std::vector<pai::SerialNumber> sns;
+    while (sns.size() < n) {
+        auto ev = co_await sub.next(10s);
+        if (!ev) break;
+        if (ev->pon != p->id()) seen_by_others.insert(ev->pon);
+        const auto& sn = ev->as<pai::OnuDiscovered>()->serial;
+        if (std::ranges::find(sns, sn) == sns.end()) sns.push_back(sn);
+    }
+    for (std::size_t i = 0; i < sns.size(); ++i) {
+        auto onu = p->create_onu({.serial = sns[i], .onu_id = static_cast<std::uint16_t>(i + 1)});
+        if (onu && co_await onu->activate(10s)) ++active;
+    }
+    ++done;
+    co_return active;
+}
+
+TEST(MultiOlt, ContextsShareOneRunLoop) {
+    if (std::getenv("PAI_CONFORMANCE_CONFIG")) GTEST_SKIP() << "needs two loopback instances";
+    pai::RunLoop loop;
+    std::vector<std::unique_ptr<pai::Context>> olts;
+    for (const char* id : {"olt-a", "olt-b", "olt-c"}) {
+        auto cfg = config();
+        cfg.emplace_back("olt_id", id);
+        auto c = pai::Context::open(driver(), cfg, &loop);
+        ASSERT_TRUE(c) << c.error().describe();
+        EXPECT_EQ(&(*c)->loop(), &loop);
+        olts.push_back(std::move(*c));
+    }
+    std::set<pai::ObjectId> leaked;
+    std::size_t done = 0;
+    std::vector<std::size_t> active(olts.size());
+    auto run_one = [&](std::size_t i) -> pai::Task<void> { active[i] = co_await bring_up(*olts[i], 4, leaked, done); };
+    for (std::size_t i = 0; i < olts.size(); ++i) loop.spawn(run_one(i));
+    loop.block_on([&]() -> pai::Task<void> {
+        const auto deadline = pai::Clock::now() + 30s;
+        while (done < olts.size() && pai::Clock::now() < deadline) co_await loop.sleep_for(20ms);
+    }());
+    EXPECT_TRUE(leaked.empty()) << "a context saw another chip's events";
+    for (std::size_t i = 0; i < olts.size(); ++i) EXPECT_EQ(active[i], 4u) << "olt " << i;
+}
+
 // Warm restart needs the emulated fibre to survive the driver, which only the
 // loopback's persist mode provides in-process.
 class WarmRestart : public Conformance {
