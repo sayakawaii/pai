@@ -1,0 +1,435 @@
+// paictl - command line client for PAI drivers.
+// SPDX-License-Identifier: Apache-2.0
+#include <coroutine>
+#include <expected>
+#include <variant>
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <format>
+#include <map>
+#include <memory>
+#include <optional>
+#include <print>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include <vpai_ext.h>
+
+import pai;
+
+using namespace std::chrono_literals;
+using json = nlohmann::json;
+using pai::Clock;
+
+namespace {
+
+struct Options {
+    std::string command;
+    std::string driver = "vpai";
+    pai::Config config;
+    std::uint32_t pons = 1;
+    std::uint32_t onus = 8;
+    int timeout_s = 120;
+    int duration_s = 10;
+    bool auth = false;
+    bool mib_upload = false;
+    bool fault_test = false;
+    bool encryption = false;
+    pai::Tech tech = pai::Tech::XgsPon;
+    std::uint32_t keepalive_ms = 1000;
+    std::uint32_t los_threshold = 3;
+};
+
+void usage() {
+    std::println(stderr, R"(usage: paictl <command> [options]
+
+commands:
+  info       print driver identity and capabilities
+  bringup    discover, activate and provision ONUs; optional OMCI MIB upload and fault test
+  events     enable PON ports and print every event for --duration seconds
+
+options:
+  --driver NAME|PATH     driver to load (default vpai)
+  -c KEY=VALUE           driver configuration (repeatable)
+  --pons N               PON ports to enable (default 1)
+  --onus N               ONUs expected across all PONs (default 8)
+  --tech gpon|xgspon|ngpon2
+  --timeout S            bring-up deadline in seconds (default 120)
+  --duration S           events: how long to listen (default 10)
+  --auth                 password authentication (password = serial number)
+  --encryption           run the key exchange on activation
+  --mib-upload           OMCI MIB reset + upload on every ONU
+  --fault-test           after bring-up: inject LOS and power-off on two ONUs and check alarms
+  --keepalive-ms N       ONU liveness probe period (default 1000)
+  --los-threshold N      missed probes before LOS (default 3))");
+}
+
+std::optional<Options> parse(int argc, char** argv) {
+    if (argc < 2) return std::nullopt;
+    Options o;
+    o.command = argv[1];
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view a = argv[i];
+        auto next = [&]() -> std::string_view { return i + 1 < argc ? argv[++i] : ""; };
+        if (a == "--driver") o.driver = next();
+        else if (a == "-c") {
+            const std::string kv(next());
+            const auto eq = kv.find('=');
+            if (eq == std::string::npos) return std::nullopt;
+            o.config.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+        } else if (a == "--pons") o.pons = std::stoul(std::string(next()));
+        else if (a == "--onus") o.onus = std::stoul(std::string(next()));
+        else if (a == "--timeout") o.timeout_s = std::stoi(std::string(next()));
+        else if (a == "--duration") o.duration_s = std::stoi(std::string(next()));
+        else if (a == "--auth") o.auth = true;
+        else if (a == "--encryption") o.encryption = true;
+        else if (a == "--mib-upload") o.mib_upload = true;
+        else if (a == "--fault-test") o.fault_test = true;
+        else if (a == "--keepalive-ms") o.keepalive_ms = std::stoul(std::string(next()));
+        else if (a == "--los-threshold") o.los_threshold = std::stoul(std::string(next()));
+        else if (a == "--tech") {
+            const auto t = next();
+            o.tech = t == "gpon" ? pai::Tech::Gpon : t == "ngpon2" ? pai::Tech::NgPon2 : pai::Tech::XgsPon;
+        } else {
+            return std::nullopt;
+        }
+    }
+    return o;
+}
+
+std::vector<std::uint8_t> bytes_of(const json& j) {
+    const auto s = j.dump();
+    return {s.begin(), s.end()};
+}
+
+// --- OMCI helpers (JSON envelope as reported by OmciFormat::Json) ---------
+
+pai::Task<std::optional<json>> omci_request(pai::OmciChannel& ch, json req, Clock::duration timeout) {
+    const auto tci = req.at("tci").get<int>();
+    if (!ch.send(bytes_of(req))) co_return std::nullopt;
+    const auto deadline = Clock::now() + timeout;
+    while (Clock::now() < deadline) {
+        auto raw = co_await ch.receive(deadline - Clock::now());
+        if (!raw) break;
+        json rsp = json::parse(raw->begin(), raw->end(), nullptr, false);
+        if (rsp.is_object() && rsp.value("ak", false) && rsp.value("tci", -1) == tci) co_return rsp;
+    }
+    co_return std::nullopt;
+}
+
+pai::Task<int> mib_upload(pai::Onu onu) {
+    auto ch = onu.open_omci();
+    int tci = 1;
+    auto reset = co_await omci_request(ch, json{{"tci", tci++}, {"op", 0x0F}, {"device_id", 10}, {"class", 2}, {"instance", 0}}, 5s);
+    if (!reset || reset->value("result", 1) != 0) co_return -1;
+    auto up = co_await omci_request(ch, json{{"tci", tci++}, {"op", 0x0D}, {"device_id", 10}, {"class", 2}, {"instance", 0}}, 5s);
+    if (!up) co_return -1;
+    const int count = up->value("extra", json::object()).value("upload_count", 0);
+    for (int i = 0; i < count; ++i) {
+        auto nx = co_await omci_request(
+            ch, json{{"tci", tci++}, {"op", 0x0E}, {"device_id", 10}, {"class", 2}, {"instance", 0}, {"extra", {{"seq", i}}}}, 5s);
+        if (!nx || nx->value("result", 1) != 0) co_return -1;
+    }
+    co_return count;
+}
+
+// --- bring-up -------------------------------------------------------------
+
+struct OnuRecord {
+    pai::Onu onu;
+    pai::PonPort pon;
+    std::uint32_t pon_index = 0;
+    std::uint16_t onu_id = 0;
+    pai::SerialNumber sn;
+    Clock::time_point discovered;
+    std::optional<Clock::duration> activation_time;
+    bool provisioned = false;
+    int mib_entries = -1;
+    std::string error;
+    bool done = false;
+};
+
+struct Bringup {
+    pai::Context& ctx;
+    const Options& opt;
+    pai::DbaProfile profile;
+    std::vector<pai::PonPort> pons;
+    std::map<pai::ObjectId, std::uint32_t> pon_index;
+    std::map<pai::SerialNumber, std::shared_ptr<OnuRecord>> onus;
+    std::map<std::uint32_t, std::uint16_t> next_id;
+    std::size_t finished = 0;
+};
+
+pai::Task<void> bring_one(Bringup& b, std::shared_ptr<OnuRecord> r) {
+    auto act = co_await r->onu.activate(std::chrono::seconds(b.opt.timeout_s));
+    if (!act) {
+        r->error = act.error().describe();
+    } else {
+        r->activation_time = Clock::now() - r->discovered;
+        const auto alloc = static_cast<std::uint16_t>(1024 + r->onu_id);
+        auto tc = r->onu.create_tcont({.alloc_id = alloc, .dba_profile = b.profile.id()});
+        if (!tc) {
+            r->error = "tcont: " + tc.error().describe();
+        } else {
+            auto sub = b.ctx.subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::TcontStateChanged),
+                                        .object = tc->id()});
+            auto gem = tc->create_gem_port({.gem_id = alloc});
+            if (!gem) r->error = "gem: " + gem.error().describe();
+            auto st = tc->state();
+            while (gem && st && *st != pai::TcontState::Assigned) {
+                auto ev = co_await sub.next(10s);
+                if (!ev) break;
+                st = tc->state();
+            }
+            r->provisioned = gem && st && *st == pai::TcontState::Assigned;
+            if (gem && !r->provisioned) r->error = "Assign_Alloc-ID not acknowledged";
+        }
+        if (b.opt.mib_upload && r->error.empty()) {
+            r->mib_entries = co_await mib_upload(r->onu);
+            if (r->mib_entries < 0) r->error = "OMCI MIB upload failed";
+        }
+    }
+    r->done = true;
+    ++b.finished;
+}
+
+std::string percentile(std::vector<double> v, double p) {
+    if (v.empty()) return "n/a";
+    std::ranges::sort(v);
+    return std::format("{:.0f}ms", v[std::min(v.size() - 1, static_cast<std::size_t>(p * (v.size() - 1)))]);
+}
+
+// Waits until `pred` holds for an event on `sub`, up to `timeout`.
+template <class Pred>
+pai::Task<bool> wait_for(pai::Subscription& sub, Clock::duration timeout, Pred pred) {
+    const auto deadline = Clock::now() + timeout;
+    while (Clock::now() < deadline) {
+        auto ev = co_await sub.next(deadline - Clock::now());
+        if (!ev) co_return false;
+        std::println("  event: {}", pai::describe(*ev));
+        if (pred(*ev)) co_return true;
+    }
+    co_return false;
+}
+
+bool alarm_is(const pai::Event& e, pai::OnuAlarm a, bool raised) {
+    auto* x = e.as<pai::OnuAlarmChanged>();
+    return x && x->alarm == a && x->raised == raised;
+}
+
+bool reached(const pai::Event& e, pai::OnuState s) {
+    auto* x = e.as<pai::OnuStateChanged>();
+    return x && x->to == s;
+}
+
+pai::Expected<void> inject(pai::Context& ctx, json cmd) {
+    return ctx.set(ctx.olt(), pai::ObjectType::Olt, VPAI_OLT_ATTR_INJECT_COMMAND, bytes_of(cmd));
+}
+
+pai::Task<json> fault_test(Bringup& b, std::shared_ptr<OnuRecord> los_onu, std::shared_ptr<OnuRecord> dg_onu) {
+    json out;
+    const auto ka = std::chrono::milliseconds(b.opt.keepalive_ms) * (b.opt.los_threshold + 2);
+
+    auto lsub = b.ctx.subscribe({.object = los_onu->onu.id()});
+    std::println("fault test 1: inject_los on {} (pon {} onu {})", los_onu->sn.to_string(), los_onu->pon_index,
+                 los_onu->onu_id);
+    const auto t0 = Clock::now();
+    if (auto r = inject(b.ctx, {{"kind", "inject_los"}, {"pon", los_onu->pon_index}, {"onu", los_onu->onu_id}}); !r)
+        co_return json{{"error", r.error().describe()}};
+    const bool los_raised = co_await wait_for(lsub, ka + 10s, [](auto& e) { return alarm_is(e, pai::OnuAlarm::Los, true); });
+    bool back = false, los_cleared = false;
+    if (los_raised)
+        co_await wait_for(lsub, 30s, [&](auto& e) {
+            back = back || reached(e, pai::OnuState::O5);
+            los_cleared = los_cleared || alarm_is(e, pai::OnuAlarm::Los, false);
+            return back && los_cleared;
+        });
+    out["los"] = {{"onu", los_onu->sn.to_string()},
+                  {"raised", los_raised},
+                  {"reactivated", back},
+                  {"cleared", los_cleared},
+                  {"recovery_ms", std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count()}};
+
+    auto dsub = b.ctx.subscribe({.object = dg_onu->onu.id()});
+    std::println("fault test 2: onu_power_off on {} (pon {} onu {})", dg_onu->sn.to_string(), dg_onu->pon_index,
+                 dg_onu->onu_id);
+    if (auto r = inject(b.ctx, {{"kind", "onu_power_off"}, {"pon", dg_onu->pon_index}, {"onu", dg_onu->onu_id}}); !r)
+        co_return json{{"error", r.error().describe()}};
+    const bool dg = co_await wait_for(dsub, 10s, [](auto& e) { return alarm_is(e, pai::OnuAlarm::DyingGasp, true); });
+    const bool dg_los = dg && co_await wait_for(dsub, ka + 10s, [](auto& e) { return alarm_is(e, pai::OnuAlarm::Los, true); });
+    // Addressed by serial number: a deactivated ONU no longer owns its ONU-ID.
+    json on = {{"kind", "onu_power_on"}, {"pon", dg_onu->pon_index}, {"sn", json::array()}};
+    for (auto byte : dg_onu->sn.bytes) on["sn"].push_back(byte);
+    if (auto r = inject(b.ctx, on); !r) co_return json{{"error", r.error().describe()}};
+    const bool dg_back = co_await wait_for(dsub, 30s, [](auto& e) { return reached(e, pai::OnuState::O5); });
+    out["dying_gasp"] = {{"onu", dg_onu->sn.to_string()}, {"dg_raised", dg}, {"los_raised", dg_los}, {"reactivated", dg_back}};
+    out["passed"] = los_raised && back && los_cleared && dg && dg_los && dg_back;
+    co_return out;
+}
+
+pai::Task<int> run_bringup(pai::Context& ctx, const Options& opt) {
+    Bringup b{ctx, opt};
+    auto prof = ctx.create_dba_profile({.assured_bps = 10'000'000, .max_bps = 100'000'000});
+    if (!prof) {
+        std::println(stderr, "dba profile: {}", prof.error().describe());
+        co_return 1;
+    }
+    b.profile = *prof;
+
+    auto disc = ctx.subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuDiscovered)});
+    for (std::uint32_t i = 0; i < opt.pons; ++i) {
+        auto pon = ctx.create_pon_port({.index = i,
+                                        .tech = opt.tech,
+                                        .admin_up = true,
+                                        .auth = opt.auth ? pai::AuthMode::Password : pai::AuthMode::SerialNumber,
+                                        .encryption = opt.encryption,
+                                        .keepalive_ms = opt.keepalive_ms,
+                                        .los_threshold = opt.los_threshold});
+        if (!pon) {
+            std::println(stderr, "pon {}: {}", i, pon.error().describe());
+            co_return 1;
+        }
+        b.pons.push_back(*pon);
+        b.pon_index[pon->id()] = i;
+    }
+
+    const auto start = Clock::now();
+    const auto deadline = start + std::chrono::seconds(opt.timeout_s);
+    std::println("bring-up: {} PON(s), expecting {} ONU(s), driver {}", opt.pons, opt.onus, ctx.driver_name());
+    auto last_report = start;
+    while (Clock::now() < deadline && (b.onus.size() < opt.onus || b.finished < b.onus.size())) {
+        auto ev = co_await disc.next(200ms);
+        if (ev) {
+            const auto& d = std::get<pai::OnuDiscovered>(ev->data);
+            if (!b.onus.contains(d.serial)) {
+                const auto idx = b.pon_index.at(ev->pon);
+                auto& id = b.next_id[idx];
+                auto r = std::make_shared<OnuRecord>();
+                r->pon = b.pons[idx];
+                r->pon_index = idx;
+                r->onu_id = ++id;
+                r->sn = d.serial;
+                r->discovered = Clock::now();
+                auto onu = r->pon.create_onu({.serial = d.serial,
+                                              .onu_id = r->onu_id,
+                                              .password = opt.auth ? d.serial.to_string() : std::string{}});
+                if (!onu) {
+                    std::println(stderr, "create onu {}: {}", d.serial.to_string(), onu.error().describe());
+                    continue;
+                }
+                r->onu = *onu;
+                b.onus[d.serial] = r;
+                ctx.loop().spawn(bring_one(b, r));
+            }
+        }
+        if (Clock::now() - last_report > 5s) {
+            last_report = Clock::now();
+            std::println("  discovered {} / finished {} ({}s)", b.onus.size(), b.finished,
+                         std::chrono::duration_cast<std::chrono::seconds>(last_report - start).count());
+        }
+    }
+
+    std::vector<double> act_ms;
+    std::size_t active = 0, provisioned = 0, mib_ok = 0;
+    std::vector<std::shared_ptr<OnuRecord>> good;
+    json failures = json::array();
+    for (auto& [_, r] : b.onus) {
+        if (r->activation_time) {
+            ++active;
+            act_ms.push_back(std::chrono::duration<double, std::milli>(*r->activation_time).count());
+        }
+        if (r->provisioned) ++provisioned;
+        if (r->mib_entries >= 0) ++mib_ok;
+        if (r->provisioned && r->error.empty()) good.push_back(r);
+        if (!r->error.empty() || !r->done) failures.push_back({{"sn", r->sn.to_string()}, {"error", r->done ? r->error : "unfinished"}});
+    }
+    const auto total = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+
+    json summary = {{"expected", opt.onus},
+                    {"discovered", b.onus.size()},
+                    {"activated", active},
+                    {"provisioned", provisioned},
+                    {"total_ms", total},
+                    {"activation_p50", percentile(act_ms, 0.5)},
+                    {"activation_p99", percentile(act_ms, 0.99)},
+                    {"failures", failures.size() > 20 ? json(failures.size()) : failures}};
+    if (opt.mib_upload) summary["mib_uploaded"] = mib_ok;
+
+    bool ok = b.onus.size() >= opt.onus && active == b.onus.size() && provisioned == b.onus.size() &&
+              (!opt.mib_upload || mib_ok == b.onus.size());
+    if (opt.fault_test) {
+        // Both faults on the same PON, on two different ONUs.
+        std::shared_ptr<OnuRecord> second;
+        for (auto& r : good)
+            if (r != good.front() && r->pon_index == good.front()->pon_index) second = r;
+        if (!second) {
+            summary["fault_test"] = "skipped: need two provisioned ONUs on one PON";
+            ok = false;
+        } else {
+            auto ft = co_await fault_test(b, good.front(), second);
+            ok = ok && ft.value("passed", false);
+            summary["fault_test"] = ft;
+        }
+    }
+    summary["passed"] = ok;
+    std::println("SUMMARY {}", summary.dump());
+    co_return ok ? 0 : 2;
+}
+
+pai::Task<int> run_events(pai::Context& ctx, const Options& opt) {
+    auto sub = ctx.subscribe();
+    for (std::uint32_t i = 0; i < opt.pons; ++i)
+        if (auto p = ctx.create_pon_port({.index = i, .tech = opt.tech, .admin_up = true}); !p)
+            std::println(stderr, "pon {}: {}", i, p.error().describe());
+    const auto deadline = Clock::now() + std::chrono::seconds(opt.duration_s);
+    while (Clock::now() < deadline) {
+        auto ev = co_await sub.next(deadline - Clock::now());
+        if (ev) std::println("{}", pai::describe(*ev));
+    }
+    co_return 0;
+}
+
+int run_info(pai::Context& ctx) {
+    std::println("driver: {}", ctx.driver_name());
+    for (const auto& m : pai::attrs_of(pai::ObjectType::Olt))
+        if (auto v = ctx.olt_attr(m.id)) std::println("  olt.{} = {}", m.name, pai::format_value(*v));
+    for (auto t : {pai::ObjectType::PonPort, pai::ObjectType::Onu, pai::ObjectType::Tcont, pai::ObjectType::GemPort,
+                   pai::ObjectType::DbaProfile, pai::ObjectType::Transceiver, pai::ObjectType::Flow}) {
+        std::println("  {}: {}", pai::to_string(t), ctx.supports(t) ? "supported" : "not supported");
+        if (!ctx.supports(t)) continue;
+        for (const auto& m : pai::attrs_of(t)) {
+            auto cap = ctx.capability(t, m.id);
+            if (!cap) continue;
+            std::string range = cap->has_range ? std::format(" [{}..{}]", cap->min_value, cap->max_value) : "";
+            std::println("    {:<16} create={} set={} get={}{}", m.name, cap->create_implemented ? 'y' : 'n',
+                         cap->set_implemented ? 'y' : 'n', cap->get_implemented ? 'y' : 'n', range);
+        }
+    }
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    auto opt = parse(argc, argv);
+    if (!opt || (opt->command != "info" && opt->command != "bringup" && opt->command != "events")) {
+        usage();
+        return 64;
+    }
+    auto ctx = pai::Context::open(opt->driver, opt->config);
+    if (!ctx) {
+        std::println(stderr, "paictl: {}", ctx.error().describe());
+        return 1;
+    }
+    auto& c = **ctx;
+    if (opt->command == "info") return run_info(c);
+    if (opt->command == "events") return c.loop().block_on(run_events(c, *opt));
+    return c.loop().block_on(run_bringup(c, *opt));
+}
