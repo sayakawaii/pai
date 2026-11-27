@@ -6,11 +6,6 @@ ITU-T family (GPON, XG-PON, XGS-PON, NG-PON2) at the abstraction level of
 Broadcom BAL / OpenOLT: the driver runs activation, ranging, PLOAM, DBA and
 key exchange; the application manages objects and reacts to events.
 
-PAI 是一套面向 PON OLT 芯片的厂商无关编程接口，思路与交换芯片的 SAI 一致。
-首版覆盖 ITU 家族（GPON、XG-PON、XGS-PON、NG-PON2），抽象层级对齐 BAL /
-OpenOLT：激活、测距、PLOAM、DBA、密钥交换由驱动完成，上层只负责创建对象、
-配置属性和订阅事件。
-
 - Northbound: C++26 module `pai` with coroutines (`import pai;`).
 - Southbound: C99 header [`pai_drv.h`](include/pai/drv/pai_drv.h); a driver
   is a shared library exporting `pai_drv_get_api`, so vendors can stay on
