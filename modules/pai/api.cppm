@@ -1,0 +1,408 @@
+// PAI northbound API - context, objects and events.
+// SPDX-License-Identifier: Apache-2.0
+module;
+
+#include <chrono>
+#include <coroutine>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <expected>
+#include <initializer_list>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include <pai/drv/pai_drv.h>
+
+export module pai:api;
+
+import :base;
+import :async;
+import :metadata;
+
+export namespace pai {
+
+// Driver configuration, passed through to pai_drv_init_t::config.
+using Config = std::vector<std::pair<std::string, std::string>>;
+using AttrList = std::vector<std::pair<AttrId, Value>>;
+
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
+
+enum class EventKind : std::uint32_t {
+    OnuDiscovered = PAI_NOTIFICATION_ONU_DISCOVERED,
+    OnuStateChanged = PAI_NOTIFICATION_ONU_STATE_CHANGE,
+    OnuActivationFailed = PAI_NOTIFICATION_ONU_ACTIVATION_FAILED,
+    OnuAlarmChanged = PAI_NOTIFICATION_ONU_ALARM,
+    OmciReceived = PAI_NOTIFICATION_OMCI_RX,
+    KeyRotated = PAI_NOTIFICATION_KEY_ROTATED,
+    PonStateChanged = PAI_NOTIFICATION_PON_STATE_CHANGE,
+    TcontStateChanged = PAI_NOTIFICATION_TCONT_STATE_CHANGE,
+};
+
+std::string_view to_string(EventKind k) noexcept;
+
+struct OnuDiscovered {
+    SerialNumber serial;
+    std::uint8_t us_line_rate = 0;
+};
+struct OnuStateChanged {
+    OnuState from = OnuState::Unknown;
+    OnuState to = OnuState::Unknown;
+};
+struct OnuActivationFailed {
+    ActivationFailure reason = ActivationFailure::None;
+};
+struct OnuAlarmChanged {
+    OnuAlarm alarm = OnuAlarm::Los;
+    bool raised = false;
+};
+struct OmciReceived {
+    std::vector<std::uint8_t> data;
+};
+struct KeyRotated {
+    std::uint8_t key_index = 0;
+};
+struct PonStateChanged {
+    OperStatus status = OperStatus::Unknown;
+};
+struct TcontStateChanged {
+    TcontState state = TcontState::Pending;
+};
+
+struct Event {
+    EventKind kind;
+    ObjectId pon;
+    ObjectId object;
+    Clock::time_point at;
+    std::variant<OnuDiscovered, OnuStateChanged, OnuActivationFailed, OnuAlarmChanged,
+                 OmciReceived, KeyRotated, PonStateChanged, TcontStateChanged>
+        data;
+
+    template <class T>
+    const T* as() const noexcept { return std::get_if<T>(&data); }
+};
+
+std::string describe(const Event& e);
+
+struct EventFilter {
+    std::uint32_t kinds = ~0u;  // bit per EventKind
+    ObjectId pon{};             // null = any
+    ObjectId object{};          // null = any
+
+    static constexpr std::uint32_t bit(EventKind k) noexcept {
+        return 1u << static_cast<std::uint32_t>(k);
+    }
+    static constexpr std::uint32_t mask(std::initializer_list<EventKind> ks) noexcept {
+        std::uint32_t m = 0;
+        for (auto k : ks) m |= bit(k);
+        return m;
+    }
+    bool matches(const Event& e) const noexcept {
+        return (kinds & bit(e.kind)) && (pon.is_null() || pon == e.pon) &&
+               (object.is_null() || object == e.object);
+    }
+};
+
+namespace detail {
+struct SubState {
+    RunLoop* loop = nullptr;
+    EventFilter filter;
+    std::size_t capacity = 0;
+    std::size_t dropped = 0;
+    std::deque<Event> queue;
+    std::coroutine_handle<> waiter;
+    std::optional<Event>* slot = nullptr;
+    RunLoop::TimerId timer = 0;
+
+    // Loop thread only.
+    void deliver(Event e) {
+        if (waiter) {
+            *slot = std::move(e);
+            if (timer) loop->cancel(std::exchange(timer, 0));
+            slot = nullptr;
+            loop->post(std::exchange(waiter, {}));
+            return;
+        }
+        if (queue.size() >= capacity) {
+            queue.pop_front();
+            ++dropped;
+        }
+        queue.push_back(std::move(e));
+    }
+};
+}  // namespace detail
+
+// A filtered, bounded event queue. Events that match are buffered from the
+// moment the subscription is created, so subscribe before triggering actions.
+class Subscription {
+public:
+    Subscription() = default;
+    explicit Subscription(std::shared_ptr<detail::SubState> s) : st_(std::move(s)) {}
+
+    bool valid() const noexcept { return static_cast<bool>(st_); }
+    std::size_t pending() const noexcept { return st_ ? st_->queue.size() : 0; }
+    std::size_t dropped() const noexcept { return st_ ? st_->dropped : 0; }
+
+    std::optional<Event> try_next() {
+        if (!st_ || st_->queue.empty()) return std::nullopt;
+        Event e = std::move(st_->queue.front());
+        st_->queue.pop_front();
+        return e;
+    }
+
+    struct NextAwaiter {
+        detail::SubState* s;
+        Clock::duration timeout;
+        std::optional<Event> result;
+
+        bool await_ready() {
+            if (!s->queue.empty()) {
+                result = std::move(s->queue.front());
+                s->queue.pop_front();
+                return true;
+            }
+            return timeout <= Clock::duration::zero();
+        }
+        void await_suspend(std::coroutine_handle<> h) {
+            s->waiter = h;
+            s->slot = &result;
+            if (timeout != Clock::duration::max()) {
+                auto* st = s;
+                s->timer = s->loop->schedule_after(timeout, [st] {
+                    st->timer = 0;
+                    st->slot = nullptr;
+                    if (auto w = std::exchange(st->waiter, {})) w.resume();
+                });
+            }
+        }
+        std::optional<Event> await_resume() { return std::move(result); }
+    };
+
+    // Await the next matching event; std::nullopt on timeout.
+    NextAwaiter next(Clock::duration timeout = Clock::duration::max()) {
+        return NextAwaiter{st_.get(), timeout, std::nullopt};
+    }
+
+private:
+    std::shared_ptr<detail::SubState> st_;
+};
+
+// ---------------------------------------------------------------------------
+// Object specs
+// ---------------------------------------------------------------------------
+
+struct PonPortSpec {
+    std::uint32_t index = 0;
+    Tech tech = Tech::XgsPon;
+    bool admin_up = false;
+    std::optional<AuthMode> auth;
+    std::optional<bool> encryption;
+    std::optional<std::uint32_t> keepalive_ms;
+    std::optional<std::uint32_t> los_threshold;
+    std::optional<std::uint32_t> key_rotate_sec;
+    AttrList extra;
+};
+
+struct OnuSpec {
+    SerialNumber serial;
+    std::uint16_t onu_id = 0;
+    std::string password;
+    bool admin_up = false;
+    AttrList extra;
+};
+
+struct DbaProfileSpec {
+    std::uint64_t fixed_bps = 0;
+    std::uint64_t assured_bps = 0;
+    std::uint64_t max_bps = 0;
+    DbaAdditional additional = DbaAdditional::BestEffort;
+    AttrList extra;
+};
+
+struct TcontSpec {
+    std::uint16_t alloc_id = 0;
+    ObjectId dba_profile{};
+    AttrList extra;
+};
+
+struct GemPortSpec {
+    std::uint16_t gem_id = 0;
+    GemDirection direction = GemDirection::Bidirectional;
+    bool encrypted = false;
+    AttrList extra;
+};
+
+// ---------------------------------------------------------------------------
+// Object handles
+// ---------------------------------------------------------------------------
+
+class Context;
+class Onu;
+class Tcont;
+class GemPort;
+
+// Cheap, copyable reference to a driver object. Does not own the object.
+class ObjectHandle {
+public:
+    ObjectHandle() = default;
+    ObjectHandle(Context* ctx, ObjectType type, ObjectId id) : ctx_(ctx), type_(type), id_(id) {}
+
+    ObjectId id() const noexcept { return id_; }
+    ObjectType type() const noexcept { return type_; }
+    Context& context() const noexcept { return *ctx_; }
+    explicit operator bool() const noexcept { return ctx_ && !id_.is_null(); }
+
+    Expected<Value> get(AttrId attr) const;
+    Expected<void> set(AttrId attr, Value value);
+    Expected<void> remove();
+    Expected<std::vector<std::uint64_t>> stats(std::span<const StatId> ids) const;
+
+    template <class T>
+    Expected<T> get_as(AttrId attr) const {
+        auto v = get(attr);
+        if (!v) return std::unexpected(v.error());
+        if (auto* p = std::get_if<T>(&*v)) return *p;
+        return fail(Status::InvalidAttrValue, "unexpected value kind");
+    }
+
+protected:
+    Context* ctx_ = nullptr;
+    ObjectType type_ = ObjectType::Null;
+    ObjectId id_{};
+};
+
+class DbaProfile : public ObjectHandle {
+public:
+    DbaProfile() = default;
+    DbaProfile(Context* c, ObjectId id) : ObjectHandle(c, ObjectType::DbaProfile, id) {}
+};
+
+class GemPort : public ObjectHandle {
+public:
+    GemPort() = default;
+    GemPort(Context* c, ObjectId id) : ObjectHandle(c, ObjectType::GemPort, id) {}
+};
+
+class Tcont : public ObjectHandle {
+public:
+    Tcont() = default;
+    Tcont(Context* c, ObjectId id) : ObjectHandle(c, ObjectType::Tcont, id) {}
+
+    Expected<GemPort> create_gem_port(const GemPortSpec& spec);
+    Expected<TcontState> state() const;
+};
+
+// Raw OMCI channel to one ONU. Messages are opaque bytes in the format the
+// driver reports via PAI_OLT_ATTR_OMCI_FORMAT; correlation (TCI) is up to the
+// caller, as in any vOMCI function.
+class OmciChannel {
+public:
+    OmciChannel() = default;
+    OmciChannel(Context* ctx, ObjectId onu, Subscription sub)
+        : ctx_(ctx), onu_(onu), sub_(std::move(sub)) {}
+
+    Expected<void> send(std::span<const std::uint8_t> frame);
+    Task<std::optional<std::vector<std::uint8_t>>> receive(Clock::duration timeout);
+    std::size_t dropped() const noexcept { return sub_.dropped(); }
+
+private:
+    Context* ctx_ = nullptr;
+    ObjectId onu_{};
+    Subscription sub_;
+};
+
+class Onu : public ObjectHandle {
+public:
+    Onu() = default;
+    Onu(Context* c, ObjectId id) : ObjectHandle(c, ObjectType::Onu, id) {}
+
+    // Sets admin_state=up and waits for O5. Transient failures (timeouts) are
+    // retried by the driver; an authentication failure ends the wait early.
+    Task<Expected<void>> activate(Clock::duration timeout = std::chrono::seconds(30));
+    Expected<void> deactivate();
+
+    Expected<OnuState> state() const;
+    Expected<SerialNumber> serial_number() const;
+    Expected<std::uint16_t> onu_id() const;
+
+    Expected<Tcont> create_tcont(const TcontSpec& spec);
+    OmciChannel open_omci(std::size_t queue_depth = 256);
+};
+
+class PonPort : public ObjectHandle {
+public:
+    PonPort() = default;
+    PonPort(Context* c, ObjectId id) : ObjectHandle(c, ObjectType::PonPort, id) {}
+
+    Expected<Onu> create_onu(const OnuSpec& spec);
+    std::vector<Expected<Onu>> create_onus(std::span<const OnuSpec> specs);
+
+    Expected<void> set_admin_state(bool up);
+    Expected<OperStatus> oper_status() const;
+    Expected<std::uint32_t> index() const;
+
+    // Subscription scoped to this PON port.
+    Subscription subscribe(EventFilter filter = {});
+};
+
+// ---------------------------------------------------------------------------
+// Context: one loaded driver instance (= one OLT chip)
+// ---------------------------------------------------------------------------
+
+class Context {
+public:
+    // `driver` is either a short name (resolved to libpai_drv_<name>.so through
+    // $PAI_DRIVER_PATH and the install libdir) or a path to a shared library.
+    static Expected<std::unique_ptr<Context>> open(std::string_view driver, Config config = {},
+                                                   RunLoop* loop = nullptr);
+    // For statically linked drivers.
+    static Expected<std::unique_ptr<Context>> open(const pai_drv_api_t* api, Config config = {},
+                                                   RunLoop* loop = nullptr);
+
+    Context(const Context&) = delete;
+    Context& operator=(const Context&) = delete;
+    ~Context();
+
+    RunLoop& loop() noexcept;
+    std::string_view driver_name() const noexcept;
+    ObjectId olt() const noexcept;
+    Expected<Value> olt_attr(AttrId attr) const;
+    Expected<OmciFormat> omci_format() const;
+
+    Expected<PonPort> create_pon_port(const PonPortSpec& spec);
+    Expected<DbaProfile> create_dba_profile(const DbaProfileSpec& spec);
+
+    Subscription subscribe(EventFilter filter = {}, std::size_t capacity = 8192);
+
+    // Generic, metadata-validated object access.
+    Expected<ObjectId> create(ObjectType type, ObjectId parent, const AttrList& attrs);
+    std::vector<Expected<ObjectId>> create_bulk(ObjectType type, ObjectId parent,
+                                                std::span<const AttrList> objects);
+    Expected<void> remove(ObjectId oid);
+    Expected<void> set(ObjectId oid, ObjectType type, AttrId attr, const Value& value);
+    Expected<Value> get(ObjectId oid, ObjectType type, AttrId attr) const;
+    Expected<Value> get(ObjectId oid, AttrId attr, ValueKind kind) const;
+    Expected<std::vector<std::uint64_t>> stats(ObjectId oid, std::span<const StatId> ids) const;
+    ObjectType type_of(ObjectId oid) const;
+
+    bool supports(ObjectType type) const;
+    Expected<pai_attr_capability_t> capability(ObjectType type, AttrId attr) const;
+
+    Expected<void> omci_send(ObjectId onu, std::span<const std::uint8_t> frame);
+
+    struct Impl;
+
+private:
+    explicit Context(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace pai

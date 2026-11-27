@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: Apache-2.0
+module;
+#include <coroutine>
+#include <expected>
+
+#include <chrono>
+#include <cstdint>
+#include <format>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include <pai/drv/pai_drv.h>
+
+module pai;
+
+namespace pai {
+
+std::string_view to_string(EventKind k) noexcept {
+    switch (k) {
+    case EventKind::OnuDiscovered: return "onu-discovered";
+    case EventKind::OnuStateChanged: return "onu-state";
+    case EventKind::OnuActivationFailed: return "onu-activation-failed";
+    case EventKind::OnuAlarmChanged: return "onu-alarm";
+    case EventKind::OmciReceived: return "omci-rx";
+    case EventKind::KeyRotated: return "key-rotated";
+    case EventKind::PonStateChanged: return "pon-state";
+    case EventKind::TcontStateChanged: return "tcont-state";
+    }
+    return "unknown";
+}
+
+std::string describe(const Event& e) {
+    std::string head = std::format("{} pon=0x{:x} obj=0x{:x}", to_string(e.kind), e.pon.raw, e.object.raw);
+    if (auto* d = e.as<OnuDiscovered>()) return std::format("{} sn={}", head, d->serial.to_string());
+    if (auto* s = e.as<OnuStateChanged>())
+        return std::format("{} {} -> {}", head, to_string(s->from), to_string(s->to));
+    if (auto* f = e.as<OnuActivationFailed>())
+        return std::format("{} reason={}", head, static_cast<std::uint32_t>(f->reason));
+    if (auto* a = e.as<OnuAlarmChanged>())
+        return std::format("{} {} {}", head, to_string(a->alarm), a->raised ? "raised" : "cleared");
+    if (auto* o = e.as<OmciReceived>()) return std::format("{} {} bytes", head, o->data.size());
+    if (auto* k = e.as<KeyRotated>()) return std::format("{} key_index={}", head, k->key_index);
+    if (auto* p = e.as<PonStateChanged>())
+        return std::format("{} oper={}", head, p->status == OperStatus::Up ? "up" : "down");
+    if (auto* t = e.as<TcontStateChanged>())
+        return std::format("{} {}", head, t->state == TcontState::Assigned ? "assigned" : "pending");
+    return head;
+}
+
+// --- ObjectHandle ---------------------------------------------------------
+
+Expected<Value> ObjectHandle::get(AttrId attr) const { return ctx_->get(id_, type_, attr); }
+
+Expected<void> ObjectHandle::set(AttrId attr, Value value) { return ctx_->set(id_, type_, attr, value); }
+
+Expected<void> ObjectHandle::remove() { return ctx_->remove(id_); }
+
+Expected<std::vector<std::uint64_t>> ObjectHandle::stats(std::span<const StatId> ids) const {
+    return ctx_->stats(id_, ids);
+}
+
+// --- PonPort --------------------------------------------------------------
+
+namespace {
+AttrList onu_attrs(const OnuSpec& s) {
+    AttrList a{{PAI_ONU_ATTR_SERIAL_NUMBER, s.serial},
+               {PAI_ONU_ATTR_ONU_ID, s.onu_id},
+               {PAI_ONU_ATTR_ADMIN_STATE, s.admin_up}};
+    if (!s.password.empty()) a.emplace_back(PAI_ONU_ATTR_PASSWORD, s.password);
+    a.insert(a.end(), s.extra.begin(), s.extra.end());
+    return a;
+}
+}  // namespace
+
+Expected<Onu> PonPort::create_onu(const OnuSpec& spec) {
+    auto id = ctx_->create(ObjectType::Onu, id_, onu_attrs(spec));
+    if (!id) return std::unexpected(id.error());
+    return Onu(ctx_, *id);
+}
+
+std::vector<Expected<Onu>> PonPort::create_onus(std::span<const OnuSpec> specs) {
+    std::vector<AttrList> lists;
+    lists.reserve(specs.size());
+    for (const auto& s : specs) lists.push_back(onu_attrs(s));
+    std::vector<Expected<Onu>> out;
+    out.reserve(specs.size());
+    for (auto& r : ctx_->create_bulk(ObjectType::Onu, id_, lists)) {
+        if (r) out.emplace_back(Onu(ctx_, *r));
+        else out.emplace_back(std::unexpected(r.error()));
+    }
+    return out;
+}
+
+Expected<void> PonPort::set_admin_state(bool up) { return set(PAI_PON_PORT_ATTR_ADMIN_STATE, up); }
+
+Expected<OperStatus> PonPort::oper_status() const {
+    auto v = get_as<std::uint32_t>(PAI_PON_PORT_ATTR_OPER_STATUS);
+    if (!v) return std::unexpected(v.error());
+    return static_cast<OperStatus>(*v);
+}
+
+Expected<std::uint32_t> PonPort::index() const { return get_as<std::uint32_t>(PAI_PON_PORT_ATTR_INDEX); }
+
+Subscription PonPort::subscribe(EventFilter filter) {
+    filter.pon = id_;
+    return ctx_->subscribe(filter);
+}
+
+// --- Onu ------------------------------------------------------------------
+
+Task<Expected<void>> Onu::activate(Clock::duration timeout) {
+    auto sub = ctx_->subscribe(EventFilter{
+        .kinds = EventFilter::mask({EventKind::OnuStateChanged, EventKind::OnuActivationFailed}),
+        .object = id_});
+    if (auto st = state(); st && *st == OnuState::O5) co_return Expected<void>{};
+    if (auto r = set(PAI_ONU_ATTR_ADMIN_STATE, true); !r) co_return std::unexpected(r.error());
+
+    const auto deadline = Clock::now() + timeout;
+    ActivationFailure last = ActivationFailure::None;
+    for (;;) {
+        const auto left = deadline - Clock::now();
+        auto ev = co_await sub.next(std::max(left, Clock::duration::zero()));
+        if (!ev) {
+            co_return fail(Status::Timeout,
+                           std::format("ONU 0x{:x} not in O5 after timeout (last failure {})", id_.raw,
+                                       static_cast<std::uint32_t>(last)));
+        }
+        if (auto* f = ev->as<OnuActivationFailed>()) {
+            last = f->reason;
+            if (last == ActivationFailure::Auth || last == ActivationFailure::AdminDown)
+                co_return fail(Status::Failure, std::format("ONU 0x{:x} activation rejected (reason {})",
+                                                            id_.raw, static_cast<std::uint32_t>(last)));
+            continue;
+        }
+        if (auto* s = ev->as<OnuStateChanged>(); s && s->to == OnuState::O5) co_return Expected<void>{};
+    }
+}
+
+Expected<void> Onu::deactivate() { return set(PAI_ONU_ATTR_ADMIN_STATE, false); }
+
+Expected<OnuState> Onu::state() const {
+    auto v = get_as<std::uint32_t>(PAI_ONU_ATTR_STATE);
+    if (!v) return std::unexpected(v.error());
+    return static_cast<OnuState>(*v);
+}
+
+Expected<SerialNumber> Onu::serial_number() const { return get_as<SerialNumber>(PAI_ONU_ATTR_SERIAL_NUMBER); }
+
+Expected<std::uint16_t> Onu::onu_id() const { return get_as<std::uint16_t>(PAI_ONU_ATTR_ONU_ID); }
+
+Expected<Tcont> Onu::create_tcont(const TcontSpec& s) {
+    AttrList a{{PAI_TCONT_ATTR_ALLOC_ID, s.alloc_id}};
+    if (s.dba_profile) a.emplace_back(PAI_TCONT_ATTR_DBA_PROFILE, s.dba_profile);
+    a.insert(a.end(), s.extra.begin(), s.extra.end());
+    auto id = ctx_->create(ObjectType::Tcont, id_, a);
+    if (!id) return std::unexpected(id.error());
+    return Tcont(ctx_, *id);
+}
+
+OmciChannel Onu::open_omci(std::size_t queue_depth) {
+    auto sub = ctx_->subscribe(
+        EventFilter{.kinds = EventFilter::bit(EventKind::OmciReceived), .object = id_}, queue_depth);
+    return OmciChannel(ctx_, id_, std::move(sub));
+}
+
+// --- Tcont ----------------------------------------------------------------
+
+Expected<GemPort> Tcont::create_gem_port(const GemPortSpec& s) {
+    AttrList a{{PAI_GEM_PORT_ATTR_GEM_ID, s.gem_id},
+               {PAI_GEM_PORT_ATTR_DIRECTION, static_cast<std::uint32_t>(s.direction)},
+               {PAI_GEM_PORT_ATTR_ENCRYPTED, s.encrypted}};
+    a.insert(a.end(), s.extra.begin(), s.extra.end());
+    auto id = ctx_->create(ObjectType::GemPort, id_, a);
+    if (!id) return std::unexpected(id.error());
+    return GemPort(ctx_, *id);
+}
+
+Expected<TcontState> Tcont::state() const {
+    auto v = get_as<std::uint32_t>(PAI_TCONT_ATTR_STATE);
+    if (!v) return std::unexpected(v.error());
+    return static_cast<TcontState>(*v);
+}
+
+// --- OmciChannel ----------------------------------------------------------
+
+Expected<void> OmciChannel::send(std::span<const std::uint8_t> frame) { return ctx_->omci_send(onu_, frame); }
+
+Task<std::optional<std::vector<std::uint8_t>>> OmciChannel::receive(Clock::duration timeout) {
+    auto ev = co_await sub_.next(timeout);
+    if (!ev) co_return std::nullopt;
+    co_return std::move(std::get<OmciReceived>(ev->data).data);
+}
+
+}  // namespace pai
