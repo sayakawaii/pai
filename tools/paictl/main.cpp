@@ -128,14 +128,14 @@ pai::Task<int> mib_upload(pai::Onu onu) {
     auto ch = onu.open_omci();
     int tci = 1;
     auto reset = co_await omci_request(ch, json{{"tci", tci++}, {"op", 0x0F}, {"device_id", 10}, {"class", 2}, {"instance", 0}}, 5s);
-    if (!reset || reset->value("result", 1) != 0) co_return -1;
+    if (!reset || reset->value("result", 0) != 0) co_return -1;
     auto up = co_await omci_request(ch, json{{"tci", tci++}, {"op", 0x0D}, {"device_id", 10}, {"class", 2}, {"instance", 0}}, 5s);
     if (!up) co_return -1;
     const int count = up->value("extra", json::object()).value("upload_count", 0);
     for (int i = 0; i < count; ++i) {
         auto nx = co_await omci_request(
             ch, json{{"tci", tci++}, {"op", 0x0E}, {"device_id", 10}, {"class", 2}, {"instance", 0}, {"extra", {{"seq", i}}}}, 5s);
-        if (!nx || nx->value("result", 1) != 0) co_return -1;
+        if (!nx || nx->value("result", 0) != 0) co_return -1;
     }
     co_return count;
 }

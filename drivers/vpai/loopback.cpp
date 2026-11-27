@@ -261,7 +261,7 @@ private:
         if (!u || u->state != 5) return;
         json resp = req;
         resp["ak"] = true;
-        resp["result"] = 0;
+        resp.erase("result");  // like gopon: success (0) is omitted from the JSON
         resp["ts"] = now_rfc3339();
         static const int kMib[][2] = {{256, 0}, {263, 0x8001}, {7, 0}, {7, 1}};
         switch (req.value("op", 0)) {
