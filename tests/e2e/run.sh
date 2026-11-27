@@ -26,7 +26,13 @@ command -v docker >/dev/null || { echo "docker not available, skipping"; exit 77
 
 WORK="$(mktemp -d)"
 FLEET="$WORK/onts.yaml"
-"$GOPON_DIR/scripts/gen-onts.sh" "$ONUS" "$PONS" "$FLEET" >/dev/null
+# Same format as gopon's scripts/gen-onts.sh.
+{
+  echo "onus:"
+  for ((i = 1; i <= ONUS; i++)); do
+    printf -- "  - { serial_number: SIMS%08x, pon: %d, vendor: SIMS, auto_activate: true }\n" "$i" $(((i - 1) % PONS))
+  done
+} >"$FLEET"
 
 cat >"$WORK/override.yml" <<EOF
 services:
