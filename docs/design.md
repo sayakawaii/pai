@@ -193,19 +193,61 @@ different major. Minor additions must be backward compatible:
 Vendor extensions use attribute IDs from `PAI_ATTR_CUSTOM_RANGE_START`
 (0x10000000); the core passes them through without metadata validation.
 
-## Designed, not implemented in 0.1
+## Warm restart (API 0.2)
 
-### Warm restart
+Modelled on SAI warm boot: a planned driver restart (software upgrade, crash
+recovery of the control process) must not take subscribers down.
 
-Modelled on SAI warm boot. On a planned restart the application calls
-`shutdown` with a `warm=true` option; the driver persists its object table
-(IDs, attributes, Alloc/GEM assignments) and leaves the PON MAC forwarding.
-After restart `initialize` receives `warm_boot=1` and the persisted state;
-the application replays its intended configuration as `create` calls, which
-the driver reconciles against what is live (same attributes: return the
-existing OID; different: apply as `set`; missing: create). Objects not
-replayed within a reconcile window are removed. ONUs stay in O5 throughout;
-ranging is not repeated.
+```mermaid
+sequenceDiagram
+  participant App
+  participant Core as module pai
+  participant Drv as driver
+  App->>Core: shutdown_warm()
+  Core->>Drv: shutdown_warm()
+  Drv->>Drv: save object table to pai.state_path
+  Note over Drv: PON keeps running, ONUs stay in O5
+  App->>Core: Context::open(..., pai.warm_boot=1)
+  Core->>Drv: initialize()
+  Drv->>Drv: load state, every object unconfirmed
+  App->>Core: create_* (replay intended configuration)
+  Core->>Drv: create_object()
+  Drv-->>App: restored object ID
+  App->>Core: end_reconcile()
+  Drv->>Drv: remove objects not replayed
+```
+
+- `shutdown_warm` (driver and `Context`) saves the object table: IDs,
+  attributes, ONU-ID / Alloc-ID / GEM assignments, ONU activation results
+  (EqD, keys) and counters. ONUs are not deactivated; afterwards every call on
+  the old context fails with `Status::Uninitialized`.
+- `initialize` with `pai.warm_boot=1` restores it. `PAI_OLT_ATTR_WARM_BOOT`
+  tells the application whether a restore happened (no saved state, or state
+  for another `olt_id`, means a cold start). A saved state is used once.
+- During reconciliation (`PAI_OLT_ATTR_RECONCILING`), a create call whose
+  identity attributes match an unconfirmed object returns that object's ID:
+  PON port by index and technology, ONU by ONU-ID and serial number, T-CONT
+  by Alloc-ID, GEM port by GEM ID and direction, DBA profile by identical
+  parameters, transceiver by PON port. Other create-and-set attributes are
+  applied as `set`. An identity mismatch (the ONU-ID now belongs to another
+  serial number, say) removes the restored subtree and creates afresh.
+  Attributes the application leaves unset keep their restored value, which is
+  why `OnuSpec::admin_up` and `PonPortSpec::admin_up` are optional: a replayed
+  `create_onu` followed by `activate()` is a no-op for an ONU in O5.
+- `end_reconcile()` (or `pai.reconcile_window_ms` expiring; 0 = never)
+  removes everything still unconfirmed, deactivating ONUs that were not
+  replayed, and returns the count.
+- Active ONUs resume keepalive immediately; ranging is not repeated and no
+  state-change notification is emitted.
+
+A cold `shutdown` on the other hand deactivates every ONU it registered so
+the next driver instance rediscovers them.
+
+Function-table members added in 0.2 (`shutdown_warm`, `reconcile_end`) are
+only read from drivers whose minor version is at least 2;
+`Context::supports_warm_restart()` reports the result.
+
+## Designed, not yet implemented
 
 ### Type-B protection
 
@@ -238,6 +280,6 @@ parameters that SAI QoS objects cannot express.
 | Level | What | Where |
 | --- | --- | --- |
 | Unit | serial numbers, metadata tables, run loop, core validation against a mock driver, C99 header compile | `tests/unit` |
-| Conformance | activation, provisioning, ID ranges, dependencies, OMCI passthrough, LOS, dying gasp, authentication, admin down; runs against any driver (`PAI_CONFORMANCE_DRIVER`) | `tests/conformance` |
-| Tool | `paictl bringup` over vpai's loopback transport with 64 ONUs | `tests/CMakeLists.txt` |
-| End-to-end | `paictl bringup` over Kafka against gopon's ont-simulator with 1024 ONUs, plus LOS and dying gasp | `tests/e2e/run.sh` |
+| Conformance | activation, provisioning, ID ranges, dependencies, OMCI passthrough, LOS, dying gasp, authentication, admin down, warm restart; runs against any driver (`PAI_CONFORMANCE_DRIVER`) | `tests/conformance` |
+| Tool | `paictl bringup` over vpai's loopback transport with 64 ONUs; a warm restart of 32 provisioned ONUs | `tests/CMakeLists.txt` |
+| End-to-end | `paictl bringup` over Kafka against gopon's ont-simulator with 1024 ONUs, plus LOS, dying gasp and a warm restart under the live PON | `tests/e2e/run.sh` |

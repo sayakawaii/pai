@@ -28,8 +28,12 @@ extern "C" {
 /* ------------------------------------------------------------------------ */
 
 #define PAI_API_VERSION_MAJOR 0
-#define PAI_API_VERSION_MINOR 1
+#define PAI_API_VERSION_MINOR 2
 #define PAI_API_VERSION ((PAI_API_VERSION_MAJOR << 16) | PAI_API_VERSION_MINOR)
+
+/* Minor version that introduced a feature; members of pai_drv_api_t added
+ * after 0.1 may only be read when the driver's minor is at least this. */
+#define PAI_API_MINOR_WARM_RESTART 2
 
 /* Symbol every driver library must export. */
 #define PAI_DRV_ENTRY_SYMBOL "pai_drv_get_api"
@@ -215,6 +219,8 @@ typedef enum pai_olt_attr_t {
     PAI_OLT_ATTR_MAX_PON_PORTS = 2,    /* u32 RO                             */
     PAI_OLT_ATTR_OMCI_FORMAT = 3,      /* u32 pai_omci_format_t RO           */
     PAI_OLT_ATTR_DRIVER_VERSION = 4,   /* chardata RO                        */
+    PAI_OLT_ATTR_WARM_BOOT = 5,        /* bool RO: started from saved state   (0.2) */
+    PAI_OLT_ATTR_RECONCILING = 6,      /* bool RO: reconcile window is open   (0.2) */
     PAI_OLT_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
 } pai_olt_attr_t;
 
@@ -399,6 +405,24 @@ typedef struct pai_kv_t {
     const char *value;
 } pai_kv_t;
 
+/*
+ * Configuration keys with a meaning defined by PAI (all others are
+ * driver-specific).
+ *
+ * Warm restart (0.2): a driver stopped with shutdown_warm() saves its object
+ * table and leaves the PON running. The next initialize() with
+ * PAI_CONFIG_WARM_BOOT = "1" restores it: object IDs are unchanged and active
+ * ONUs stay in O5. Until reconcile_end() (or the reconcile window expiring)
+ * every restored object is unconfirmed; create_object() with attributes that
+ * identify an unconfirmed object returns that object's ID instead of creating
+ * a new one, applying any differing create-and-set attributes. Objects still
+ * unconfirmed when reconciliation ends are removed. If no saved state exists
+ * the driver starts cold and reports PAI_OLT_ATTR_WARM_BOOT = false.
+ */
+#define PAI_CONFIG_WARM_BOOT "pai.warm_boot"                   /* "1" = restore    */
+#define PAI_CONFIG_STATE_PATH "pai.state_path"                 /* saved-state file */
+#define PAI_CONFIG_RECONCILE_WINDOW_MS "pai.reconcile_window_ms" /* 0 = explicit end only */
+
 typedef struct pai_drv_init_t {
     uint32_t api_version;     /* PAI_API_VERSION the core was built with */
     uint32_t config_count;
@@ -447,6 +471,15 @@ typedef struct pai_drv_api_t {
                                         const uint32_t *attr_counts,
                                         const pai_attribute_t *const *attr_lists,
                                         pai_status_t *statuses, pai_object_id_t *oids);
+
+    /* ---- 0.2 (PAI_API_MINOR_WARM_RESTART); optional, may be NULL ---- */
+
+    /* Save state and release `ctx` without disturbing ONUs. On failure the
+     * context stays valid and the caller may fall back to shutdown(). */
+    pai_status_t (*shutdown_warm)(pai_drv_ctx_t *ctx);
+    /* Close the reconcile window; `removed` (may be NULL) receives the number
+     * of unconfirmed objects that were deleted. */
+    pai_status_t (*reconcile_end)(pai_drv_ctx_t *ctx, uint32_t *removed);
 } pai_drv_api_t;
 
 typedef const pai_drv_api_t *(*pai_drv_get_api_fn)(void);

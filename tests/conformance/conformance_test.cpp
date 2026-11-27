@@ -6,10 +6,13 @@
 #include <variant>
 #include <cstdint>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <optional>
 #include <string>
 #include <vector>
+
+#include <unistd.h>
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -280,6 +283,100 @@ TEST_F(Conformance, AdminDownDeactivates) {
     ASSERT_TRUE(onu);
     ASSERT_TRUE(onu->deactivate());
     EXPECT_NE(*onu->state(), pai::OnuState::O5);
+}
+
+// Warm restart needs the emulated fibre to survive the driver, which only the
+// loopback's persist mode provides in-process.
+class WarmRestart : public Conformance {
+protected:
+    void SetUp() override {
+        if (std::getenv("PAI_CONFORMANCE_CONFIG")) GTEST_SKIP() << "needs the loopback transport";
+        const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
+        olt_id_ = std::string("warm-") + info->name() + "-" + std::to_string(::getpid());
+        state_path_ = "/tmp/pai-conformance-" + olt_id_ + ".json";
+        std::remove(state_path_.c_str());
+        ctx_ = open(false);
+        ASSERT_TRUE(ctx_);
+        if (!ctx_->supports_warm_restart()) GTEST_SKIP() << "driver has no warm restart";
+    }
+    void TearDown() override {
+        if (!state_path_.empty()) std::remove(state_path_.c_str());
+    }
+
+    std::unique_ptr<pai::Context> open(bool warm) {
+        auto cfg = config();
+        cfg.emplace_back("loopback.persist", "1");
+        cfg.emplace_back("olt_id", olt_id_);
+        cfg.emplace_back(PAI_CONFIG_STATE_PATH, state_path_);
+        cfg.emplace_back(PAI_CONFIG_RECONCILE_WINDOW_MS, "0");
+        if (warm) cfg.emplace_back(PAI_CONFIG_WARM_BOOT, "1");
+        auto c = pai::Context::open(driver(), cfg);
+        EXPECT_TRUE(c) << c.error().describe();
+        return c ? std::move(*c) : nullptr;
+    }
+
+    std::string olt_id_;
+    std::string state_path_;
+};
+
+TEST_F(WarmRestart, ColdStartWithoutSavedState) {
+    auto c = open(true);
+    ASSERT_TRUE(c);
+    EXPECT_FALSE(c->warm_booted());
+    EXPECT_FALSE(c->reconciling());
+}
+
+TEST_F(WarmRestart, KeepsOnusOperationalAndObjectIds) {
+    auto prof = ctx_->create_dba_profile({.assured_bps = 1'000'000, .max_bps = 10'000'000});
+    ASSERT_TRUE(prof);
+    auto p = pon();
+    auto kept = run(activate_one(p, 1));
+    auto dropped = run(activate_one(p, 2));
+    ASSERT_TRUE(kept && dropped);
+    auto tc = kept->create_tcont({.alloc_id = 1025, .dba_profile = prof->id()});
+    ASSERT_TRUE(tc);
+    auto gem = tc->create_gem_port({.gem_id = 1025});
+    ASSERT_TRUE(gem);
+    const auto serial = *kept->get_as<pai::SerialNumber>(PAI_ONU_ATTR_SERIAL_NUMBER);
+
+    ASSERT_TRUE(ctx_->shutdown_warm());
+    EXPECT_EQ(ctx_->olt_attr(PAI_OLT_ATTR_VENDOR).error().status, pai::Status::Uninitialized);
+
+    // Keep the old context (and with it the driver library) until the new one is open.
+    auto next = open(true);
+    ASSERT_TRUE(next);
+    ctx_ = std::move(next);
+    ASSERT_TRUE(ctx_->warm_booted());
+    ASSERT_TRUE(ctx_->reconciling());
+    auto sub = ctx_->subscribe({.kinds = pai::EventFilter::mask({pai::EventKind::OnuStateChanged,
+                                                                 pai::EventKind::PonStateChanged})});
+
+    auto prof2 = ctx_->create_dba_profile({.assured_bps = 1'000'000, .max_bps = 10'000'000});
+    ASSERT_TRUE(prof2);
+    EXPECT_EQ(prof2->id(), prof->id());
+    auto p2 = pon();
+    EXPECT_EQ(p2.id(), p.id());
+    auto kept2 = p2.create_onu({.serial = serial, .onu_id = 1});
+    ASSERT_TRUE(kept2) << kept2.error().describe();
+    EXPECT_EQ(kept2->id(), kept->id());
+    EXPECT_EQ(*kept2->state(), pai::OnuState::O5);
+    auto tc2 = kept2->create_tcont({.alloc_id = 1025, .dba_profile = prof2->id()});
+    ASSERT_TRUE(tc2);
+    EXPECT_EQ(tc2->id(), tc->id());
+    EXPECT_EQ(*tc2->state(), pai::TcontState::Assigned);
+    auto gem2 = tc2->create_gem_port({.gem_id = 1025});
+    ASSERT_TRUE(gem2);
+    EXPECT_EQ(gem2->id(), gem->id());
+
+    auto removed = ctx_->end_reconcile();
+    ASSERT_TRUE(removed);
+    EXPECT_EQ(*removed, 1u) << "the ONU that was not replayed";
+    EXPECT_FALSE(ctx_->reconciling());
+    EXPECT_EQ(ctx_->type_of(dropped->id()), pai::ObjectType::Null);
+
+    // Keepalive keeps running across the restart without any state change.
+    EXPECT_FALSE(run(expect_event(sub, [](const pai::Event&) { return true; }, 1s)));
+    EXPECT_EQ(*kept2->state(), pai::OnuState::O5);
 }
 
 }  // namespace

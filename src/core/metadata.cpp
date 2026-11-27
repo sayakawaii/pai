@@ -30,6 +30,8 @@ constexpr AttrMeta kAttrs[] = {
     {ObjectType::Olt, PAI_OLT_ATTR_MAX_PON_PORTS, "max_pon_ports", U32, RO},
     {ObjectType::Olt, PAI_OLT_ATTR_OMCI_FORMAT, "omci_format", U32, RO},
     {ObjectType::Olt, PAI_OLT_ATTR_DRIVER_VERSION, "driver_version", Chardata, RO},
+    {ObjectType::Olt, PAI_OLT_ATTR_WARM_BOOT, "warm_boot", Bool, RO},
+    {ObjectType::Olt, PAI_OLT_ATTR_RECONCILING, "reconciling", Bool, RO},
 
     {ObjectType::PonPort, PAI_PON_PORT_ATTR_INDEX, "index", U32, MC | CO},
     {ObjectType::PonPort, PAI_PON_PORT_ATTR_TECH, "tech", U32, MC | CO},

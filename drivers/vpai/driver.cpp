@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <random>
 
+#include "util.h"
 #include "vpai_ext.h"
 
 namespace vpai {
@@ -22,15 +24,6 @@ const char* tech_name(pai_pon_tech_t t) {
     }
 }
 
-struct IdRanges {
-    std::uint16_t onu_min, onu_max, alloc_min, alloc_max, gem_min, gem_max;
-};
-
-IdRanges ranges_for(pai_pon_tech_t t) {
-    if (t == PAI_PON_TECH_GPON) return {0, 253, 256, 4095, 256, 4094};  // G.984.3
-    return {0, 1020, 1024, 16383, 1024, 65534};                         // G.987.3 / G.9807.1 / G.989.3
-}
-
 double us_line_rate_bps(pai_pon_tech_t t) {
     switch (t) {
     case PAI_PON_TECH_GPON: return 1.24416e9;
@@ -43,30 +36,6 @@ double us_line_rate_bps(pai_pon_tech_t t) {
 bool supported_tech(std::uint32_t t) {
     return t == PAI_PON_TECH_GPON || t == PAI_PON_TECH_XGPON || t == PAI_PON_TECH_XGSPON ||
            t == PAI_PON_TECH_NGPON2 || t == PAI_PON_TECH_50GPON;
-}
-
-const pai_attribute_t* find(std::uint32_t n, const pai_attribute_t* a, pai_attr_id_t id) {
-    for (std::uint32_t i = 0; i < n; ++i)
-        if (a[i].id == id) return &a[i];
-    return nullptr;
-}
-
-void put_chars(pai_attribute_t& a, const std::string& s) {
-    std::snprintf(a.value.chardata, PAI_CHARDATA_LEN, "%s", s.c_str());
-}
-
-Sn sn_of(const pai_serial_number_t& c) {
-    Sn s{};
-    std::memcpy(s.data(), c.vendor_id, 4);
-    std::memcpy(s.data() + 4, c.vssn, 4);
-    return s;
-}
-
-pai_serial_number_t sn_c(const Sn& s) {
-    pai_serial_number_t c{};
-    std::memcpy(c.vendor_id, s.data(), 4);
-    std::memcpy(c.vssn, s.data() + 4, 4);
-    return c;
 }
 
 std::string trim_reg_id(const json& j) {
@@ -98,6 +67,9 @@ pai_status_t Driver::init(const pai_drv_init_t* init, pai_object_id_t* olt) {
     cfg_.step_timeout_ms = num("step_timeout_ms", 1000);
     cfg_.step_retries = num("step_retries", 3);
     cfg_.discovery_holdoff_ms = num("discovery_holdoff_ms", 5000);
+    cfg_.reconcile_window_ms = num(PAI_CONFIG_RECONCILE_WINDOW_MS, 60000);
+    cfg_.state_path = opts_.count(PAI_CONFIG_STATE_PATH) ? opts_[PAI_CONFIG_STATE_PATH]
+                                                         : "/tmp/vpai-" + cfg_.olt_id + ".state.json";
     notify_fn_ = init->notify;
     notify_user_ = init->notify_user_data;
 
@@ -110,16 +82,56 @@ pai_status_t Driver::init(const pai_drv_init_t* init, pai_object_id_t* olt) {
         std::fprintf(stderr, "vpai: transport init failed: %s\n", err.c_str());
         return PAI_STATUS_FAILURE;
     }
-    olt_oid_ = make_oid(PAI_OBJECT_TYPE_OLT);
+    if (num(PAI_CONFIG_WARM_BOOT, 0) == 1) {
+        if (load_state(err)) {
+            warm_boot_ = reconciling_ = true;
+            reconcile_deadline_ = Clock::now() + milliseconds(cfg_.reconcile_window_ms);
+        } else {
+            std::fprintf(stderr, "vpai: warm boot unavailable (%s), starting cold\n", err.c_str());
+        }
+    }
+    if (!warm_boot_) olt_oid_ = make_oid(PAI_OBJECT_TYPE_OLT);
     *olt = olt_oid_;
     thread_ = std::thread([this] { worker(); });
     return PAI_STATUS_SUCCESS;
 }
 
 void Driver::stop() {
+    if (stopping_) return;
+    {
+        std::lock_guard lk(mu_);
+        for (auto& [_, onu] : onus_) {
+            if (onu.step == Step::Idle || onu.step == Step::WaitAssignAck) continue;
+            auto& pon = pons_.at(onu.pon);
+            if (pon.admin) send_ploam(pon, onu.id, ds::kDeactivateOnuId, "deactivate_onu_id", json{{"mode", 0}});
+        }
+    }
+    halt();
+}
+
+void Driver::halt() {
     if (stopping_.exchange(true)) return;
     if (thread_.joinable()) thread_.join();
     tr_.reset();
+}
+
+pai_status_t Driver::stop_warm() {
+    if (stopping_.exchange(true)) return PAI_STATUS_UNINITIALIZED;
+    if (thread_.joinable()) thread_.join();
+    std::string err;
+    bool saved;
+    {
+        std::lock_guard lk(mu_);
+        saved = save_state(err);
+    }
+    if (!saved) {
+        std::fprintf(stderr, "vpai: cannot save state: %s\n", err.c_str());
+        stopping_ = false;
+        thread_ = std::thread([this] { worker(); });
+        return PAI_STATUS_FAILURE;
+    }
+    tr_.reset();
+    return PAI_STATUS_SUCCESS;
 }
 
 // ---------------------------------------------------------------------------
@@ -216,50 +228,58 @@ pai_object_type_t Driver::type_of(pai_object_id_t oid) const {
 pai_status_t Driver::create(pai_object_type_t type, pai_object_id_t parent, std::uint32_t count,
                             const pai_attribute_t* attrs, pai_object_id_t* oid) {
     if (!oid || (count && !attrs)) return PAI_STATUS_INVALID_PARAMETER;
-    pai_status_t rc = PAI_STATUS_NOT_SUPPORTED;
+    pai_status_t rc;
     {
         std::lock_guard lk(mu_);
-        switch (type) {
-        case PAI_OBJECT_TYPE_PON_PORT:
-            rc = parent == olt_oid_ ? create_pon(count, attrs, oid) : PAI_STATUS_INVALID_OBJECT_ID;
-            break;
-        case PAI_OBJECT_TYPE_ONU: {
-            auto it = pons_.find(parent);
-            rc = it == pons_.end() ? PAI_STATUS_INVALID_OBJECT_ID : create_onu(it->second, count, attrs, oid);
-            break;
-        }
-        case PAI_OBJECT_TYPE_TCONT: {
-            auto it = onus_.find(parent);
-            rc = it == onus_.end() ? PAI_STATUS_INVALID_OBJECT_ID : create_tcont(it->second, count, attrs, oid);
-            break;
-        }
-        case PAI_OBJECT_TYPE_GEM_PORT: {
-            auto it = tconts_.find(parent);
-            rc = it == tconts_.end() ? PAI_STATUS_INVALID_OBJECT_ID : create_gem(it->second, count, attrs, oid);
-            break;
-        }
-        case PAI_OBJECT_TYPE_DBA_PROFILE:
-            rc = parent == olt_oid_ ? create_profile(count, attrs, oid) : PAI_STATUS_INVALID_OBJECT_ID;
-            break;
-        case PAI_OBJECT_TYPE_TRANSCEIVER: {
-            const auto* p = find(count, attrs, PAI_TRANSCEIVER_ATTR_PON_PORT);
-            if (!p) {
-                rc = PAI_STATUS_MANDATORY_ATTR_MISSING;
-            } else if (!pons_.count(p->value.oid)) {
-                rc = PAI_STATUS_INVALID_ATTR_VALUE;
-            } else {
-                TrxObj t{make_oid(PAI_OBJECT_TYPE_TRANSCEIVER), p->value.oid};
-                trxs_[t.oid] = t;
-                *oid = t.oid;
-                rc = PAI_STATUS_SUCCESS;
-            }
-            break;
-        }
-        default:
-            break;
-        }
+        rc = reconciling_ ? reconcile_create(type, parent, count, attrs, oid) : PAI_STATUS_ITEM_NOT_FOUND;
+        if (rc == PAI_STATUS_ITEM_NOT_FOUND) rc = create_locked(type, parent, count, attrs, oid);
     }
     flush();
+    return rc;
+}
+
+pai_status_t Driver::create_locked(pai_object_type_t type, pai_object_id_t parent, std::uint32_t count,
+                                   const pai_attribute_t* attrs, pai_object_id_t* oid) {
+    pai_status_t rc = PAI_STATUS_NOT_SUPPORTED;
+    switch (type) {
+    case PAI_OBJECT_TYPE_PON_PORT:
+        rc = parent == olt_oid_ ? create_pon(count, attrs, oid) : PAI_STATUS_INVALID_OBJECT_ID;
+        break;
+    case PAI_OBJECT_TYPE_ONU: {
+        auto it = pons_.find(parent);
+        rc = it == pons_.end() ? PAI_STATUS_INVALID_OBJECT_ID : create_onu(it->second, count, attrs, oid);
+        break;
+    }
+    case PAI_OBJECT_TYPE_TCONT: {
+        auto it = onus_.find(parent);
+        rc = it == onus_.end() ? PAI_STATUS_INVALID_OBJECT_ID : create_tcont(it->second, count, attrs, oid);
+        break;
+    }
+    case PAI_OBJECT_TYPE_GEM_PORT: {
+        auto it = tconts_.find(parent);
+        rc = it == tconts_.end() ? PAI_STATUS_INVALID_OBJECT_ID : create_gem(it->second, count, attrs, oid);
+        break;
+    }
+    case PAI_OBJECT_TYPE_DBA_PROFILE:
+        rc = parent == olt_oid_ ? create_profile(count, attrs, oid) : PAI_STATUS_INVALID_OBJECT_ID;
+        break;
+    case PAI_OBJECT_TYPE_TRANSCEIVER: {
+        const auto* p = find(count, attrs, PAI_TRANSCEIVER_ATTR_PON_PORT);
+        if (!p) {
+            rc = PAI_STATUS_MANDATORY_ATTR_MISSING;
+        } else if (!pons_.count(p->value.oid)) {
+            rc = PAI_STATUS_INVALID_ATTR_VALUE;
+        } else {
+            TrxObj t{make_oid(PAI_OBJECT_TYPE_TRANSCEIVER), p->value.oid};
+            trxs_[t.oid] = t;
+            *oid = t.oid;
+            rc = PAI_STATUS_SUCCESS;
+        }
+        break;
+    }
+    default:
+        break;
+    }
     return rc;
 }
 
@@ -385,60 +405,67 @@ pai_status_t Driver::create_profile(std::uint32_t count, const pai_attribute_t* 
 }
 
 pai_status_t Driver::remove(pai_object_id_t oid) {
-    pai_status_t rc = PAI_STATUS_INVALID_OBJECT_ID;
+    pai_status_t rc;
     {
         std::lock_guard lk(mu_);
-        if (auto it = pons_.find(oid); it != pons_.end()) {
-            if (!it->second.by_id.empty()) {
-                rc = PAI_STATUS_OBJECT_IN_USE;
-            } else {
-                for (auto t = trxs_.begin(); t != trxs_.end();)
-                    t = t->second.pon == oid ? trxs_.erase(t) : std::next(t);
-                pons_.erase(it);
-                rc = PAI_STATUS_SUCCESS;
-            }
-        } else if (auto it = onus_.find(oid); it != onus_.end()) {
-            auto& onu = it->second;
-            if (!onu.tconts.empty()) {
-                rc = PAI_STATUS_OBJECT_IN_USE;
-            } else {
-                auto& pon = pons_.at(onu.pon);
-                if (onu.step != Step::Idle) send_ploam(pon, onu.id, ds::kDeactivateOnuId, "deactivate_onu_id",
-                                                        json{{"mode", 0}});
-                pon.by_sn.erase(onu.sn);
-                pon.by_id.erase(onu.id);
-                onus_.erase(it);
-                rc = PAI_STATUS_SUCCESS;
-            }
-        } else if (auto it = tconts_.find(oid); it != tconts_.end()) {
-            auto& t = it->second;
-            if (!t.gems.empty()) {
-                rc = PAI_STATUS_OBJECT_IN_USE;
-            } else {
-                auto& onu = onus_.at(t.onu);
-                auto& pon = pons_.at(onu.pon);
-                if (onu.step == Step::Active)
-                    send_ploam(pon, onu.id, ds::kAssignAllocId, "assign_alloc_id",
-                               json{{"alloc_id", t.alloc}, {"alloc_type", 0xFF}});
-                if (t.profile) --profiles_.at(t.profile).users;
-                pon.alloc_ids.erase(t.alloc);
-                onu.tconts.erase(std::remove(onu.tconts.begin(), onu.tconts.end(), oid), onu.tconts.end());
-                tconts_.erase(it);
-                rc = PAI_STATUS_SUCCESS;
-            }
-        } else if (auto it = gems_.find(oid); it != gems_.end()) {
-            auto& t = tconts_.at(it->second.tcont);
-            pons_.at(onus_.at(t.onu).pon).gem_ids.erase(it->second.gem_id);
-            t.gems.erase(std::remove(t.gems.begin(), t.gems.end(), oid), t.gems.end());
-            gems_.erase(it);
-            rc = PAI_STATUS_SUCCESS;
-        } else if (auto it = profiles_.find(oid); it != profiles_.end()) {
-            rc = it->second.users ? PAI_STATUS_OBJECT_IN_USE : (profiles_.erase(it), PAI_STATUS_SUCCESS);
-        } else if (trxs_.erase(oid)) {
-            rc = PAI_STATUS_SUCCESS;
-        }
+        rc = remove_locked(oid);
     }
     flush();
+    return rc;
+}
+
+pai_status_t Driver::remove_locked(pai_object_id_t oid) {
+    pai_status_t rc = PAI_STATUS_INVALID_OBJECT_ID;
+    if (auto it = pons_.find(oid); it != pons_.end()) {
+        if (!it->second.by_id.empty()) {
+            rc = PAI_STATUS_OBJECT_IN_USE;
+        } else {
+            for (auto t = trxs_.begin(); t != trxs_.end();)
+                t = t->second.pon == oid ? trxs_.erase(t) : std::next(t);
+            pons_.erase(it);
+            rc = PAI_STATUS_SUCCESS;
+        }
+    } else if (auto it = onus_.find(oid); it != onus_.end()) {
+        auto& onu = it->second;
+        if (!onu.tconts.empty()) {
+            rc = PAI_STATUS_OBJECT_IN_USE;
+        } else {
+            auto& pon = pons_.at(onu.pon);
+            if (onu.step != Step::Idle) send_ploam(pon, onu.id, ds::kDeactivateOnuId, "deactivate_onu_id",
+                                                    json{{"mode", 0}});
+            pon.by_sn.erase(onu.sn);
+            pon.by_id.erase(onu.id);
+            onus_.erase(it);
+            rc = PAI_STATUS_SUCCESS;
+        }
+    } else if (auto it = tconts_.find(oid); it != tconts_.end()) {
+        auto& t = it->second;
+        if (!t.gems.empty()) {
+            rc = PAI_STATUS_OBJECT_IN_USE;
+        } else {
+            auto& onu = onus_.at(t.onu);
+            auto& pon = pons_.at(onu.pon);
+            if (onu.step == Step::Active)
+                send_ploam(pon, onu.id, ds::kAssignAllocId, "assign_alloc_id",
+                           json{{"alloc_id", t.alloc}, {"alloc_type", 0xFF}});
+            if (t.profile) --profiles_.at(t.profile).users;
+            pon.alloc_ids.erase(t.alloc);
+            onu.tconts.erase(std::remove(onu.tconts.begin(), onu.tconts.end(), oid), onu.tconts.end());
+            tconts_.erase(it);
+            rc = PAI_STATUS_SUCCESS;
+        }
+    } else if (auto it = gems_.find(oid); it != gems_.end()) {
+        auto& t = tconts_.at(it->second.tcont);
+        pons_.at(onus_.at(t.onu).pon).gem_ids.erase(it->second.gem_id);
+        t.gems.erase(std::remove(t.gems.begin(), t.gems.end(), oid), t.gems.end());
+        gems_.erase(it);
+        rc = PAI_STATUS_SUCCESS;
+    } else if (auto it = profiles_.find(oid); it != profiles_.end()) {
+        rc = it->second.users ? PAI_STATUS_OBJECT_IN_USE : (profiles_.erase(it), PAI_STATUS_SUCCESS);
+    } else if (trxs_.erase(oid)) {
+        rc = PAI_STATUS_SUCCESS;
+    }
+    if (rc == PAI_STATUS_SUCCESS) unconfirmed_.erase(oid);
     return rc;
 }
 
@@ -454,9 +481,8 @@ pai_status_t Driver::set(pai_object_id_t oid, const pai_attribute_t* attr) {
                 if (!cmd.is_object() || !cmd.contains("kind")) {
                     rc = PAI_STATUS_INVALID_ATTR_VALUE;
                 } else {
-                    static std::uint64_t seq = 0;
                     cmd["olt"] = cfg_.olt_id;
-                    if (!cmd.contains("id")) cmd["id"] = "vpai-" + std::to_string(++seq);
+                    if (!cmd.contains("id")) cmd["id"] = "vpai-" + std::to_string(++command_seq_);
                     cmd["ts"] = now_rfc3339();
                     cmd["source"] = "vpai";
                     tr_->send(topic::kCommands, cfg_.olt_id, cmd.dump());
@@ -597,7 +623,9 @@ pai_status_t Driver::get_one(pai_object_id_t oid, pai_attribute_t& a) {
         case PAI_OLT_ATTR_MODEL: put_chars(a, "vpai virtual OLT"); return PAI_STATUS_SUCCESS;
         case PAI_OLT_ATTR_MAX_PON_PORTS: v.u32 = cfg_.max_pon_ports; return PAI_STATUS_SUCCESS;
         case PAI_OLT_ATTR_OMCI_FORMAT: v.u32 = PAI_OMCI_FORMAT_JSON; return PAI_STATUS_SUCCESS;
-        case PAI_OLT_ATTR_DRIVER_VERSION: put_chars(a, "0.1.0"); return PAI_STATUS_SUCCESS;
+        case PAI_OLT_ATTR_DRIVER_VERSION: put_chars(a, "0.2.0"); return PAI_STATUS_SUCCESS;
+        case PAI_OLT_ATTR_WARM_BOOT: v.booldata = warm_boot_; return PAI_STATUS_SUCCESS;
+        case PAI_OLT_ATTR_RECONCILING: v.booldata = reconciling_; return PAI_STATUS_SUCCESS;
         case VPAI_OLT_ATTR_TRANSPORT: put_chars(a, tr_->describe()); return PAI_STATUS_SUCCESS;
         }
         return PAI_STATUS_INVALID_ATTRIBUTE;
@@ -678,8 +706,8 @@ pai_status_t Driver::get_one(pai_object_id_t oid, pai_attribute_t& a) {
     }
     if (auto it = trxs_.find(oid); it != trxs_.end()) {
         // Synthetic but plausible SFF-8472 style DDM values.
-        static thread_local std::mt19937 rng{42};
         std::uniform_int_distribution<int> jitter(-64, 64);
+        auto& rng = rng_;
         switch (a.id) {
         case PAI_TRANSCEIVER_ATTR_PON_PORT: v.oid = it->second.pon; break;
         case PAI_TRANSCEIVER_ATTR_TEMPERATURE: v.s32 = 45 * 256 + jitter(rng); break;
@@ -724,7 +752,7 @@ pai_status_t Driver::capability(pai_object_type_t type, pai_attr_id_t attr, pai_
     cap->get_implemented = true;
     switch (type) {
     case PAI_OBJECT_TYPE_OLT:
-        if (attr > PAI_OLT_ATTR_DRIVER_VERSION && attr != VPAI_OLT_ATTR_TRANSPORT &&
+        if (attr > PAI_OLT_ATTR_RECONCILING && attr != VPAI_OLT_ATTR_TRANSPORT &&
             attr != VPAI_OLT_ATTR_INJECT_COMMAND)
             return PAI_STATUS_INVALID_ATTRIBUTE;
         cap->set_implemented = attr == VPAI_OLT_ATTR_INJECT_COMMAND;
@@ -1030,6 +1058,7 @@ void Driver::rotate_key(PonObj& pon, OnuObj& onu) {
 }
 
 void Driver::timers(Clock::time_point now) {
+    if (reconciling_ && cfg_.reconcile_window_ms > 0 && now >= reconcile_deadline_) end_reconcile_locked();
     for (auto& [_, pon] : pons_) {
         if (!pon.admin) continue;
         if (now >= pon.next_beacon) {

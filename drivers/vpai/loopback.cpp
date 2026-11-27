@@ -312,12 +312,41 @@ private:
     milliseconds sr_interval_{100};
     Clock::time_point next_sr_{};
     std::uint64_t cycle_ = 0;
+
+public:
+    // Drops traffic queued while no driver was attached, like a broker
+    // consumer that starts at the log end.
+    void reattach() {
+        std::lock_guard lk(mu_);
+        inbox_.clear();
+    }
+};
+
+// With loopback.persist=1 the emulated fibre outlives the driver instance, so
+// a warm restart in the same process finds its ONUs still operational. Test
+// only; it is the one piece of process-wide state in vpai.
+class SharedLoopback final : public Transport {
+public:
+    explicit SharedLoopback(std::shared_ptr<LoopbackTransport> impl) : impl_(std::move(impl)) {}
+    void send(const std::string& t, const std::string& k, const std::string& v) override { impl_->send(t, k, v); }
+    void poll(int timeout_ms, std::vector<Message>& out) override { impl_->poll(timeout_ms, out); }
+    std::string describe() const override { return "loopback (persistent)"; }
+
+private:
+    std::shared_ptr<LoopbackTransport> impl_;
 };
 
 }  // namespace
 
 std::unique_ptr<Transport> make_loopback_transport(const Options& opts, std::string&) {
-    return std::make_unique<LoopbackTransport>(opts);
+    if (opt(opts, "loopback.persist", "0") != "1") return std::make_unique<LoopbackTransport>(opts);
+    static std::mutex mu;
+    static std::map<std::string, std::shared_ptr<LoopbackTransport>> fibres;
+    std::lock_guard lk(mu);
+    auto& f = fibres[opt(opts, "olt_id", "olt-1")];
+    if (f) f->reattach();
+    else f = std::make_shared<LoopbackTransport>(opts);
+    return std::make_unique<SharedLoopback>(f);
 }
 
 }  // namespace vpai

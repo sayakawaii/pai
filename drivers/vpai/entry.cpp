@@ -87,6 +87,15 @@ pai_status_t create_objects_bulk(pai_drv_ctx_t* ctx, pai_object_type_t type, pai
     return overall;
 }
 
+pai_status_t shutdown_warm(pai_drv_ctx_t* ctx) {
+    if (!ctx) return PAI_STATUS_INVALID_PARAMETER;
+    const pai_status_t rc = ctx->driver.stop_warm();
+    if (rc == PAI_STATUS_SUCCESS) delete ctx;
+    return rc;
+}
+
+pai_status_t reconcile_end(pai_drv_ctx_t* ctx, uint32_t* removed) { return drv(ctx).reconcile_end(removed); }
+
 const pai_drv_api_t kApi = {
     PAI_API_VERSION,
     "vpai",
@@ -102,6 +111,8 @@ const pai_drv_api_t kApi = {
     query_attr_capability,
     omci_send,
     create_objects_bulk,
+    shutdown_warm,
+    reconcile_end,
 };
 
 }  // namespace

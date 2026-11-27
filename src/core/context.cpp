@@ -37,16 +37,22 @@ struct Context::Impl {
     std::unique_ptr<RunLoop> owned_loop;
     RunLoop* loop = nullptr;
 
-    std::mutex subs_mu;
-    std::vector<std::weak_ptr<detail::SubState>> subs;
+    // Outlives the Impl in callbacks already queued on a shared loop.
+    struct Hub {
+        std::mutex mu;
+        std::vector<std::weak_ptr<detail::SubState>> subs;
+        void dispatch(const Event& e);
+    };
+    std::shared_ptr<Hub> hub = std::make_shared<Hub>();
 
     ~Impl() {
         if (drv && api && api->shutdown) api->shutdown(drv);
         if (dl) dlclose(dl);
     }
 
+    bool has(std::uint32_t minor) const noexcept { return (api->api_version & 0xffff) >= minor; }
+
     static void on_notify(void* user, const pai_notification_t* n);
-    void dispatch(const Event& e);
 };
 
 namespace {
@@ -138,17 +144,40 @@ Expected<void> validate_for_create(ObjectType type, const AttrList& attrs) {
     return {};
 }
 
+// Installed after shutdown_warm(): every call reports an uninitialized driver.
+namespace closed {
+pai_status_t create(pai_drv_ctx_t*, pai_object_type_t, pai_object_id_t, uint32_t, const pai_attribute_t*,
+                    pai_object_id_t*) { return PAI_STATUS_UNINITIALIZED; }
+pai_status_t remove(pai_drv_ctx_t*, pai_object_id_t) { return PAI_STATUS_UNINITIALIZED; }
+pai_status_t set(pai_drv_ctx_t*, pai_object_id_t, const pai_attribute_t*) { return PAI_STATUS_UNINITIALIZED; }
+pai_status_t get(pai_drv_ctx_t*, pai_object_id_t, uint32_t, pai_attribute_t*) { return PAI_STATUS_UNINITIALIZED; }
+pai_status_t stats(pai_drv_ctx_t*, pai_object_id_t, uint32_t, const pai_stat_id_t*, uint64_t*) {
+    return PAI_STATUS_UNINITIALIZED;
+}
+pai_object_type_t type(pai_drv_ctx_t*, pai_object_id_t) { return PAI_OBJECT_TYPE_NULL; }
+pai_status_t support(pai_drv_ctx_t*, pai_object_type_t, bool*) { return PAI_STATUS_UNINITIALIZED; }
+pai_status_t cap(pai_drv_ctx_t*, pai_object_type_t, pai_attr_id_t, pai_attr_capability_t*) {
+    return PAI_STATUS_UNINITIALIZED;
+}
+pai_status_t omci(pai_drv_ctx_t*, pai_object_id_t, const uint8_t*, uint32_t) { return PAI_STATUS_UNINITIALIZED; }
+
+const pai_drv_api_t kApi = {PAI_API_VERSION, "closed", nullptr, nullptr, create, remove, set, get, stats,
+                            type, support, cap, omci, nullptr, nullptr, nullptr};
+}  // namespace closed
+
 }  // namespace
 
 void Context::Impl::on_notify(void* user, const pai_notification_t* n) {
     auto* self = static_cast<Impl*>(user);
-    self->loop->post([self, e = to_event(*n)] { self->dispatch(e); });
+    self->loop->post([hub = std::weak_ptr<Hub>(self->hub), e = to_event(*n)] {
+        if (auto h = hub.lock()) h->dispatch(e);
+    });
 }
 
-void Context::Impl::dispatch(const Event& e) {
+void Context::Impl::Hub::dispatch(const Event& e) {
     std::vector<std::shared_ptr<detail::SubState>> targets;
     {
-        std::lock_guard lk(subs_mu);
+        std::lock_guard lk(mu);
         std::erase_if(subs, [](const auto& w) { return w.expired(); });
         for (const auto& w : subs)
             if (auto s = w.lock(); s && s->filter.matches(e)) targets.push_back(std::move(s));
@@ -214,6 +243,39 @@ Expected<std::unique_ptr<Context>> Context::open(const pai_drv_api_t* api, Confi
 }
 
 RunLoop& Context::loop() noexcept { return *impl_->loop; }
+
+bool Context::supports_warm_restart() const noexcept {
+    return impl_->has(PAI_API_MINOR_WARM_RESTART) && impl_->api->shutdown_warm && impl_->api->reconcile_end;
+}
+
+bool Context::warm_booted() const {
+    if (!impl_->has(PAI_API_MINOR_WARM_RESTART)) return false;
+    auto v = olt_attr(PAI_OLT_ATTR_WARM_BOOT);
+    return v && std::get<bool>(*v);
+}
+
+bool Context::reconciling() const {
+    if (!impl_->has(PAI_API_MINOR_WARM_RESTART)) return false;
+    auto v = olt_attr(PAI_OLT_ATTR_RECONCILING);
+    return v && std::get<bool>(*v);
+}
+
+Expected<std::uint32_t> Context::end_reconcile() {
+    if (!supports_warm_restart()) return fail(Status::NotSupported, "driver has no warm restart");
+    std::uint32_t removed = 0;
+    if (auto r = check(impl_->api->reconcile_end(impl_->drv, &removed), "reconcile_end"); !r)
+        return std::unexpected(r.error());
+    return removed;
+}
+
+Expected<void> Context::shutdown_warm() {
+    if (!supports_warm_restart()) return fail(Status::NotSupported, "driver has no warm restart");
+    if (!impl_->drv) return fail(Status::Uninitialized, "driver already shut down");
+    if (auto r = check(impl_->api->shutdown_warm(impl_->drv), "shutdown_warm"); !r) return r;
+    impl_->drv = nullptr;
+    impl_->api = &closed::kApi;
+    return {};
+}
 std::string_view Context::driver_name() const noexcept { return impl_->name; }
 ObjectId Context::olt() const noexcept { return impl_->olt; }
 
@@ -230,8 +292,8 @@ Subscription Context::subscribe(EventFilter filter, std::size_t capacity) {
     st->loop = impl_->loop;
     st->filter = filter;
     st->capacity = std::max<std::size_t>(capacity, 1);
-    std::lock_guard lk(impl_->subs_mu);
-    impl_->subs.push_back(st);
+    std::lock_guard lk(impl_->hub->mu);
+    impl_->hub->subs.push_back(st);
     return Subscription(std::move(st));
 }
 
@@ -370,8 +432,8 @@ Expected<void> Context::omci_send(ObjectId onu, std::span<const std::uint8_t> fr
 
 Expected<PonPort> Context::create_pon_port(const PonPortSpec& s) {
     AttrList a{{PAI_PON_PORT_ATTR_INDEX, s.index},
-               {PAI_PON_PORT_ATTR_TECH, static_cast<std::uint32_t>(s.tech)},
-               {PAI_PON_PORT_ATTR_ADMIN_STATE, s.admin_up}};
+               {PAI_PON_PORT_ATTR_TECH, static_cast<std::uint32_t>(s.tech)}};
+    if (s.admin_up) a.emplace_back(PAI_PON_PORT_ATTR_ADMIN_STATE, *s.admin_up);
     if (s.auth) a.emplace_back(PAI_PON_PORT_ATTR_AUTH_MODE, static_cast<std::uint32_t>(*s.auth));
     if (s.encryption) a.emplace_back(PAI_PON_PORT_ATTR_ENCRYPTION, *s.encryption);
     if (s.keepalive_ms) a.emplace_back(PAI_PON_PORT_ATTR_KEEPALIVE_MS, *s.keepalive_ms);

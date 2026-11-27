@@ -202,7 +202,8 @@ private:
 struct PonPortSpec {
     std::uint32_t index = 0;
     Tech tech = Tech::XgsPon;
-    bool admin_up = false;
+    // Unset: down on a cold create, unchanged when replaying after a warm boot.
+    std::optional<bool> admin_up;
     std::optional<AuthMode> auth;
     std::optional<bool> encryption;
     std::optional<std::uint32_t> keepalive_ms;
@@ -215,7 +216,9 @@ struct OnuSpec {
     SerialNumber serial;
     std::uint16_t onu_id = 0;
     std::string password;
-    bool admin_up = false;
+    // Unset: down on a cold create, unchanged when replaying after a warm
+    // boot. Onu::activate() brings it up either way.
+    std::optional<bool> admin_up;
     AttrList extra;
 };
 
@@ -372,6 +375,19 @@ public:
     ~Context();
 
     RunLoop& loop() noexcept;
+
+    // Warm restart (API 0.2). Open with {PAI_CONFIG_WARM_BOOT, "1"} to restore
+    // a driver saved by shutdown_warm(), replay the intended configuration
+    // with the usual create calls (they return the restored IDs), then call
+    // end_reconcile() to delete whatever was not replayed.
+    bool supports_warm_restart() const noexcept;
+    bool warm_booted() const;
+    bool reconciling() const;
+    Expected<std::uint32_t> end_reconcile();
+    // Saves driver state and detaches from the chip without touching ONUs.
+    // Afterwards every call on this context fails with Status::Uninitialized.
+    Expected<void> shutdown_warm();
+
     std::string_view driver_name() const noexcept;
     ObjectId olt() const noexcept;
     Expected<Value> olt_attr(AttrId attr) const;

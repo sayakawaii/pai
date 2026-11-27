@@ -11,6 +11,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -124,6 +126,8 @@ struct Settings {
     int step_timeout_ms = 1000;
     int step_retries = 3;
     int discovery_holdoff_ms = 5000;
+    std::string state_path;          // warm restart state file
+    int reconcile_window_ms = 60000;  // 0 = only an explicit reconcile_end
 };
 
 class Driver {
@@ -132,7 +136,11 @@ public:
     ~Driver();
 
     pai_status_t init(const pai_drv_init_t* init, pai_object_id_t* olt);
+    // Cold stop: deactivates every ONU so it re-registers with the next driver.
     void stop();
+    // Warm stop: saves the object table and leaves ONUs operational.
+    pai_status_t stop_warm();
+    pai_status_t reconcile_end(std::uint32_t* removed);
 
     pai_status_t create(pai_object_type_t type, pai_object_id_t parent, std::uint32_t count,
                         const pai_attribute_t* attrs, pai_object_id_t* oid);
@@ -156,6 +164,8 @@ private:
 
     pai_object_id_t make_oid(pai_object_type_t type) { return (std::uint64_t{type} << 48) | ++next_oid_; }
 
+    pai_status_t create_locked(pai_object_type_t type, pai_object_id_t parent, std::uint32_t count,
+                               const pai_attribute_t* attrs, pai_object_id_t* oid);
     pai_status_t create_pon(std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
     pai_status_t create_onu(PonObj& pon, std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
     pai_status_t create_tcont(OnuObj& onu, std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
@@ -164,6 +174,17 @@ private:
     pai_status_t get_one(pai_object_id_t oid, pai_attribute_t& a);
     pai_status_t set_pon(PonObj& pon, const pai_attribute_t& a);
     pai_status_t set_onu(OnuObj& onu, const pai_attribute_t& a);
+
+    void halt();
+    bool save_state(std::string& error) const;
+    bool load_state(std::string& error);
+    // Returns ITEM_NOT_FOUND when no unconfirmed object matches.
+    pai_status_t reconcile_create(pai_object_type_t type, pai_object_id_t parent, std::uint32_t count,
+                                  const pai_attribute_t* attrs, pai_object_id_t* oid);
+    pai_status_t remove_locked(pai_object_id_t oid);
+    // Removes `oid` and everything below it; returns the number of objects removed.
+    std::uint32_t remove_tree(pai_object_id_t oid);
+    std::uint32_t end_reconcile_locked();
 
     void worker();
     void handle(const Message& m, Clock::time_point now);
@@ -216,6 +237,13 @@ private:
     std::unordered_map<pai_object_id_t, GemObj> gems_;
     std::unordered_map<pai_object_id_t, ProfileObj> profiles_;
     std::unordered_map<pai_object_id_t, TrxObj> trxs_;
+
+    bool warm_boot_ = false;
+    bool reconciling_ = false;
+    Clock::time_point reconcile_deadline_{};
+    std::set<pai_object_id_t> unconfirmed_;
+    std::uint64_t command_seq_ = 0;
+    std::mt19937 rng_{42};
 };
 
 }  // namespace vpai

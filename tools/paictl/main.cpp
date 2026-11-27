@@ -41,6 +41,7 @@ struct Options {
     bool auth = false;
     bool mib_upload = false;
     bool fault_test = false;
+    bool warm_restart_test = false;
     bool encryption = false;
     pai::Tech tech = pai::Tech::XgsPon;
     std::uint32_t keepalive_ms = 1000;
@@ -67,6 +68,7 @@ options:
   --encryption           run the key exchange on activation
   --mib-upload           OMCI MIB reset + upload on every ONU
   --fault-test           after bring-up: inject LOS and power-off on two ONUs and check alarms
+  --warm-restart-test    after bring-up: warm-restart the driver, replay, and check no ONU dropped
   --keepalive-ms N       ONU liveness probe period (default 1000)
   --los-threshold N      missed probes before LOS (default 3))");
 }
@@ -92,6 +94,7 @@ std::optional<Options> parse(int argc, char** argv) {
         else if (a == "--encryption") o.encryption = true;
         else if (a == "--mib-upload") o.mib_upload = true;
         else if (a == "--fault-test") o.fault_test = true;
+        else if (a == "--warm-restart-test") o.warm_restart_test = true;
         else if (a == "--keepalive-ms") o.keepalive_ms = std::stoul(std::string(next()));
         else if (a == "--los-threshold") o.los_threshold = std::stoul(std::string(next()));
         else if (a == "--tech") {
@@ -157,7 +160,7 @@ struct OnuRecord {
 };
 
 struct Bringup {
-    pai::Context& ctx;
+    pai::Context* ctx;
     const Options& opt;
     pai::DbaProfile profile;
     std::vector<pai::PonPort> pons;
@@ -178,7 +181,7 @@ pai::Task<void> bring_one(Bringup& b, std::shared_ptr<OnuRecord> r) {
         if (!tc) {
             r->error = "tcont: " + tc.error().describe();
         } else {
-            auto sub = b.ctx.subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::TcontStateChanged),
+            auto sub = b.ctx->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::TcontStateChanged),
                                         .object = tc->id()});
             auto gem = tc->create_gem_port({.gem_id = alloc});
             if (!gem) r->error = "gem: " + gem.error().describe();
@@ -229,6 +232,22 @@ bool reached(const pai::Event& e, pai::OnuState s) {
     return x && x->to == s;
 }
 
+pai::PonPortSpec pon_spec(const Options& opt, std::uint32_t index) {
+    return {.index = index,
+            .tech = opt.tech,
+            .admin_up = true,
+            .auth = opt.auth ? pai::AuthMode::Password : pai::AuthMode::SerialNumber,
+            .encryption = opt.encryption,
+            .keepalive_ms = opt.keepalive_ms,
+            .los_threshold = opt.los_threshold};
+}
+
+pai::OnuSpec onu_spec(const Options& opt, const OnuRecord& r) {
+    return {.serial = r.sn, .onu_id = r.onu_id, .password = opt.auth ? r.sn.to_string() : std::string{}};
+}
+
+constexpr pai::DbaProfileSpec kProfile{.assured_bps = 10'000'000, .max_bps = 100'000'000};
+
 pai::Expected<void> inject(pai::Context& ctx, json cmd) {
     return ctx.set(ctx.olt(), pai::ObjectType::Olt, VPAI_OLT_ATTR_INJECT_COMMAND, bytes_of(cmd));
 }
@@ -237,11 +256,11 @@ pai::Task<json> fault_test(Bringup& b, std::shared_ptr<OnuRecord> los_onu, std::
     json out;
     const auto ka = std::chrono::milliseconds(b.opt.keepalive_ms) * (b.opt.los_threshold + 2);
 
-    auto lsub = b.ctx.subscribe({.object = los_onu->onu.id()});
+    auto lsub = b.ctx->subscribe({.object = los_onu->onu.id()});
     std::println("fault test 1: inject_los on {} (pon {} onu {})", los_onu->sn.to_string(), los_onu->pon_index,
                  los_onu->onu_id);
     const auto t0 = Clock::now();
-    if (auto r = inject(b.ctx, {{"kind", "inject_los"}, {"pon", los_onu->pon_index}, {"onu", los_onu->onu_id}}); !r)
+    if (auto r = inject(*b.ctx, {{"kind", "inject_los"}, {"pon", los_onu->pon_index}, {"onu", los_onu->onu_id}}); !r)
         co_return json{{"error", r.error().describe()}};
     const bool los_raised = co_await wait_for(lsub, ka + 10s, [](auto& e) { return alarm_is(e, pai::OnuAlarm::Los, true); });
     bool back = false, los_cleared = false;
@@ -257,26 +276,29 @@ pai::Task<json> fault_test(Bringup& b, std::shared_ptr<OnuRecord> los_onu, std::
                   {"cleared", los_cleared},
                   {"recovery_ms", std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count()}};
 
-    auto dsub = b.ctx.subscribe({.object = dg_onu->onu.id()});
+    auto dsub = b.ctx->subscribe({.object = dg_onu->onu.id()});
     std::println("fault test 2: onu_power_off on {} (pon {} onu {})", dg_onu->sn.to_string(), dg_onu->pon_index,
                  dg_onu->onu_id);
-    if (auto r = inject(b.ctx, {{"kind", "onu_power_off"}, {"pon", dg_onu->pon_index}, {"onu", dg_onu->onu_id}}); !r)
+    if (auto r = inject(*b.ctx, {{"kind", "onu_power_off"}, {"pon", dg_onu->pon_index}, {"onu", dg_onu->onu_id}}); !r)
         co_return json{{"error", r.error().describe()}};
     const bool dg = co_await wait_for(dsub, 10s, [](auto& e) { return alarm_is(e, pai::OnuAlarm::DyingGasp, true); });
     const bool dg_los = dg && co_await wait_for(dsub, ka + 10s, [](auto& e) { return alarm_is(e, pai::OnuAlarm::Los, true); });
     // Addressed by serial number: a deactivated ONU no longer owns its ONU-ID.
     json on = {{"kind", "onu_power_on"}, {"pon", dg_onu->pon_index}, {"sn", json::array()}};
     for (auto byte : dg_onu->sn.bytes) on["sn"].push_back(byte);
-    if (auto r = inject(b.ctx, on); !r) co_return json{{"error", r.error().describe()}};
+    if (auto r = inject(*b.ctx, on); !r) co_return json{{"error", r.error().describe()}};
     const bool dg_back = co_await wait_for(dsub, 30s, [](auto& e) { return reached(e, pai::OnuState::O5); });
     out["dying_gasp"] = {{"onu", dg_onu->sn.to_string()}, {"dg_raised", dg}, {"los_raised", dg_los}, {"reactivated", dg_back}};
     out["passed"] = los_raised && back && los_cleared && dg && dg_los && dg_back;
     co_return out;
 }
 
-pai::Task<int> run_bringup(pai::Context& ctx, const Options& opt) {
-    Bringup b{ctx, opt};
-    auto prof = ctx.create_dba_profile({.assured_bps = 10'000'000, .max_bps = 100'000'000});
+pai::Task<json> warm_restart_test(std::unique_ptr<pai::Context>& ctx, Bringup& b);
+
+pai::Task<int> run_bringup(std::unique_ptr<pai::Context>& owner, const Options& opt) {
+    auto& ctx = *owner;
+    Bringup b{&ctx, opt};
+    auto prof = ctx.create_dba_profile(kProfile);
     if (!prof) {
         std::println(stderr, "dba profile: {}", prof.error().describe());
         co_return 1;
@@ -285,13 +307,7 @@ pai::Task<int> run_bringup(pai::Context& ctx, const Options& opt) {
 
     auto disc = ctx.subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuDiscovered)});
     for (std::uint32_t i = 0; i < opt.pons; ++i) {
-        auto pon = ctx.create_pon_port({.index = i,
-                                        .tech = opt.tech,
-                                        .admin_up = true,
-                                        .auth = opt.auth ? pai::AuthMode::Password : pai::AuthMode::SerialNumber,
-                                        .encryption = opt.encryption,
-                                        .keepalive_ms = opt.keepalive_ms,
-                                        .los_threshold = opt.los_threshold});
+        auto pon = ctx.create_pon_port(pon_spec(opt, i));
         if (!pon) {
             std::println(stderr, "pon {}: {}", i, pon.error().describe());
             co_return 1;
@@ -317,9 +333,7 @@ pai::Task<int> run_bringup(pai::Context& ctx, const Options& opt) {
                 r->onu_id = ++id;
                 r->sn = d.serial;
                 r->discovered = Clock::now();
-                auto onu = r->pon.create_onu({.serial = d.serial,
-                                              .onu_id = r->onu_id,
-                                              .password = opt.auth ? d.serial.to_string() : std::string{}});
+                auto onu = r->pon.create_onu(onu_spec(opt, *r));
                 if (!onu) {
                     std::println(stderr, "create onu {}: {}", d.serial.to_string(), onu.error().describe());
                     continue;
@@ -378,9 +392,114 @@ pai::Task<int> run_bringup(pai::Context& ctx, const Options& opt) {
             summary["fault_test"] = ft;
         }
     }
+    if (opt.warm_restart_test) {
+        auto wr = co_await warm_restart_test(owner, b);
+        ok = ok && wr.value("passed", false);
+        summary["warm_restart_test"] = wr;
+    }
     summary["passed"] = ok;
     std::println("SUMMARY {}", summary.dump());
     co_return ok ? 0 : 2;
+}
+
+// Warm-restarts the driver under a live PON: saves state, reopens with
+// pai.warm_boot=1, replays the configuration bring-up created, and checks that
+// every ONU kept its object ID and stayed in O5 throughout.
+pai::Task<json> warm_restart_test(std::unique_ptr<pai::Context>& ctx, Bringup& b) {
+    const auto& opt = b.opt;
+    auto ms = [](Clock::duration d) { return std::chrono::duration_cast<std::chrono::milliseconds>(d).count(); };
+    if (!ctx->supports_warm_restart()) co_return json{{"error", "driver does not support warm restart"}};
+    std::println("warm restart test: {} ONU(s)", b.onus.size());
+
+    const auto t0 = Clock::now();
+    if (auto r = ctx->shutdown_warm(); !r) co_return json{{"error", "shutdown_warm: " + r.error().describe()}};
+    const auto t1 = Clock::now();
+    auto cfg = opt.config;
+    cfg.emplace_back(PAI_CONFIG_WARM_BOOT, "1");
+    cfg.emplace_back(PAI_CONFIG_RECONCILE_WINDOW_MS, "0");
+    auto next = pai::Context::open(opt.driver, cfg, &ctx->loop());
+    if (!next) co_return json{{"error", "reopen: " + next.error().describe()}};
+    const auto t2 = Clock::now();
+    {
+        auto old = std::move(ctx);
+        ctx = std::move(*next);
+    }
+    b.ctx = ctx.get();
+    auto sub = ctx->subscribe({.kinds = pai::EventFilter::mask({pai::EventKind::OnuStateChanged,
+                                                                pai::EventKind::OnuAlarmChanged,
+                                                                pai::EventKind::PonStateChanged})});
+    const bool warm = ctx->warm_booted();
+
+    // Replay exactly what bring-up created.
+    std::size_t same_id = 0, in_o5 = 0, replayed = 0;
+    json mismatches = json::array();
+    auto note = [&](const OnuRecord& r, const std::string& what) {
+        if (mismatches.size() < 20) mismatches.push_back({{"sn", r.sn.to_string()}, {"error", what}});
+    };
+    auto prof = ctx->create_dba_profile(kProfile);
+    if (!prof) co_return json{{"error", "replay profile: " + prof.error().describe()}};
+    const bool same_profile = prof->id() == b.profile.id();
+    b.profile = *prof;
+    std::size_t same_pons = 0;
+    for (std::uint32_t i = 0; i < b.pons.size(); ++i) {
+        auto p = ctx->create_pon_port(pon_spec(opt, i));
+        if (!p) co_return json{{"error", std::format("replay pon {}: {}", i, p.error().describe())}};
+        same_pons += p->id() == b.pons[i].id();
+        b.pons[i] = *p;
+    }
+    for (auto& [_, r] : b.onus) {
+        if (!r->provisioned) continue;
+        ++replayed;
+        auto onu = b.pons[r->pon_index].create_onu(onu_spec(opt, *r));
+        if (!onu) {
+            note(*r, "onu: " + onu.error().describe());
+            continue;
+        }
+        const auto alloc = static_cast<std::uint16_t>(1024 + r->onu_id);
+        auto tc = onu->create_tcont({.alloc_id = alloc, .dba_profile = b.profile.id()});
+        auto gem = tc ? tc->create_gem_port({.gem_id = alloc}) : pai::Expected<pai::GemPort>(std::unexpected(tc.error()));
+        if (!gem) {
+            note(*r, "tcont/gem: " + gem.error().describe());
+            continue;
+        }
+        same_id += onu->id() == r->onu.id();
+        r->onu = *onu;
+        r->pon = b.pons[r->pon_index];
+        auto st = onu->state();
+        if (st && *st == pai::OnuState::O5) ++in_o5;
+        else note(*r, "not in O5 after restart");
+    }
+    const auto t3 = Clock::now();
+    auto removed = ctx->end_reconcile();
+
+    // Several keepalive periods: any LOS or re-ranging caused by the restart shows up here.
+    std::size_t changes = 0;
+    const auto settle = std::chrono::milliseconds(opt.keepalive_ms) * (opt.los_threshold + 2);
+    const auto until = Clock::now() + settle;
+    while (Clock::now() < until) {
+        auto ev = co_await sub.next(until - Clock::now());
+        if (!ev) break;
+        if (changes++ < 5) std::println("  unexpected event: {}", pai::describe(*ev));
+    }
+    std::size_t still_o5 = 0;
+    for (auto& [_, r] : b.onus)
+        if (r->provisioned)
+            if (auto st = r->onu.state(); st && *st == pai::OnuState::O5) ++still_o5;
+
+    json out = {{"warm_booted", warm},
+                {"shutdown_ms", ms(t1 - t0)},
+                {"reopen_ms", ms(t2 - t1)},
+                {"replay_ms", ms(t3 - t2)},
+                {"replayed", replayed},
+                {"same_ids", same_id},
+                {"in_o5", in_o5},
+                {"still_o5", still_o5},
+                {"events_after_restart", changes},
+                {"removed", removed ? json(*removed) : json(removed.error().describe())}};
+    if (!mismatches.empty()) out["mismatches"] = mismatches;
+    out["passed"] = warm && same_profile && same_pons == b.pons.size() && same_id == replayed && in_o5 == replayed &&
+                    still_o5 == replayed && changes == 0 && removed && *removed == 0;
+    co_return out;
 }
 
 pai::Task<int> run_events(pai::Context& ctx, const Options& opt) {
@@ -423,13 +542,15 @@ int main(int argc, char** argv) {
         usage();
         return 64;
     }
-    auto ctx = pai::Context::open(opt->driver, opt->config);
+    // Owned here rather than by the context so it survives a warm restart.
+    pai::RunLoop loop;
+    auto ctx = pai::Context::open(opt->driver, opt->config, &loop);
     if (!ctx) {
         std::println(stderr, "paictl: {}", ctx.error().describe());
         return 1;
     }
     auto& c = **ctx;
     if (opt->command == "info") return run_info(c);
-    if (opt->command == "events") return c.loop().block_on(run_events(c, *opt));
-    return c.loop().block_on(run_bringup(c, *opt));
+    if (opt->command == "events") return loop.block_on(run_events(c, *opt));
+    return loop.block_on(run_bringup(*ctx, *opt));
 }

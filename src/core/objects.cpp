@@ -69,8 +69,8 @@ Expected<std::vector<std::uint64_t>> ObjectHandle::stats(std::span<const StatId>
 namespace {
 AttrList onu_attrs(const OnuSpec& s) {
     AttrList a{{PAI_ONU_ATTR_SERIAL_NUMBER, s.serial},
-               {PAI_ONU_ATTR_ONU_ID, s.onu_id},
-               {PAI_ONU_ATTR_ADMIN_STATE, s.admin_up}};
+               {PAI_ONU_ATTR_ONU_ID, s.onu_id}};
+    if (s.admin_up) a.emplace_back(PAI_ONU_ATTR_ADMIN_STATE, *s.admin_up);
     if (!s.password.empty()) a.emplace_back(PAI_ONU_ATTR_PASSWORD, s.password);
     a.insert(a.end(), s.extra.begin(), s.extra.end());
     return a;

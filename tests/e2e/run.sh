@@ -64,4 +64,4 @@ docker run --rm --network "$NETWORK" -v "$REPO:/src" -w /src "$IMAGE" \
     --driver "$BUILD_DIR/drivers/vpai/libpai_drv_vpai.so" \
     -c transport=kafka -c brokers=redpanda:9092 -c olt_id=olt-1 \
     --pons "$PONS" --onus "$ONUS" --timeout "$TIMEOUT" \
-    --mib-upload --fault-test
+    --mib-upload --fault-test --warm-restart-test

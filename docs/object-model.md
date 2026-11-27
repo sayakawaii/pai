@@ -1,4 +1,4 @@
-# PAI object model (API 0.1)
+# PAI object model (API 0.2)
 
 Every object has a type, a 64-bit object ID assigned by the driver, a parent,
 and attributes. Attribute flags follow SAI:
@@ -34,6 +34,8 @@ flowchart TB
 | max_pon_ports | u32 | RO | |
 | omci_format | u32 | RO | `G988_BINARY` (baseline/extended message bytes) or `JSON` (vpai, gopon envelope) |
 | driver_version | chardata | RO | |
+| warm_boot | bool | RO | 0.2: this instance restored saved state |
+| reconciling | bool | RO | 0.2: restored objects not yet confirmed by a replayed create |
 
 ## PonPort
 

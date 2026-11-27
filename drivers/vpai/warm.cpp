@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: Apache-2.0
+// Warm restart: saving and restoring the object table, and reconciling it
+// against the application's replayed configuration.
+#include <algorithm>
+#include <cstdio>
+#include <fstream>
+
+#include "driver.h"
+#include "util.h"
+
+namespace vpai {
+namespace {
+
+constexpr int kStateVersion = 1;
+
+template <typename T>
+T as(const json& j, const char* key) {
+    return static_cast<T>(j.at(key).get<std::uint64_t>());
+}
+
+}  // namespace
+
+bool Driver::save_state(std::string& error) const {
+    json st;
+    st["version"] = kStateVersion;
+    st["olt_id"] = cfg_.olt_id;
+    st["next_oid"] = next_oid_;
+    st["olt_oid"] = olt_oid_;
+    auto& pons = st["pons"] = json::array();
+    for (const auto& [_, p] : pons_)
+        pons.push_back({{"oid", p.oid}, {"index", p.index}, {"tech", p.tech}, {"admin", p.admin},
+                        {"oper", p.oper}, {"auth", p.auth}, {"encryption", p.encryption},
+                        {"key_rotate_sec", p.key_rotate_sec}, {"keepalive_ms", p.keepalive_ms},
+                        {"los_threshold", p.los_threshold}, {"seq", p.seq}, {"dba_cycle", p.dba_cycle},
+                        {"stats", p.stats}});
+    auto& onus = st["onus"] = json::array();
+    for (const auto& [_, o] : onus_)
+        onus.push_back({{"oid", o.oid}, {"pon", o.pon}, {"sn", o.sn}, {"id", o.id}, {"password", o.password},
+                        {"admin", o.admin}, {"active", o.step == Step::Active}, {"eqd", o.eqd},
+                        {"power_mw", o.power_mw}, {"alarms", o.alarms}, {"key_index", o.key_index},
+                        {"key_seq", o.key_seq}, {"auth_blocked", o.auth_blocked}, {"last_fail", o.last_fail},
+                        {"stats", o.stats}});
+    auto& tconts = st["tconts"] = json::array();
+    for (const auto& [_, t] : tconts_)
+        tconts.push_back({{"oid", t.oid}, {"onu", t.onu}, {"alloc", t.alloc}, {"profile", t.profile},
+                          {"assigned", t.state == PAI_TCONT_STATE_ASSIGNED}, {"pending_bytes", t.pending_bytes},
+                          {"granted_total", t.granted_total}, {"reported_total", t.reported_total}});
+    auto& gems = st["gems"] = json::array();
+    for (const auto& [_, g] : gems_)
+        gems.push_back({{"oid", g.oid}, {"tcont", g.tcont}, {"gem_id", g.gem_id}, {"direction", g.direction},
+                        {"encrypted", g.encrypted}});
+    auto& profiles = st["profiles"] = json::array();
+    for (const auto& [_, p] : profiles_)
+        profiles.push_back({{"oid", p.oid}, {"fixed", p.fixed}, {"assured", p.assured}, {"max", p.max},
+                            {"additional", p.additional}});
+    auto& trxs = st["transceivers"] = json::array();
+    for (const auto& [_, t] : trxs_) trxs.push_back({{"oid", t.oid}, {"pon", t.pon}});
+
+    const std::string tmp = cfg_.state_path + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::trunc);
+        f << st.dump();
+        if (!f.flush()) {
+            error = "cannot write " + tmp;
+            return false;
+        }
+    }
+    if (std::rename(tmp.c_str(), cfg_.state_path.c_str()) != 0) {
+        error = "cannot rename " + tmp;
+        return false;
+    }
+    return true;
+}
+
+bool Driver::load_state(std::string& error) {
+    std::ifstream f(cfg_.state_path);
+    if (!f) {
+        error = "no saved state at " + cfg_.state_path;
+        return false;
+    }
+    json st;
+    try {
+        st = json::parse(f);
+        if (st.at("version").get<int>() != kStateVersion) {
+            error = "unsupported state version";
+            return false;
+        }
+        if (st.at("olt_id").get<std::string>() != cfg_.olt_id) {
+            error = "state belongs to OLT " + st.at("olt_id").get<std::string>();
+            return false;
+        }
+        const auto now = Clock::now();
+        for (const auto& j : st.at("pons")) {
+            PonObj p;
+            p.oid = as<pai_object_id_t>(j, "oid");
+            p.index = as<std::uint32_t>(j, "index");
+            p.tech = as<pai_pon_tech_t>(j, "tech");
+            p.admin = j.at("admin").get<bool>();
+            p.oper = as<pai_oper_status_t>(j, "oper");
+            p.auth = as<pai_auth_mode_t>(j, "auth");
+            p.encryption = j.at("encryption").get<bool>();
+            p.key_rotate_sec = as<std::uint32_t>(j, "key_rotate_sec");
+            p.keepalive_ms = as<std::uint32_t>(j, "keepalive_ms");
+            p.los_threshold = as<std::uint32_t>(j, "los_threshold");
+            p.seq = as<std::uint8_t>(j, "seq");
+            p.dba_cycle = as<std::uint64_t>(j, "dba_cycle");
+            p.stats = j.at("stats").get<decltype(p.stats)>();
+            p.next_beacon = now;
+            p.next_dba = now + std::chrono::milliseconds(cfg_.dba_cycle_ms);
+            if (p.key_rotate_sec) p.next_key_rotate = now + std::chrono::seconds(p.key_rotate_sec);
+            pons_[p.oid] = p;
+        }
+        for (const auto& j : st.at("onus")) {
+            OnuObj o;
+            o.oid = as<pai_object_id_t>(j, "oid");
+            o.pon = as<pai_object_id_t>(j, "pon");
+            o.sn = j.at("sn").get<Sn>();
+            o.id = as<std::uint16_t>(j, "id");
+            o.password = j.at("password").get<std::string>();
+            o.admin = j.at("admin").get<bool>();
+            o.eqd = as<std::uint32_t>(j, "eqd");
+            o.power_mw = as<std::uint32_t>(j, "power_mw");
+            o.alarms = as<std::uint32_t>(j, "alarms");
+            o.key_index = as<std::uint8_t>(j, "key_index");
+            o.key_seq = as<std::uint8_t>(j, "key_seq");
+            o.auth_blocked = j.at("auth_blocked").get<bool>();
+            o.last_fail = as<pai_activation_fail_t>(j, "last_fail");
+            o.stats = j.at("stats").get<decltype(o.stats)>();
+            if (j.at("active").get<bool>()) {
+                // The ONU kept running; resume keepalive as if it had just answered.
+                o.step = Step::Active;
+                o.state = PAI_ONU_STATE_O5;
+                o.last_rx = o.last_probe = now;
+                o.next_probe = now;
+            }
+            auto& pon = pons_.at(o.pon);
+            pon.by_sn[o.sn] = o.oid;
+            pon.by_id[o.id] = o.oid;
+            onus_[o.oid] = o;
+        }
+        for (const auto& j : st.at("tconts")) {
+            TcontObj t;
+            t.oid = as<pai_object_id_t>(j, "oid");
+            t.onu = as<pai_object_id_t>(j, "onu");
+            t.alloc = as<std::uint16_t>(j, "alloc");
+            t.profile = as<pai_object_id_t>(j, "profile");
+            t.pending_bytes = as<std::uint64_t>(j, "pending_bytes");
+            t.granted_total = as<std::uint64_t>(j, "granted_total");
+            t.reported_total = as<std::uint64_t>(j, "reported_total");
+            auto& onu = onus_.at(t.onu);
+            const bool assigned = j.at("assigned").get<bool>() && onu.step == Step::Active;
+            if (assigned) t.state = PAI_TCONT_STATE_ASSIGNED;
+            onu.tconts.push_back(t.oid);
+            pons_.at(onu.pon).alloc_ids[t.alloc] = t.oid;
+            auto& stored = tconts_[t.oid] = t;
+            if (!assigned && onu.step == Step::Active) assign_alloc(pons_.at(onu.pon), onu, stored, now);
+        }
+        for (const auto& j : st.at("gems")) {
+            GemObj g;
+            g.oid = as<pai_object_id_t>(j, "oid");
+            g.tcont = as<pai_object_id_t>(j, "tcont");
+            g.gem_id = as<std::uint16_t>(j, "gem_id");
+            g.direction = as<pai_gem_direction_t>(j, "direction");
+            g.encrypted = j.at("encrypted").get<bool>();
+            auto& t = tconts_.at(g.tcont);
+            t.gems.push_back(g.oid);
+            pons_.at(onus_.at(t.onu).pon).gem_ids[g.gem_id] = g.oid;
+            gems_[g.oid] = g;
+        }
+        for (const auto& j : st.at("profiles")) {
+            ProfileObj p;
+            p.oid = as<pai_object_id_t>(j, "oid");
+            p.fixed = as<std::uint64_t>(j, "fixed");
+            p.assured = as<std::uint64_t>(j, "assured");
+            p.max = as<std::uint64_t>(j, "max");
+            p.additional = as<pai_dba_additional_t>(j, "additional");
+            profiles_[p.oid] = p;
+        }
+        for (const auto& [_, t] : tconts_)
+            if (t.profile) ++profiles_.at(t.profile).users;
+        for (const auto& j : st.at("transceivers")) {
+            TrxObj t{as<pai_object_id_t>(j, "oid"), as<pai_object_id_t>(j, "pon")};
+            trxs_[t.oid] = t;
+        }
+        next_oid_ = as<std::uint64_t>(st, "next_oid");
+        olt_oid_ = as<pai_object_id_t>(st, "olt_oid");
+    } catch (const std::exception& e) {
+        pons_.clear();
+        onus_.clear();
+        tconts_.clear();
+        gems_.clear();
+        profiles_.clear();
+        trxs_.clear();
+        error = std::string("corrupt state: ") + e.what();
+        return false;
+    }
+    // A saved state is good for one restart only.
+    std::remove(cfg_.state_path.c_str());
+    for (const auto& [oid, _] : pons_) unconfirmed_.insert(oid);
+    for (const auto& [oid, _] : onus_) unconfirmed_.insert(oid);
+    for (const auto& [oid, _] : tconts_) unconfirmed_.insert(oid);
+    for (const auto& [oid, _] : gems_) unconfirmed_.insert(oid);
+    for (const auto& [oid, _] : profiles_) unconfirmed_.insert(oid);
+    for (const auto& [oid, _] : trxs_) unconfirmed_.insert(oid);
+    return true;
+}
+
+pai_status_t Driver::reconcile_create(pai_object_type_t type, pai_object_id_t parent, std::uint32_t count,
+                                      const pai_attribute_t* attrs, pai_object_id_t* oid) {
+    // Applies the remaining create attributes to the matched object; identity
+    // attributes are skipped since they already matched.
+    const auto confirm = [&](pai_object_id_t match, std::initializer_list<pai_attr_id_t> identity,
+                             auto&& apply) -> pai_status_t {
+        for (std::uint32_t i = 0; i < count; ++i) {
+            if (std::find(identity.begin(), identity.end(), attrs[i].id) != identity.end()) continue;
+            if (auto rc = apply(attrs[i]); rc != PAI_STATUS_SUCCESS) return rc;
+        }
+        unconfirmed_.erase(match);
+        *oid = match;
+        return PAI_STATUS_SUCCESS;
+    };
+    const auto stale = [&](pai_object_id_t match) {
+        if (!unconfirmed_.count(match)) return false;
+        remove_tree(match);
+        return true;
+    };
+
+    switch (type) {
+    case PAI_OBJECT_TYPE_PON_PORT: {
+        const auto* idx = find(count, attrs, PAI_PON_PORT_ATTR_INDEX);
+        const auto* tech = find(count, attrs, PAI_PON_PORT_ATTR_TECH);
+        if (parent != olt_oid_ || !idx || !tech) break;
+        auto* pon = pon_by_index(idx->value.u32);
+        if (!pon || !unconfirmed_.count(pon->oid)) break;
+        if (pon->tech != tech->value.u32) {
+            stale(pon->oid);
+            break;
+        }
+        return confirm(pon->oid, {PAI_PON_PORT_ATTR_INDEX, PAI_PON_PORT_ATTR_TECH},
+                       [&](const pai_attribute_t& a) { return set_pon(*pon, a); });
+    }
+    case PAI_OBJECT_TYPE_ONU: {
+        const auto* sn = find(count, attrs, PAI_ONU_ATTR_SERIAL_NUMBER);
+        const auto* id = find(count, attrs, PAI_ONU_ATTR_ONU_ID);
+        auto pit = pons_.find(parent);
+        if (!sn || !id || pit == pons_.end()) break;
+        auto& pon = pit->second;
+        const Sn s = sn_of(sn->value.sn);
+        auto by_id = pon.by_id.find(id->value.u16);
+        auto by_sn = pon.by_sn.find(s);
+        if (by_id != pon.by_id.end() && by_sn != pon.by_sn.end() && by_id->second == by_sn->second) {
+            if (!unconfirmed_.count(by_id->second)) break;
+            auto& onu = onus_.at(by_id->second);
+            return confirm(onu.oid, {PAI_ONU_ATTR_SERIAL_NUMBER, PAI_ONU_ATTR_ONU_ID},
+                           [&](const pai_attribute_t& a) { return set_onu(onu, a); });
+        }
+        // The ONU-ID or serial number moved: the old objects no longer describe the fibre.
+        if (by_id != pon.by_id.end()) stale(by_id->second);
+        by_sn = pon.by_sn.find(s);
+        if (by_sn != pon.by_sn.end()) stale(by_sn->second);
+        break;
+    }
+    case PAI_OBJECT_TYPE_TCONT: {
+        const auto* alloc = find(count, attrs, PAI_TCONT_ATTR_ALLOC_ID);
+        auto oit = onus_.find(parent);
+        if (!alloc || oit == onus_.end()) break;
+        auto& pon = pons_.at(oit->second.pon);
+        auto a = pon.alloc_ids.find(alloc->value.u16);
+        if (a == pon.alloc_ids.end() || !unconfirmed_.count(a->second)) break;
+        auto& t = tconts_.at(a->second);
+        if (t.onu != parent) {
+            stale(t.oid);
+            break;
+        }
+        pai_object_id_t profile = 0;
+        if (const auto* p = find(count, attrs, PAI_TCONT_ATTR_DBA_PROFILE)) profile = p->value.oid;
+        if (profile && !profiles_.count(profile)) return PAI_STATUS_INVALID_ATTR_VALUE;
+        if (profile != t.profile) {
+            if (t.profile) --profiles_.at(t.profile).users;
+            if (profile) ++profiles_.at(profile).users;
+            t.profile = profile;
+        }
+        unconfirmed_.erase(t.oid);
+        *oid = t.oid;
+        return PAI_STATUS_SUCCESS;
+    }
+    case PAI_OBJECT_TYPE_GEM_PORT: {
+        const auto* gid = find(count, attrs, PAI_GEM_PORT_ATTR_GEM_ID);
+        auto tit = tconts_.find(parent);
+        if (!gid || tit == tconts_.end()) break;
+        auto& pon = pons_.at(onus_.at(tit->second.onu).pon);
+        auto g = pon.gem_ids.find(gid->value.u16);
+        if (g == pon.gem_ids.end() || !unconfirmed_.count(g->second)) break;
+        auto& gem = gems_.at(g->second);
+        auto dir = PAI_GEM_DIRECTION_BIDIRECTIONAL;
+        if (const auto* d = find(count, attrs, PAI_GEM_PORT_ATTR_DIRECTION))
+            dir = static_cast<pai_gem_direction_t>(d->value.u32);
+        if (gem.tcont != parent || gem.direction != dir) {
+            stale(gem.oid);
+            break;
+        }
+        if (const auto* e = find(count, attrs, PAI_GEM_PORT_ATTR_ENCRYPTED)) gem.encrypted = e->value.booldata;
+        unconfirmed_.erase(gem.oid);
+        *oid = gem.oid;
+        return PAI_STATUS_SUCCESS;
+    }
+    case PAI_OBJECT_TYPE_DBA_PROFILE: {
+        if (parent != olt_oid_) break;
+        ProfileObj want;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const auto& a = attrs[i];
+            switch (a.id) {
+            case PAI_DBA_PROFILE_ATTR_FIXED_BPS: want.fixed = a.value.u64; break;
+            case PAI_DBA_PROFILE_ATTR_ASSURED_BPS: want.assured = a.value.u64; break;
+            case PAI_DBA_PROFILE_ATTR_MAX_BPS: want.max = a.value.u64; break;
+            case PAI_DBA_PROFILE_ATTR_ADDITIONAL:
+                want.additional = static_cast<pai_dba_additional_t>(a.value.u32);
+                break;
+            default: return PAI_STATUS_ITEM_NOT_FOUND;
+            }
+        }
+        for (auto& [poid, p] : profiles_) {
+            if (!unconfirmed_.count(poid)) continue;
+            if (p.fixed == want.fixed && p.assured == want.assured && p.max == want.max &&
+                p.additional == want.additional) {
+                unconfirmed_.erase(poid);
+                *oid = poid;
+                return PAI_STATUS_SUCCESS;
+            }
+        }
+        break;
+    }
+    case PAI_OBJECT_TYPE_TRANSCEIVER: {
+        const auto* p = find(count, attrs, PAI_TRANSCEIVER_ATTR_PON_PORT);
+        if (!p) break;
+        for (auto& [toid, t] : trxs_) {
+            if (t.pon == p->value.oid && unconfirmed_.count(toid)) {
+                unconfirmed_.erase(toid);
+                *oid = toid;
+                return PAI_STATUS_SUCCESS;
+            }
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    return PAI_STATUS_ITEM_NOT_FOUND;
+}
+
+std::uint32_t Driver::remove_tree(pai_object_id_t oid) {
+    std::uint32_t n = 0;
+    std::vector<pai_object_id_t> children;
+    if (auto it = pons_.find(oid); it != pons_.end()) {
+        for (const auto& [_, c] : it->second.by_id) children.push_back(c);
+        for (const auto& [toid, t] : trxs_)
+            if (t.pon == oid) children.push_back(toid);
+    } else if (auto it = onus_.find(oid); it != onus_.end()) {
+        children = it->second.tconts;
+    } else if (auto it = tconts_.find(oid); it != tconts_.end()) {
+        children = it->second.gems;
+    }
+    for (auto c : children) n += remove_tree(c);
+    if (remove_locked(oid) == PAI_STATUS_SUCCESS) ++n;
+    return n;
+}
+
+std::uint32_t Driver::end_reconcile_locked() {
+    std::uint32_t n = 0;
+    // Parents first: remove_tree takes their children with them.
+    const auto sweep = [&](auto& objects) {
+        std::vector<pai_object_id_t> stale;
+        for (const auto& [oid, _] : objects)
+            if (unconfirmed_.count(oid)) stale.push_back(oid);
+        for (auto oid : stale)
+            if (objects.count(oid)) n += remove_tree(oid);
+    };
+    sweep(pons_);
+    sweep(onus_);
+    sweep(tconts_);
+    sweep(gems_);
+    sweep(trxs_);
+    sweep(profiles_);  // a profile still referenced by a confirmed T-CONT stays
+    unconfirmed_.clear();
+    reconciling_ = false;
+    return n;
+}
+
+pai_status_t Driver::reconcile_end(std::uint32_t* removed) {
+    std::uint32_t n = 0;
+    {
+        std::lock_guard lk(mu_);
+        if (reconciling_) n = end_reconcile_locked();
+    }
+    flush();
+    if (removed) *removed = n;
+    return PAI_STATUS_SUCCESS;
+}
+
+}  // namespace vpai
