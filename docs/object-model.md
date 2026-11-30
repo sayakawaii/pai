@@ -25,7 +25,7 @@ flowchart TB
   ONU --> TC["Tcont (Alloc-ID)"]
   TC --> GEM[GemPort]
   TC -.uses.-> PROF
-  GEM -.reserved.-> FLOW[Flow]
+  GEM --> FLOW[Flow]
 ```
 
 ## Olt (implicit, created by `initialize`)
@@ -104,6 +104,7 @@ Parent: Tcont.
 | gem_id | u16 | MC, CO | unique per PON; 256..4094 GPON, 1024..65534 otherwise |
 | direction | u32 | CO | bidirectional or downstream-only (multicast) |
 | encrypted | bool | CS | |
+| sai_bridge_port | u64 | CS | 0.2: SAI bridge port OID for this GEM port, 0 = none; opaque, unique per OLT |
 
 ## DbaProfile
 
@@ -140,10 +141,27 @@ Parent: OLT. A Type-B pair of PON ports; see design.md, "Type-B protection".
 
 ONUs created under a group report the group as their `pon_port`.
 
-## Flow (reserved)
+## Flow (0.2)
 
-Type ID allocated so drivers can report "not supported" through
-`query_object_support`. See design.md, "Mapping to SAI".
+Parent: GemPort. An IEEE 802.1Q classifier and outer-tag operation; see
+[sai-mapping.md](sai-mapping.md).
+
+| Attribute | Type | Flags | Notes |
+| --- | --- | --- | --- |
+| gem_port | oid | RO | |
+| direction | u32 | MC, CO | upstream or downstream; no upstream on a downstream-only GEM port |
+| match_outer_vid | u16 | CO | 0..4094, `PAI_VLAN_ANY` (default) or `PAI_VLAN_UNTAGGED` |
+| match_inner_vid | u16 | CO | 0..4094 or `PAI_VLAN_ANY`; must be any for untagged frames |
+| match_outer_pcp | u8 | CO | 0..7 or `PAI_PCP_ANY` |
+| match_ethertype | u16 | CO | ≥ 0x0600, 0 = any |
+| vlan_action | u32 | CO | none, push, pop, translate; no pop or translate on untagged frames |
+| action_vid | u16 | CO | required by push and translate, rejected otherwise |
+| action_pcp | u8 | CO | 0..7, `PAI_PCP_ANY` = 0 |
+| priority | u32 | CO | higher matches first |
+| admin_state | bool | CS | default true |
+
+Classifier (direction, match fields, priority) is unique per ONU for upstream
+and per PON port for downstream (`ITEM_ALREADY_EXISTS`).
 
 ## Notifications
 
@@ -163,4 +181,5 @@ Type ID allocated so drivers can report "not supported" through
 
 An object cannot be removed while it has children or is referenced:
 PonPort with ONUs or in a protection group, ProtectionGroup with ONUs, ONU
-with T-CONTs, T-CONT with GEM ports, DbaProfile used by a T-CONT. The driver returns `PAI_STATUS_OBJECT_IN_USE`.
+with T-CONTs, T-CONT with GEM ports, GEM port with flows, DbaProfile used by
+a T-CONT. The driver returns `PAI_STATUS_OBJECT_IN_USE`.

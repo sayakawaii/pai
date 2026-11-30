@@ -165,6 +165,22 @@ enum class GemDirection : std::uint32_t {
     Downstream = PAI_GEM_DIRECTION_DOWNSTREAM,
 };
 
+enum class FlowDirection : std::uint32_t {
+    Upstream = PAI_FLOW_DIRECTION_UPSTREAM,
+    Downstream = PAI_FLOW_DIRECTION_DOWNSTREAM,
+};
+
+enum class VlanAction : std::uint32_t {
+    None = PAI_FLOW_VLAN_ACTION_NONE,
+    Push = PAI_FLOW_VLAN_ACTION_PUSH,
+    Pop = PAI_FLOW_VLAN_ACTION_POP,
+    Translate = PAI_FLOW_VLAN_ACTION_TRANSLATE,
+};
+
+inline constexpr std::uint16_t kVlanAny = PAI_VLAN_ANY;
+inline constexpr std::uint16_t kVlanUntagged = PAI_VLAN_UNTAGGED;
+inline constexpr std::uint8_t kPcpAny = PAI_PCP_ANY;
+
 enum class TcontState : std::uint32_t {
     Pending = PAI_TCONT_STATE_PENDING,
     Assigned = PAI_TCONT_STATE_ASSIGNED,

@@ -13,6 +13,18 @@ key exchange; the application manages objects and reacts to events.
 - `vpai`: a virtual chip that speaks gopon's PLOAM/OMCI/DBA JSON over Kafka
   (or an in-process loopback) for testing without hardware.
 
+API 0.2 features, all implemented in vpai and covered by the conformance
+suite and the Kafka end-to-end test:
+
+- Warm restart: save the driver state, restart without touching the ONUs,
+  replay the configuration and reconcile.
+- Type-B PON protection: working/protect port pairs, switchover on signal
+  fail, revertive WTR, G.808.1 operator commands.
+- Multiple OLT chips: one `Context` per chip, several sharing one run loop.
+- Flows and SAI: IEEE 802.1Q classifier and tag operations on GEM ports,
+  with each GEM port bound to a SAI bridge port; the forwarding side stays
+  in SAI ([mapping](docs/sai-mapping.md)).
+
 ## Layout
 
 | Path | Content |
@@ -23,7 +35,7 @@ key exchange; the application manages objects and reacts to events.
 | `drivers/vpai/` | virtual chip driver (C++17) |
 | `tools/paictl/` | command line client |
 | `tests/` | unit, conformance, e2e |
-| `docs/` | [design](docs/design.md), [object model](docs/object-model.md), [standards mapping](docs/standards-mapping.md), [ADRs](docs/adr) |
+| `docs/` | [design](docs/design.md), [object model](docs/object-model.md), [standards mapping](docs/standards-mapping.md), [SAI mapping](docs/sai-mapping.md), [ADRs](docs/adr) |
 
 ## Build
 
@@ -46,13 +58,26 @@ build/dev/tools/paictl/paictl bringup --driver build/dev/drivers/vpai/libpai_drv
 
 # Against gopon's ont-simulator over Kafka (1024 ONUs, 16 PONs)
 GOPON_DIR=~/project/gopon tests/e2e/run.sh
+
+# Two OLTs at once (gopon's ont-simulator and ont-simulator-2), one run loop
+OLTS=2 GOPON_DIR=~/project/gopon tests/e2e/run.sh
 ```
 
 Reference run (WSL2 laptop, gopon ont-simulator, 1024 ONUs on 16 XGS-PON
-ports): all ONUs discovered, activated (O5), given a T-CONT and GEM port, and
-MIB-uploaded over OMCI in 31.5 s end to end; per-ONU activation p50 795 ms,
-p99 1318 ms. LOS (`inject_los`) and dying gasp (`onu_power_off`) on PON 0 were
-both reported and the ONUs re-activated.
+ports):
+
+- Bring-up takes 7.3 s end to end. Every ONU is discovered, activated to O5,
+  given a T-CONT, a GEM port bound to a SAI bridge port and two flows, and
+  MIB-uploaded over OMCI. Per-ONU activation p99 is 661 ms.
+- LOS (`inject_los`) and dying gasp (`onu_power_off`) are both reported, and
+  the ONUs re-activate.
+- A Type-B switchover of 64 ONUs switches in under 100 ms, with all of them
+  back in O5 within about 120 ms and no LOS.
+- A warm restart under the live PON keeps all 1024 ONUs in O5 with the same
+  object and flow IDs and no events.
+
+With `OLTS=2`, both OLTs (2 × 1024 ONUs) pass the same checks concurrently in
+about 29 s.
 
 ## API at a glance
 
@@ -69,7 +94,10 @@ pai::Task<int> bring_up(pai::Context& ctx) {
     auto onu = pon->create_onu({.serial = ev->as<pai::OnuDiscovered>()->serial, .onu_id = 1});
     if (auto r = co_await onu->activate(); !r) co_return 1;   // PLOAM + ranging in the driver
     auto tc = onu->create_tcont({.alloc_id = 1025, .dba_profile = profile->id()});
-    tc->create_gem_port({.gem_id = 1025});
+    auto gem = tc->create_gem_port({.gem_id = 1025});
+    // C-VID 10 from the subscriber rides the PON as VID 101.
+    gem->create_flow({.direction = pai::FlowDirection::Upstream, .match_outer_vid = 10,
+                      .action = pai::VlanAction::Translate, .action_vid = 101});
     co_return 0;
 }
 

@@ -11,7 +11,7 @@
 namespace vpai {
 namespace {
 
-constexpr int kStateVersion = 1;
+constexpr int kStateVersion = 2;
 
 template <typename T>
 T as(const json& j, const char* key) {
@@ -48,7 +48,13 @@ bool Driver::save_state(std::string& error) const {
     auto& gems = st["gems"] = json::array();
     for (const auto& [_, g] : gems_)
         gems.push_back({{"oid", g.oid}, {"tcont", g.tcont}, {"gem_id", g.gem_id}, {"direction", g.direction},
-                        {"encrypted", g.encrypted}});
+                        {"encrypted", g.encrypted}, {"sai_bridge_port", g.sai_bridge_port}});
+    auto& flows = st["flows"] = json::array();
+    for (const auto& [_, f] : flows_)
+        flows.push_back({{"oid", f.oid}, {"gem", f.gem}, {"direction", f.direction}, {"outer_vid", f.outer_vid},
+                         {"inner_vid", f.inner_vid}, {"outer_pcp", f.outer_pcp}, {"ethertype", f.ethertype},
+                         {"action", f.action}, {"action_vid", f.action_vid}, {"action_pcp", f.action_pcp},
+                         {"priority", f.priority}, {"admin", f.admin}});
     auto& profiles = st["profiles"] = json::array();
     for (const auto& [_, p] : profiles_)
         profiles.push_back({{"oid", p.oid}, {"fixed", p.fixed}, {"assured", p.assured}, {"max", p.max},
@@ -168,10 +174,29 @@ bool Driver::load_state(std::string& error) {
             g.gem_id = as<std::uint16_t>(j, "gem_id");
             g.direction = as<pai_gem_direction_t>(j, "direction");
             g.encrypted = j.at("encrypted").get<bool>();
+            g.sai_bridge_port = as<std::uint64_t>(j, "sai_bridge_port");
             auto& t = tconts_.at(g.tcont);
             t.gems.push_back(g.oid);
             pons_.at(onus_.at(t.onu).pon).gem_ids[g.gem_id] = g.oid;
+            if (g.sai_bridge_port) bridge_ports_[g.sai_bridge_port] = g.oid;
             gems_[g.oid] = g;
+        }
+        for (const auto& j : st.at("flows")) {
+            FlowObj f;
+            f.oid = as<pai_object_id_t>(j, "oid");
+            f.gem = as<pai_object_id_t>(j, "gem");
+            f.direction = as<pai_flow_direction_t>(j, "direction");
+            f.outer_vid = as<std::uint16_t>(j, "outer_vid");
+            f.inner_vid = as<std::uint16_t>(j, "inner_vid");
+            f.outer_pcp = as<std::uint8_t>(j, "outer_pcp");
+            f.ethertype = as<std::uint16_t>(j, "ethertype");
+            f.action = as<pai_flow_vlan_action_t>(j, "action");
+            f.action_vid = as<std::uint16_t>(j, "action_vid");
+            f.action_pcp = as<std::uint8_t>(j, "action_pcp");
+            f.priority = as<std::uint32_t>(j, "priority");
+            f.admin = j.at("admin").get<bool>();
+            gems_.at(f.gem).flows.push_back(f.oid);
+            flows_[f.oid] = f;
         }
         for (const auto& j : st.at("profiles")) {
             ProfileObj p;
@@ -209,6 +234,8 @@ bool Driver::load_state(std::string& error) {
         onus_.clear();
         tconts_.clear();
         gems_.clear();
+        flows_.clear();
+        bridge_ports_.clear();
         profiles_.clear();
         trxs_.clear();
         groups_.clear();
@@ -221,6 +248,7 @@ bool Driver::load_state(std::string& error) {
     for (const auto& [oid, _] : onus_) unconfirmed_.insert(oid);
     for (const auto& [oid, _] : tconts_) unconfirmed_.insert(oid);
     for (const auto& [oid, _] : gems_) unconfirmed_.insert(oid);
+    for (const auto& [oid, _] : flows_) unconfirmed_.insert(oid);
     for (const auto& [oid, _] : profiles_) unconfirmed_.insert(oid);
     for (const auto& [oid, _] : trxs_) unconfirmed_.insert(oid);
     for (const auto& [oid, _] : groups_) unconfirmed_.insert(oid);
@@ -322,10 +350,34 @@ pai_status_t Driver::reconcile_create(pai_object_type_t type, pai_object_id_t pa
             stale(gem.oid);
             break;
         }
+        if (const auto* bp = find(count, attrs, PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT))
+            if (auto rc = set_bridge_port(gem, bp->value.u64); rc != PAI_STATUS_SUCCESS) return rc;
         if (const auto* e = find(count, attrs, PAI_GEM_PORT_ATTR_ENCRYPTED)) gem.encrypted = e->value.booldata;
         unconfirmed_.erase(gem.oid);
         *oid = gem.oid;
         return PAI_STATUS_SUCCESS;
+    }
+    case PAI_OBJECT_TYPE_FLOW: {
+        auto git = gems_.find(parent);
+        if (git == gems_.end()) break;
+        FlowObj want;
+        if (auto rc = parse_flow(count, attrs, want); rc != PAI_STATUS_SUCCESS) return rc;
+        const auto flows = git->second.flows;
+        for (auto foid : flows) {
+            if (!unconfirmed_.count(foid)) continue;
+            auto& f = flows_.at(foid);
+            if (f.same_rule(want)) {
+                if (find(count, attrs, PAI_FLOW_ATTR_ADMIN_STATE)) f.admin = want.admin;
+                unconfirmed_.erase(foid);
+                *oid = foid;
+                return PAI_STATUS_SUCCESS;
+            }
+            // Same frames, different treatment: the replayed rule replaces it.
+            if (f.same_classifier(want)) stale(foid);
+        }
+        // The classifier moved to this GEM port from another one.
+        if (const auto* c = flow_conflict(git->second, want)) stale(c->oid);
+        break;
     }
     case PAI_OBJECT_TYPE_DBA_PROFILE: {
         if (parent != olt_oid_) break;
@@ -400,6 +452,8 @@ std::uint32_t Driver::remove_tree(pai_object_id_t oid) {
         children = it->second.tconts;
     } else if (auto it = tconts_.find(oid); it != tconts_.end()) {
         children = it->second.gems;
+    } else if (auto it = gems_.find(oid); it != gems_.end()) {
+        children = it->second.flows;
     }
     for (auto c : children) n += remove_tree(c);
     if (remove_locked(oid) == PAI_STATUS_SUCCESS) ++n;
@@ -421,6 +475,7 @@ std::uint32_t Driver::end_reconcile_locked() {
     sweep(onus_);
     sweep(tconts_);
     sweep(gems_);
+    sweep(flows_);
     sweep(trxs_);
     sweep(profiles_);  // a profile still referenced by a confirmed T-CONT stays
     unconfirmed_.clear();

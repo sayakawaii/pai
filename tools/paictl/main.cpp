@@ -170,6 +170,7 @@ struct OnuRecord {
     Clock::time_point discovered;
     std::optional<Clock::duration> activation_time;
     bool provisioned = false;
+    std::vector<pai::ObjectId> flows;
     int mib_entries = -1;
     std::string error;
     bool done = false;
@@ -189,6 +190,35 @@ struct Bringup {
     std::size_t finished = 0;
 };
 
+// 1:1 VLANs: the subscriber's C-VID 10 travels as a per-ONU VID on the PON
+// side (unique per PON port); the S-tag is pushed by the SAI switch at the NNI.
+constexpr std::uint16_t kSubscriberVid = 10;
+
+pai::GemPortSpec gem_spec(const OnuRecord& r, std::uint16_t gem_id) {
+    // Stand-in for the SAI bridge port OID a SAI switch would hand out.
+    const std::uint64_t bridge_port = (std::uint64_t{0x3a} << 48) | (std::uint64_t{r.pon_index} << 16) | gem_id;
+    return {.gem_id = gem_id, .sai_bridge_port = bridge_port};
+}
+
+pai::Expected<std::vector<pai::ObjectId>> create_flows(pai::GemPort& gem, const OnuRecord& r) {
+    const auto line_vid = static_cast<std::uint16_t>(2 + r.onu_id);
+    std::vector<pai::ObjectId> ids;
+    for (const pai::FlowSpec& s :
+         {pai::FlowSpec{.direction = pai::FlowDirection::Upstream,
+                        .match_outer_vid = kSubscriberVid,
+                        .action = pai::VlanAction::Translate,
+                        .action_vid = line_vid},
+          pai::FlowSpec{.direction = pai::FlowDirection::Downstream,
+                        .match_outer_vid = line_vid,
+                        .action = pai::VlanAction::Translate,
+                        .action_vid = kSubscriberVid}}) {
+        auto f = gem.create_flow(s);
+        if (!f) return std::unexpected(f.error());
+        ids.push_back(f->id());
+    }
+    return ids;
+}
+
 pai::Task<void> bring_one(Bringup& b, std::shared_ptr<OnuRecord> r) {
     auto act = co_await r->onu.activate(std::chrono::seconds(b.opt.timeout_s));
     if (!act) {
@@ -202,16 +232,20 @@ pai::Task<void> bring_one(Bringup& b, std::shared_ptr<OnuRecord> r) {
         } else {
             auto sub = b.ctx->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::TcontStateChanged),
                                         .object = tc->id()});
-            auto gem = tc->create_gem_port({.gem_id = alloc});
+            auto gem = tc->create_gem_port(gem_spec(*r, alloc));
             if (!gem) r->error = "gem: " + gem.error().describe();
+            if (gem) {
+                if (auto flows = create_flows(*gem, *r)) r->flows = std::move(*flows);
+                else r->error = "flow: " + flows.error().describe();
+            }
             auto st = tc->state();
             while (gem && st && *st != pai::TcontState::Assigned) {
                 auto ev = co_await sub.next(10s);
                 if (!ev) break;
                 st = tc->state();
             }
-            r->provisioned = gem && st && *st == pai::TcontState::Assigned;
-            if (gem && !r->provisioned) r->error = "Assign_Alloc-ID not acknowledged";
+            r->provisioned = gem && r->error.empty() && st && *st == pai::TcontState::Assigned;
+            if (gem && r->error.empty() && !r->provisioned) r->error = "Assign_Alloc-ID not acknowledged";
         }
         if (b.opt.mib_upload && r->error.empty()) {
             r->mib_entries = co_await mib_upload(r->onu);
@@ -401,7 +435,7 @@ pai::Task<json> run_bringup(std::unique_ptr<pai::Context>& owner, const Options&
     }
 
     std::vector<double> act_ms;
-    std::size_t active = 0, provisioned = 0, mib_ok = 0;
+    std::size_t active = 0, provisioned = 0, flows = 0, mib_ok = 0;
     std::vector<std::shared_ptr<OnuRecord>> good;
     json failures = json::array();
     for (auto& [_, r] : b.onus) {
@@ -410,6 +444,7 @@ pai::Task<json> run_bringup(std::unique_ptr<pai::Context>& owner, const Options&
             act_ms.push_back(std::chrono::duration<double, std::milli>(*r->activation_time).count());
         }
         if (r->provisioned) ++provisioned;
+        flows += r->flows.size();
         if (r->mib_entries >= 0) ++mib_ok;
         if (r->provisioned && r->error.empty()) good.push_back(r);
         if (!r->error.empty() || !r->done) failures.push_back({{"sn", r->sn.to_string()}, {"error", r->done ? r->error : "unfinished"}});
@@ -420,6 +455,7 @@ pai::Task<json> run_bringup(std::unique_ptr<pai::Context>& owner, const Options&
                     {"discovered", b.onus.size()},
                     {"activated", active},
                     {"provisioned", provisioned},
+                    {"flows", flows},
                     {"total_ms", total},
                     {"activation_p50", percentile(act_ms, 0.5)},
                     {"activation_p99", percentile(act_ms, 0.99)},
@@ -485,7 +521,7 @@ pai::Task<json> warm_restart_test(std::unique_ptr<pai::Context>& ctx, Bringup& b
     const bool warm = ctx->warm_booted();
 
     // Replay exactly what bring-up created.
-    std::size_t same_id = 0, in_o5 = 0, replayed = 0;
+    std::size_t same_id = 0, same_flows = 0, in_o5 = 0, replayed = 0;
     json mismatches = json::array();
     auto note = [&](const OnuRecord& r, const std::string& what) {
         if (mismatches.size() < 20) mismatches.push_back({{"sn", r.sn.to_string()}, {"error", what}});
@@ -525,11 +561,18 @@ pai::Task<json> warm_restart_test(std::unique_ptr<pai::Context>& ctx, Bringup& b
         ++replayed;
         const auto alloc = static_cast<std::uint16_t>(1024 + r->onu_id);
         auto tc = onu->create_tcont({.alloc_id = alloc, .dba_profile = b.profile.id()});
-        auto gem = tc ? tc->create_gem_port({.gem_id = alloc}) : pai::Expected<pai::GemPort>(std::unexpected(tc.error()));
+        auto gem = tc ? tc->create_gem_port(gem_spec(*r, alloc)) : pai::Expected<pai::GemPort>(std::unexpected(tc.error()));
         if (!gem) {
             note(*r, "tcont/gem: " + gem.error().describe());
             continue;
         }
+        auto flows = create_flows(*gem, *r);
+        if (!flows) {
+            note(*r, "flow: " + flows.error().describe());
+            continue;
+        }
+        if (*flows != r->flows) note(*r, "flow IDs changed");
+        else ++same_flows;
         same_id += onu->id() == old_id;
         r->pon = b.pons[r->pon_index];
         auto st = onu->state();
@@ -559,12 +602,14 @@ pai::Task<json> warm_restart_test(std::unique_ptr<pai::Context>& ctx, Bringup& b
                 {"replay_ms", ms(t3 - t2)},
                 {"replayed", replayed},
                 {"same_ids", same_id},
+                {"same_flows", same_flows},
                 {"in_o5", in_o5},
                 {"still_o5", still_o5},
                 {"events_after_restart", changes},
                 {"removed", removed ? json(*removed) : json(removed.error().describe())}};
     if (!mismatches.empty()) out["mismatches"] = mismatches;
-    out["passed"] = warm && same_profile && same_pons == expected_pons && same_id == replayed && in_o5 == replayed &&
+    out["passed"] = warm && same_profile && same_pons == expected_pons && same_id == replayed &&
+                    same_flows == replayed && in_o5 == replayed &&
                     still_o5 == replayed && changes == 0 && removed && *removed == 0;
     co_return out;
 }

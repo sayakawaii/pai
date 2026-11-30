@@ -14,9 +14,9 @@ written against PAI can drive any chip whose vendor ships a PAI driver.
 - Testable without hardware: a virtual chip (`vpai`) and a driver-agnostic
   conformance suite.
 
-Non-goals for 0.1: forwarding/QoS classification (the `Flow` object is a
-placeholder), EPON MPCP, protection switching and warm restart (designed
-below, not implemented).
+Non-goals: the forwarding side of the OLT (NNI, bridging, ACLs, policing),
+which belongs to SAI (PAI describes only which frames ride which GEM port; see
+[sai-mapping.md](sai-mapping.md)), and EPON MPCP.
 
 ## Abstraction level
 
@@ -322,22 +322,48 @@ loop.spawn(bring_up(**b));
 loop, and `OLTS=2 tests/e2e/run.sh` runs the full end-to-end suite against
 gopon's two simulators (2 × 1024 ONUs).
 
-## Designed, not yet implemented
+## Flows and the mapping to SAI (API 0.2)
 
-### Mapping to SAI
+An OLT is a PON MAC in front of an Ethernet switch. PAI covers the PON side
+and leaves the switch to SAI, so that one forwarding model serves both
+switches and OLTs:
 
-The `Flow` object (classification, VLAN actions, GEM mapping) is reserved.
-The intent is that the forwarding side of an OLT is described with SAI objects
-(ports, bridge ports, VLANs, ACLs, policers) and that a GEM port appears to SAI
-as a sub-port of the PON port: `pai GemPort` maps to a SAI bridge port with
-the GEM ID as its tag, and `pai DbaProfile` provides the upstream scheduler
-parameters that SAI QoS objects cannot express.
+- A `Flow` (child of a `GemPort`) is an IEEE 802.1Q classifier (outer and
+  inner VID, outer PCP, EtherType, priority) and one outer-tag operation
+  (none, push, pop, translate). It says which frames of a subscriber travel
+  on that GEM port, which also fixes the ONU and the Alloc-ID, so a PAI flow
+  is the PON half of an OpenOLT flow.
+- `GemPort.sai_bridge_port` binds the GEM port to the SAI bridge port
+  (`SAI_BRIDGE_PORT_TYPE_SUB_PORT` on the PON port's SAI port, tagged with the
+  flow's line-side VID) that stands for it in the switch. The driver keeps it
+  opaque and only enforces that it is unique per OLT.
+- `DbaProfile` carries the upstream bandwidth parameters SAI's scheduler
+  objects cannot express, since the OLT grants upstream rather than
+  scheduling it.
+
+Rules a driver enforces, tested by the conformance suite: value ranges,
+actions that fit the match (no pop or translate on untagged frames, push and
+translate need a VID), no upstream flow on a downstream-only GEM port, and no
+two flows with the same classifier and priority in one scope (the ONU for
+upstream, the PON port for downstream, because that is where a real
+classifier table lives). A GEM port with flows cannot be removed. Flows and
+bridge-port bindings survive a warm restart like every other object; a
+replayed flow with the same classifier but a different action replaces the
+restored one.
+
+vpai has no data plane, so flows are validated and stored but move no frames.
+`paictl bringup` gives every ONU a 1:1 VLAN service (C-VID 10 translated to a
+per-ONU line VID upstream and back downstream) and a bridge-port binding, and
+its warm-restart check verifies that all flow IDs survive the restart.
+
+The full object correspondence and a worked example are in
+[sai-mapping.md](sai-mapping.md).
 
 ## Testing strategy
 
 | Level | What | Where |
 | --- | --- | --- |
 | Unit | serial numbers, metadata tables, run loop, core validation against a mock driver, C99 header compile | `tests/unit` |
-| Conformance | activation, provisioning, ID ranges, dependencies, OMCI passthrough, LOS, dying gasp, authentication, admin down, feeder cut, Type-B switchover and commands, warm restart; runs against any driver (`PAI_CONFORMANCE_DRIVER`) | `tests/conformance` |
+| Conformance | activation, provisioning, ID ranges, dependencies, OMCI passthrough, LOS, dying gasp, authentication, admin down, feeder cut, Type-B switchover and commands, flow rules and conflicts, warm restart (including flows); runs against any driver (`PAI_CONFORMANCE_DRIVER`) | `tests/conformance` |
 | Tool | `paictl bringup` over vpai's loopback transport with 64 ONUs; Type-B switchover and revert plus a warm restart of 32 provisioned ONUs; two OLTs on one run loop | `tests/CMakeLists.txt` |
 | End-to-end | `paictl bringup` over Kafka against gopon's ont-simulator with 1024 ONUs, plus LOS, dying gasp, a Type-B switchover of 64 ONUs and a warm restart under the live PON; `OLTS=2` repeats all of it on two OLTs at once | `tests/e2e/run.sh` |

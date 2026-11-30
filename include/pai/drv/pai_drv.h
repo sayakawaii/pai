@@ -85,7 +85,7 @@ typedef enum pai_object_type_t {
     PAI_OBJECT_TYPE_GEM_PORT = 5,    /* GEM / XGEM port                       */
     PAI_OBJECT_TYPE_DBA_PROFILE = 6, /* bandwidth envelope shared by T-CONTs  */
     PAI_OBJECT_TYPE_TRANSCEIVER = 7, /* PON-side optics (DDM)                 */
-    PAI_OBJECT_TYPE_FLOW = 8,        /* classifier + VLAN action (reserved)   */
+    PAI_OBJECT_TYPE_FLOW = 8,        /* classifier + VLAN action (0.2)        */
     PAI_OBJECT_TYPE_PROTECTION_GROUP = 9, /* Type-B pair of PON ports (0.2)   */
     PAI_OBJECT_TYPE_MAX
 } pai_object_type_t;
@@ -272,6 +272,9 @@ typedef enum pai_gem_port_attr_t {
     PAI_GEM_PORT_ATTR_GEM_ID = 1,     /* u16 MC CO                             */
     PAI_GEM_PORT_ATTR_DIRECTION = 2,  /* u32 pai_gem_direction_t CO            */
     PAI_GEM_PORT_ATTR_ENCRYPTED = 3,  /* bool CS                               */
+    /* u64 CS: sai_object_id_t of the SAI bridge port standing for this GEM
+     * port, 0 = none. Opaque to the driver; unique per OLT.            (0.2) */
+    PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT = 4,
     PAI_GEM_PORT_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
 } pai_gem_port_attr_t;
 
@@ -324,8 +327,43 @@ typedef enum pai_protection_group_attr_t {
     PAI_PROTECTION_GROUP_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
 } pai_protection_group_attr_t;
 
+/*
+ * Flow (0.2): an IEEE 802.1Q classifier and VLAN tag operation bound to one
+ * GEM port, i.e. which frames of a subscriber travel on that GEM port and how
+ * their outer tag is rewritten at the OLT. Everything beyond the PON (NNI,
+ * bridging, S-tag stacking, ACLs, policers) is SAI's; see docs/sai-mapping.md.
+ *
+ * Classifiers are unique per (direction, priority) within their scope: the
+ * ONU for upstream flows, the PON port for downstream flows.
+ */
+#define PAI_VLAN_ANY      0xFFFFu /* match: don't care                      */
+#define PAI_VLAN_UNTAGGED 0xFFFEu /* match outer: frame carries no tag      */
+#define PAI_PCP_ANY       0xFFu   /* match: don't care; action: PCP 0       */
+
+typedef enum pai_flow_direction_t {
+    PAI_FLOW_DIRECTION_UPSTREAM = 0,
+    PAI_FLOW_DIRECTION_DOWNSTREAM = 1
+} pai_flow_direction_t;
+
+typedef enum pai_flow_vlan_action_t {
+    PAI_FLOW_VLAN_ACTION_NONE = 0,      /* tags unchanged                    */
+    PAI_FLOW_VLAN_ACTION_PUSH = 1,      /* add an outer tag (ACTION_VID/PCP)  */
+    PAI_FLOW_VLAN_ACTION_POP = 2,       /* remove the outer tag               */
+    PAI_FLOW_VLAN_ACTION_TRANSLATE = 3  /* rewrite the outer VID (and PCP)    */
+} pai_flow_vlan_action_t;
+
 typedef enum pai_flow_attr_t {
-    PAI_FLOW_ATTR_GEM_PORT = 0,             /* oid MC CO (reserved for 0.2)    */
+    PAI_FLOW_ATTR_GEM_PORT = 0,        /* oid RO (parent)                     */
+    PAI_FLOW_ATTR_DIRECTION = 1,       /* u32 pai_flow_direction_t MC CO      */
+    PAI_FLOW_ATTR_MATCH_OUTER_VID = 2, /* u16 CO, default PAI_VLAN_ANY        */
+    PAI_FLOW_ATTR_MATCH_INNER_VID = 3, /* u16 CO, default PAI_VLAN_ANY        */
+    PAI_FLOW_ATTR_MATCH_OUTER_PCP = 4, /* u8 CO, default PAI_PCP_ANY          */
+    PAI_FLOW_ATTR_MATCH_ETHERTYPE = 5, /* u16 CO, 0 = any                     */
+    PAI_FLOW_ATTR_VLAN_ACTION = 6,     /* u32 pai_flow_vlan_action_t CO       */
+    PAI_FLOW_ATTR_ACTION_VID = 7,      /* u16 CO: required by PUSH/TRANSLATE  */
+    PAI_FLOW_ATTR_ACTION_PCP = 8,      /* u8 CO, default PAI_PCP_ANY          */
+    PAI_FLOW_ATTR_PRIORITY = 9,        /* u32 CO: higher matches first        */
+    PAI_FLOW_ATTR_ADMIN_STATE = 10,    /* bool CS, default true               */
     PAI_FLOW_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
 } pai_flow_attr_t;
 

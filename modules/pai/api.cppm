@@ -268,6 +268,24 @@ struct GemPortSpec {
     std::uint16_t gem_id = 0;
     GemDirection direction = GemDirection::Bidirectional;
     bool encrypted = false;
+    // sai_object_id_t of the SAI bridge port for this GEM port (API 0.2).
+    std::optional<std::uint64_t> sai_bridge_port;
+    AttrList extra;
+};
+
+// IEEE 802.1Q classifier and outer-tag operation on one GEM port (API 0.2).
+// Unset match fields are "any"; see pai_flow_attr_t for the rules.
+struct FlowSpec {
+    FlowDirection direction = FlowDirection::Upstream;
+    std::optional<std::uint16_t> match_outer_vid;  // or kVlanUntagged
+    std::optional<std::uint16_t> match_inner_vid;
+    std::optional<std::uint8_t> match_outer_pcp;
+    std::optional<std::uint16_t> match_ethertype;
+    VlanAction action = VlanAction::None;
+    std::optional<std::uint16_t> action_vid;  // Push and Translate
+    std::optional<std::uint8_t> action_pcp;
+    std::uint32_t priority = 0;
+    std::optional<bool> admin_up;  // driver default: true
     AttrList extra;
 };
 
@@ -316,10 +334,22 @@ public:
     DbaProfile(Context* c, ObjectId id) : ObjectHandle(c, ObjectType::DbaProfile, id) {}
 };
 
+class Flow : public ObjectHandle {
+public:
+    Flow() = default;
+    Flow(Context* c, ObjectId id) : ObjectHandle(c, ObjectType::Flow, id) {}
+
+    Expected<void> set_admin_state(bool up);
+};
+
 class GemPort : public ObjectHandle {
 public:
     GemPort() = default;
     GemPort(Context* c, ObjectId id) : ObjectHandle(c, ObjectType::GemPort, id) {}
+
+    Expected<Flow> create_flow(const FlowSpec& spec);
+    Expected<void> set_sai_bridge_port(std::uint64_t sai_oid);
+    Expected<std::uint64_t> sai_bridge_port() const;
 };
 
 class Tcont : public ObjectHandle {

@@ -55,6 +55,8 @@ of the standard recognizes the objects.
 | DbaProfile | TR-385 `bbf-xpongemtcont` traffic descriptor profile (fixed, assured, maximum, additional BW eligibility) | Same four parameters. |
 | Tcont / GemPort | TR-385 `bbf-xpongemtcont` tconts / gemports | |
 | Transceiver | SFF-8472 / SFF-8636 DDM | |
+| Flow | IEEE 802.1Q tags (VID, PCP, TPID/EtherType); OpenOLT flow classifier and action | PON half of an OpenOLT flow; the rest is SAI ([sai-mapping.md](sai-mapping.md)). |
+| GemPort.sai_bridge_port | SAI `SAI_OBJECT_TYPE_BRIDGE_PORT` (sub-port) | Opaque OID binding the GEM port to the switch. |
 
 ## Interface model
 

@@ -221,6 +221,7 @@ pai_object_type_t Driver::type_of(pai_object_id_t oid) const {
     case PAI_OBJECT_TYPE_DBA_PROFILE: exists = profiles_.count(oid) != 0; break;
     case PAI_OBJECT_TYPE_TRANSCEIVER: exists = trxs_.count(oid) != 0; break;
     case PAI_OBJECT_TYPE_PROTECTION_GROUP: exists = groups_.count(oid) != 0; break;
+    case PAI_OBJECT_TYPE_FLOW: exists = flows_.count(oid) != 0; break;
     default: break;
     }
     return exists ? static_cast<pai_object_type_t>(oid >> 48) : PAI_OBJECT_TYPE_NULL;
@@ -262,6 +263,11 @@ pai_status_t Driver::create_locked(pai_object_type_t type, pai_object_id_t paren
     case PAI_OBJECT_TYPE_GEM_PORT: {
         auto it = tconts_.find(parent);
         rc = it == tconts_.end() ? PAI_STATUS_INVALID_OBJECT_ID : create_gem(it->second, count, attrs, oid);
+        break;
+    }
+    case PAI_OBJECT_TYPE_FLOW: {
+        auto it = gems_.find(parent);
+        rc = it == gems_.end() ? PAI_STATUS_INVALID_OBJECT_ID : create_flow(it->second, count, attrs, oid);
         break;
     }
     case PAI_OBJECT_TYPE_DBA_PROFILE:
@@ -380,7 +386,10 @@ pai_status_t Driver::create_gem(TcontObj& t, std::uint32_t count, const pai_attr
         g.direction = static_cast<pai_gem_direction_t>(d->value.u32);
     }
     if (const auto* e = find(count, attrs, PAI_GEM_PORT_ATTR_ENCRYPTED)) g.encrypted = e->value.booldata;
-    gems_[g.oid] = g;
+    const auto* bp = find(count, attrs, PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT);
+    if (bp && bp->value.u64 && bridge_ports_.count(bp->value.u64)) return PAI_STATUS_ITEM_ALREADY_EXISTS;
+    auto& stored = gems_[g.oid] = g;
+    if (bp) set_bridge_port(stored, bp->value.u64);
     t.gems.push_back(g.oid);
     pon.gem_ids[g.gem_id] = g.oid;
     *oid = g.oid;
@@ -460,11 +469,18 @@ pai_status_t Driver::remove_locked(pai_object_id_t oid) {
             rc = PAI_STATUS_SUCCESS;
         }
     } else if (auto it = gems_.find(oid); it != gems_.end()) {
-        auto& t = tconts_.at(it->second.tcont);
-        pons_.at(onus_.at(t.onu).pon).gem_ids.erase(it->second.gem_id);
-        t.gems.erase(std::remove(t.gems.begin(), t.gems.end(), oid), t.gems.end());
-        gems_.erase(it);
-        rc = PAI_STATUS_SUCCESS;
+        if (!it->second.flows.empty()) {
+            rc = PAI_STATUS_OBJECT_IN_USE;
+        } else {
+            auto& t = tconts_.at(it->second.tcont);
+            pons_.at(onus_.at(t.onu).pon).gem_ids.erase(it->second.gem_id);
+            t.gems.erase(std::remove(t.gems.begin(), t.gems.end(), oid), t.gems.end());
+            set_bridge_port(it->second, 0);
+            gems_.erase(it);
+            rc = PAI_STATUS_SUCCESS;
+        }
+    } else if (flows_.count(oid)) {
+        rc = remove_flow(oid);
     } else if (auto it = profiles_.find(oid); it != profiles_.end()) {
         rc = it->second.users ? PAI_STATUS_OBJECT_IN_USE : (profiles_.erase(it), PAI_STATUS_SUCCESS);
     } else if (trxs_.erase(oid)) {
@@ -517,6 +533,8 @@ pai_status_t Driver::set(pai_object_id_t oid, const pai_attribute_t* attr) {
             if (attr->id == PAI_GEM_PORT_ATTR_ENCRYPTED) {
                 g->second.encrypted = attr->value.booldata;
                 rc = PAI_STATUS_SUCCESS;
+            } else if (attr->id == PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT) {
+                rc = set_bridge_port(g->second, attr->value.u64);
             } else {
                 rc = PAI_STATUS_ATTR_NOT_SETTABLE;
             }
@@ -538,6 +556,8 @@ pai_status_t Driver::set(pai_object_id_t oid, const pai_attribute_t* attr) {
             rc = PAI_STATUS_ATTR_NOT_SETTABLE;
         } else if (auto gr = groups_.find(oid); gr != groups_.end()) {
             rc = set_group(gr->second, *attr);
+        } else if (auto f = flows_.find(oid); f != flows_.end()) {
+            rc = set_flow(f->second, *attr);
         }
     }
     flush();
@@ -703,6 +723,7 @@ pai_status_t Driver::get_one(pai_object_id_t oid, pai_attribute_t& a) {
         case PAI_GEM_PORT_ATTR_GEM_ID: v.u16 = g.gem_id; break;
         case PAI_GEM_PORT_ATTR_DIRECTION: v.u32 = g.direction; break;
         case PAI_GEM_PORT_ATTR_ENCRYPTED: v.booldata = g.encrypted; break;
+        case PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT: v.u64 = g.sai_bridge_port; break;
         default: return PAI_STATUS_INVALID_ATTRIBUTE;
         }
         return PAI_STATUS_SUCCESS;
@@ -733,6 +754,7 @@ pai_status_t Driver::get_one(pai_object_id_t oid, pai_attribute_t& a) {
         return PAI_STATUS_SUCCESS;
     }
     if (auto it = groups_.find(oid); it != groups_.end()) return get_group(it->second, a);
+    if (auto it = flows_.find(oid); it != flows_.end()) return get_flow(it->second, a);
     return PAI_STATUS_INVALID_OBJECT_ID;
 }
 
@@ -796,9 +818,9 @@ pai_status_t Driver::capability(pai_object_type_t type, pai_attr_id_t attr, pai_
         if (attr == PAI_TCONT_ATTR_ALLOC_ID) range(x.alloc_min, x.alloc_max);
         return PAI_STATUS_SUCCESS;
     case PAI_OBJECT_TYPE_GEM_PORT:
-        if (attr > PAI_GEM_PORT_ATTR_ENCRYPTED) return PAI_STATUS_INVALID_ATTRIBUTE;
+        if (attr > PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT) return PAI_STATUS_INVALID_ATTRIBUTE;
         cap->create_implemented = attr != PAI_GEM_PORT_ATTR_TCONT;
-        cap->set_implemented = attr == PAI_GEM_PORT_ATTR_ENCRYPTED;
+        cap->set_implemented = attr == PAI_GEM_PORT_ATTR_ENCRYPTED || attr == PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT;
         if (attr == PAI_GEM_PORT_ATTR_GEM_ID) range(x.gem_min, x.gem_max);
         return PAI_STATUS_SUCCESS;
     case PAI_OBJECT_TYPE_DBA_PROFILE:
@@ -815,6 +837,13 @@ pai_status_t Driver::capability(pai_object_type_t type, pai_attr_id_t attr, pai_
                                   attr != PAI_PROTECTION_GROUP_ATTR_SWITCH_COUNT;
         cap->set_implemented = cap->create_implemented && attr >= PAI_PROTECTION_GROUP_ATTR_REVERTIVE;
         if (attr == PAI_PROTECTION_GROUP_ATTR_COMMAND) range(0, PAI_PROTECTION_COMMAND_MANUAL_SWITCH);
+        return PAI_STATUS_SUCCESS;
+    case PAI_OBJECT_TYPE_FLOW:
+        if (attr > PAI_FLOW_ATTR_ADMIN_STATE) return PAI_STATUS_INVALID_ATTRIBUTE;
+        cap->create_implemented = attr != PAI_FLOW_ATTR_GEM_PORT;
+        cap->set_implemented = attr == PAI_FLOW_ATTR_ADMIN_STATE;
+        if (attr == PAI_FLOW_ATTR_DIRECTION) range(0, PAI_FLOW_DIRECTION_DOWNSTREAM);
+        if (attr == PAI_FLOW_ATTR_VLAN_ACTION) range(0, PAI_FLOW_VLAN_ACTION_TRANSLATE);
         return PAI_STATUS_SUCCESS;
     default:
         return PAI_STATUS_NOT_SUPPORTED;

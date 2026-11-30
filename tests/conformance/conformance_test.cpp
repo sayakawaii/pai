@@ -8,6 +8,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <format>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -476,6 +478,154 @@ TEST(MultiOlt, ContextsShareOneRunLoop) {
 
 // Warm restart needs the emulated fibre to survive the driver, which only the
 // loopback's persist mode provides in-process.
+class Flows : public Conformance {
+protected:
+    void SetUp() override {
+        Conformance::SetUp();
+        if (!ctx_->supports(pai::ObjectType::Flow)) GTEST_SKIP() << "driver has no flows";
+        pon_ = pon();
+    }
+
+    // A provisioned GEM port on ONU `onu_id` (created on first use).
+    pai::GemPort gem(std::uint16_t onu_id, std::uint16_t gem_id,
+                     pai::GemDirection dir = pai::GemDirection::Bidirectional) {
+        auto& onu = onus_[onu_id];
+        if (!onu) {
+            auto o = pon_.create_onu({.serial = *pai::SerialNumber::parse(std::format("FLOW{:08X}", onu_id)),
+                                      .onu_id = onu_id});
+            EXPECT_TRUE(o) << o.error().describe();
+            onu = *o;
+        }
+        auto tc = onu.create_tcont({.alloc_id = gem_id, .dba_profile = profile_.id()});
+        EXPECT_TRUE(tc) << tc.error().describe();
+        auto g = tc->create_gem_port({.gem_id = gem_id, .direction = dir});
+        EXPECT_TRUE(g) << g.error().describe();
+        return *g;
+    }
+
+    static pai::FlowSpec upstream(std::uint16_t c_vid) {
+        return {.direction = pai::FlowDirection::Upstream,
+                .match_outer_vid = c_vid,
+                .action = pai::VlanAction::Translate,
+                .action_vid = static_cast<std::uint16_t>(c_vid + 1000)};
+    }
+
+    pai::PonPort pon_;
+    std::map<std::uint16_t, pai::Onu> onus_;
+};
+
+TEST_F(Flows, CreateAndReadBack) {
+    auto g = gem(1, 1025);
+    auto f = g.create_flow({.direction = pai::FlowDirection::Upstream,
+                            .match_outer_vid = 10,
+                            .match_outer_pcp = 5,
+                            .match_ethertype = 0x0800,
+                            .action = pai::VlanAction::Push,
+                            .action_vid = 100,
+                            .action_pcp = 5,
+                            .priority = 7});
+    ASSERT_TRUE(f) << f.error().describe();
+    EXPECT_EQ(ctx_->type_of(f->id()), pai::ObjectType::Flow);
+    EXPECT_EQ(*f->get_as<pai::ObjectId>(PAI_FLOW_ATTR_GEM_PORT), g.id());
+    EXPECT_EQ(*f->get_as<std::uint16_t>(PAI_FLOW_ATTR_MATCH_OUTER_VID), 10);
+    EXPECT_EQ(*f->get_as<std::uint16_t>(PAI_FLOW_ATTR_MATCH_INNER_VID), pai::kVlanAny);
+    EXPECT_EQ(*f->get_as<std::uint8_t>(PAI_FLOW_ATTR_MATCH_OUTER_PCP), 5);
+    EXPECT_EQ(*f->get_as<std::uint16_t>(PAI_FLOW_ATTR_MATCH_ETHERTYPE), 0x0800);
+    EXPECT_EQ(*f->get_as<std::uint32_t>(PAI_FLOW_ATTR_VLAN_ACTION), PAI_FLOW_VLAN_ACTION_PUSH);
+    EXPECT_EQ(*f->get_as<std::uint16_t>(PAI_FLOW_ATTR_ACTION_VID), 100);
+    EXPECT_EQ(*f->get_as<std::uint32_t>(PAI_FLOW_ATTR_PRIORITY), 7u);
+    EXPECT_TRUE(*f->get_as<bool>(PAI_FLOW_ATTR_ADMIN_STATE));
+
+    ASSERT_TRUE(f->set_admin_state(false));
+    EXPECT_FALSE(*f->get_as<bool>(PAI_FLOW_ATTR_ADMIN_STATE));
+    auto co = f->set(PAI_FLOW_ATTR_PRIORITY, std::uint32_t{1});
+    ASSERT_FALSE(co);
+    EXPECT_EQ(co.error().status, pai::Status::AttrNotSettable);
+
+    auto cap = ctx_->capability(pai::ObjectType::Flow, PAI_FLOW_ATTR_VLAN_ACTION);
+    ASSERT_TRUE(cap);
+    EXPECT_TRUE(cap->create_implemented);
+    EXPECT_FALSE(cap->set_implemented);
+}
+
+TEST_F(Flows, RejectsInvalidRules) {
+    auto g = gem(1, 1025);
+    auto mc = gem(1, 1026, pai::GemDirection::Downstream);
+    const auto status = [](const pai::Expected<pai::Flow>& r) { return r ? pai::Status::Success : r.error().status; };
+    using enum pai::Status;
+    // Push and translate need the new VID.
+    EXPECT_EQ(status(g.create_flow({.action = pai::VlanAction::Push})), MandatoryAttrMissing);
+    EXPECT_EQ(status(g.create_flow({.match_outer_vid = 4095})), InvalidAttrValue);
+    EXPECT_EQ(status(g.create_flow({.match_outer_pcp = 8})), InvalidAttrValue);
+    EXPECT_EQ(status(g.create_flow({.match_ethertype = 0x0100})), InvalidAttrValue);
+    // Nothing to translate or pop on an untagged frame, and it has no inner tag.
+    EXPECT_EQ(status(g.create_flow({.match_outer_vid = pai::kVlanUntagged,
+                                    .action = pai::VlanAction::Translate,
+                                    .action_vid = 5})),
+              InvalidAttrValue);
+    EXPECT_EQ(status(g.create_flow({.match_outer_vid = pai::kVlanUntagged, .action = pai::VlanAction::Pop})),
+              InvalidAttrValue);
+    EXPECT_EQ(status(g.create_flow({.match_outer_vid = pai::kVlanUntagged, .match_inner_vid = 5})), InvalidAttrValue);
+    EXPECT_EQ(status(g.create_flow({.action = pai::VlanAction::Pop, .action_vid = 5})), InvalidAttrValue);
+    // A downstream-only GEM port carries no upstream.
+    EXPECT_EQ(status(mc.create_flow({.direction = pai::FlowDirection::Upstream})), InvalidAttrValue);
+    EXPECT_EQ(status(mc.create_flow({.direction = pai::FlowDirection::Downstream})), Success);
+    // Direction is mandatory at the ABI.
+    auto bare = ctx_->create(pai::ObjectType::Flow, g.id(), {});
+    ASSERT_FALSE(bare);
+    EXPECT_EQ(bare.error().status, MandatoryAttrMissing);
+    // Untagged push is fine.
+    EXPECT_EQ(status(g.create_flow({.match_outer_vid = pai::kVlanUntagged,
+                                    .action = pai::VlanAction::Push,
+                                    .action_vid = 20})),
+              Success);
+}
+
+TEST_F(Flows, ClassifiersAreUniquePerScope) {
+    auto a1 = gem(1, 1025), a2 = gem(1, 1026), b1 = gem(2, 1027);
+    ASSERT_TRUE(a1.create_flow(upstream(10)));
+    // Upstream scope is the ONU: another GEM port of ONU 1 cannot take the same frames ...
+    auto dup = a2.create_flow(upstream(10));
+    ASSERT_FALSE(dup);
+    EXPECT_EQ(dup.error().status, pai::Status::ItemAlreadyExists);
+    // ... unless it ranks differently, and another ONU's frames are its own.
+    auto ranked = upstream(10);
+    ranked.priority = 1;
+    EXPECT_TRUE(a2.create_flow(ranked));
+    EXPECT_TRUE(b1.create_flow(upstream(10)));
+
+    // Downstream scope is the PON port.
+    const pai::FlowSpec ds{.direction = pai::FlowDirection::Downstream,
+                           .match_outer_vid = 1010,
+                           .action = pai::VlanAction::Translate,
+                           .action_vid = 10};
+    ASSERT_TRUE(a1.create_flow(ds));
+    auto ds_dup = b1.create_flow(ds);
+    ASSERT_FALSE(ds_dup);
+    EXPECT_EQ(ds_dup.error().status, pai::Status::ItemAlreadyExists);
+}
+
+TEST_F(Flows, GemPortDependenciesAndBridgePort) {
+    auto g = gem(1, 1025), other = gem(1, 1026);
+    constexpr std::uint64_t kBridgePort = 0x3a000000000001;
+    ASSERT_TRUE(g.set_sai_bridge_port(kBridgePort));
+    EXPECT_EQ(*g.sai_bridge_port(), kBridgePort);
+    auto shared = other.set_sai_bridge_port(kBridgePort);
+    ASSERT_FALSE(shared);
+    EXPECT_EQ(shared.error().status, pai::Status::ItemAlreadyExists);
+    EXPECT_EQ(*other.sai_bridge_port(), 0u);
+
+    auto f = g.create_flow(upstream(10));
+    ASSERT_TRUE(f);
+    auto in_use = g.remove();
+    ASSERT_FALSE(in_use);
+    EXPECT_EQ(in_use.error().status, pai::Status::ObjectInUse);
+    ASSERT_TRUE(f->remove());
+    ASSERT_TRUE(g.remove());
+    // The binding went with the GEM port.
+    EXPECT_TRUE(other.set_sai_bridge_port(kBridgePort));
+}
+
 class WarmRestart : public Conformance {
 protected:
     void SetUp() override {
@@ -566,6 +716,62 @@ TEST_F(WarmRestart, KeepsOnusOperationalAndObjectIds) {
     // Keepalive keeps running across the restart without any state change.
     EXPECT_FALSE(run(expect_event(sub, [](const pai::Event&) { return true; }, 1s)));
     EXPECT_EQ(*kept2->state(), pai::OnuState::O5);
+}
+
+TEST_F(WarmRestart, ReconcilesFlowsAndBridgePorts) {
+    auto prof = ctx_->create_dba_profile({.max_bps = 10'000'000});
+    ASSERT_TRUE(prof);
+    auto p = pon();
+    const auto sn = *pai::SerialNumber::parse("WARM00000001");
+    auto onu = p.create_onu({.serial = sn, .onu_id = 1});
+    ASSERT_TRUE(onu);
+    auto tc = onu->create_tcont({.alloc_id = 1025, .dba_profile = prof->id()});
+    ASSERT_TRUE(tc);
+    constexpr std::uint64_t kBridgePort = 0x3a000000000401;
+    auto gem = tc->create_gem_port({.gem_id = 1025, .sai_bridge_port = kBridgePort});
+    ASSERT_TRUE(gem);
+    const pai::FlowSpec us{.match_outer_vid = 10, .action = pai::VlanAction::Translate, .action_vid = 1001};
+    pai::FlowSpec ds{.direction = pai::FlowDirection::Downstream,
+                     .match_outer_vid = 1001,
+                     .action = pai::VlanAction::Translate,
+                     .action_vid = 10};
+    auto f_us = gem->create_flow(us);
+    auto f_ds = gem->create_flow(ds);
+    auto f_gone = gem->create_flow({.match_outer_vid = 20});
+    ASSERT_TRUE(f_us && f_ds && f_gone);
+
+    ASSERT_TRUE(ctx_->shutdown_warm());
+    auto next = open(true);
+    ASSERT_TRUE(next && next->warm_booted());
+    ctx_ = std::move(next);
+
+    auto prof2 = ctx_->create_dba_profile({.max_bps = 10'000'000});
+    auto p2 = pon();
+    auto onu2 = p2.create_onu({.serial = sn, .onu_id = 1});
+    ASSERT_TRUE(prof2 && onu2);
+    auto tc2 = onu2->create_tcont({.alloc_id = 1025, .dba_profile = prof2->id()});
+    ASSERT_TRUE(tc2);
+    // Without the binding in the replay the restored one stays.
+    auto gem2 = tc2->create_gem_port({.gem_id = 1025});
+    ASSERT_TRUE(gem2);
+    EXPECT_EQ(gem2->id(), gem->id());
+    EXPECT_EQ(*gem2->sai_bridge_port(), kBridgePort);
+    // Same rule: same ID. Same frames with another action: a new flow replaces it.
+    auto us2 = gem2->create_flow(us);
+    ASSERT_TRUE(us2) << us2.error().describe();
+    EXPECT_EQ(us2->id(), f_us->id());
+    ds.action = pai::VlanAction::Pop;
+    ds.action_vid.reset();
+    auto ds2 = gem2->create_flow(ds);
+    ASSERT_TRUE(ds2) << ds2.error().describe();
+    EXPECT_NE(ds2->id(), f_ds->id());
+    EXPECT_EQ(ctx_->type_of(f_ds->id()), pai::ObjectType::Null);
+
+    auto removed = ctx_->end_reconcile();
+    ASSERT_TRUE(removed);
+    EXPECT_EQ(*removed, 1u) << "the flow that was not replayed";
+    EXPECT_EQ(ctx_->type_of(f_gone->id()), pai::ObjectType::Null);
+    EXPECT_EQ(ctx_->type_of(us2->id()), pai::ObjectType::Flow);
 }
 
 }  // namespace

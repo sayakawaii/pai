@@ -62,7 +62,7 @@ pai_object_type_t object_type_query(pai_drv_ctx_t* ctx, pai_object_id_t oid) { r
 
 pai_status_t query_object_support(pai_drv_ctx_t*, pai_object_type_t type, bool* supported) {
     if (!supported) return PAI_STATUS_INVALID_PARAMETER;
-    *supported = type > PAI_OBJECT_TYPE_NULL && type < PAI_OBJECT_TYPE_MAX && type != PAI_OBJECT_TYPE_FLOW;
+    *supported = type > PAI_OBJECT_TYPE_NULL && type < PAI_OBJECT_TYPE_MAX;
     return PAI_STATUS_SUCCESS;
 }
 

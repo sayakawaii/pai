@@ -106,6 +106,34 @@ struct GemObj {
     std::uint16_t gem_id = 0;
     pai_gem_direction_t direction = PAI_GEM_DIRECTION_BIDIRECTIONAL;
     bool encrypted = false;
+    std::uint64_t sai_bridge_port = 0;
+    std::vector<pai_object_id_t> flows;
+};
+
+struct FlowObj {
+    pai_object_id_t oid = 0;
+    pai_object_id_t gem = 0;
+    pai_flow_direction_t direction = PAI_FLOW_DIRECTION_UPSTREAM;
+    std::uint16_t outer_vid = PAI_VLAN_ANY;
+    std::uint16_t inner_vid = PAI_VLAN_ANY;
+    std::uint8_t outer_pcp = PAI_PCP_ANY;
+    std::uint16_t ethertype = 0;
+    pai_flow_vlan_action_t action = PAI_FLOW_VLAN_ACTION_NONE;
+    std::uint16_t action_vid = PAI_VLAN_ANY;
+    std::uint8_t action_pcp = PAI_PCP_ANY;
+    std::uint32_t priority = 0;
+    bool admin = true;
+
+    // Everything except the parent and admin state.
+    bool same_rule(const FlowObj& o) const {
+        return direction == o.direction && outer_vid == o.outer_vid && inner_vid == o.inner_vid &&
+               outer_pcp == o.outer_pcp && ethertype == o.ethertype && action == o.action &&
+               action_vid == o.action_vid && action_pcp == o.action_pcp && priority == o.priority;
+    }
+    bool same_classifier(const FlowObj& o) const {
+        return direction == o.direction && outer_vid == o.outer_vid && inner_vid == o.inner_vid &&
+               outer_pcp == o.outer_pcp && ethertype == o.ethertype && priority == o.priority;
+    }
 };
 
 struct ProfileObj {
@@ -223,6 +251,16 @@ private:
     std::uint32_t eqd_for(const OnuObj& onu) const;
     void update_oper(PonObj& pon);
 
+    // Flows (flow.cpp).
+    pai_status_t parse_flow(std::uint32_t count, const pai_attribute_t* attrs, FlowObj& f) const;
+    pai_status_t create_flow(GemObj& gem, std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
+    // An existing flow with the same classifier in f's scope (ONU upstream, PON downstream).
+    const FlowObj* flow_conflict(const GemObj& gem, const FlowObj& f) const;
+    pai_status_t remove_flow(pai_object_id_t oid);
+    pai_status_t set_flow(FlowObj& f, const pai_attribute_t& a);
+    pai_status_t get_flow(const FlowObj& f, pai_attribute_t& a) const;
+    pai_status_t set_bridge_port(GemObj& g, std::uint64_t port);
+
     void worker();
     bool foreign_key(const std::string& key) const;
     void handle(const Message& m, Clock::time_point now);
@@ -276,6 +314,8 @@ private:
     std::unordered_map<pai_object_id_t, ProfileObj> profiles_;
     std::unordered_map<pai_object_id_t, TrxObj> trxs_;
     std::unordered_map<pai_object_id_t, GroupObj> groups_;
+    std::unordered_map<pai_object_id_t, FlowObj> flows_;
+    std::map<std::uint64_t, pai_object_id_t> bridge_ports_;  // SAI bridge port -> GEM port
 
     bool warm_boot_ = false;
     bool reconciling_ = false;

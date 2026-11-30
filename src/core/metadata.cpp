@@ -70,6 +70,7 @@ constexpr AttrMeta kAttrs[] = {
     {ObjectType::GemPort, PAI_GEM_PORT_ATTR_GEM_ID, "gem_id", U16, MC | CO},
     {ObjectType::GemPort, PAI_GEM_PORT_ATTR_DIRECTION, "direction", U32, CO},
     {ObjectType::GemPort, PAI_GEM_PORT_ATTR_ENCRYPTED, "encrypted", Bool, CS},
+    {ObjectType::GemPort, PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT, "sai_bridge_port", U64, CS},
 
     {ObjectType::DbaProfile, PAI_DBA_PROFILE_ATTR_FIXED_BPS, "fixed_bps", U64, CS},
     {ObjectType::DbaProfile, PAI_DBA_PROFILE_ATTR_ASSURED_BPS, "assured_bps", U64, CS},
@@ -82,7 +83,17 @@ constexpr AttrMeta kAttrs[] = {
     {ObjectType::Transceiver, PAI_TRANSCEIVER_ATTR_TX_BIAS, "tx_bias", U32, RO},
     {ObjectType::Transceiver, PAI_TRANSCEIVER_ATTR_TX_POWER, "tx_power", S32, RO},
 
-    {ObjectType::Flow, PAI_FLOW_ATTR_GEM_PORT, "gem_port", Oid, MC | CO},
+    {ObjectType::Flow, PAI_FLOW_ATTR_GEM_PORT, "gem_port", Oid, RO},
+    {ObjectType::Flow, PAI_FLOW_ATTR_DIRECTION, "direction", U32, MC | CO},
+    {ObjectType::Flow, PAI_FLOW_ATTR_MATCH_OUTER_VID, "match_outer_vid", U16, CO},
+    {ObjectType::Flow, PAI_FLOW_ATTR_MATCH_INNER_VID, "match_inner_vid", U16, CO},
+    {ObjectType::Flow, PAI_FLOW_ATTR_MATCH_OUTER_PCP, "match_outer_pcp", U8, CO},
+    {ObjectType::Flow, PAI_FLOW_ATTR_MATCH_ETHERTYPE, "match_ethertype", U16, CO},
+    {ObjectType::Flow, PAI_FLOW_ATTR_VLAN_ACTION, "vlan_action", U32, CO},
+    {ObjectType::Flow, PAI_FLOW_ATTR_ACTION_VID, "action_vid", U16, CO},
+    {ObjectType::Flow, PAI_FLOW_ATTR_ACTION_PCP, "action_pcp", U8, CO},
+    {ObjectType::Flow, PAI_FLOW_ATTR_PRIORITY, "priority", U32, CO},
+    {ObjectType::Flow, PAI_FLOW_ATTR_ADMIN_STATE, "admin_state", Bool, CS},
 
     {ObjectType::ProtectionGroup, PAI_PROTECTION_GROUP_ATTR_WORKING_PORT, "working_port", Oid, MC | CO},
     {ObjectType::ProtectionGroup, PAI_PROTECTION_GROUP_ATTR_PROTECT_PORT, "protect_port", Oid, MC | CO},

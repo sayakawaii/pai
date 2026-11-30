@@ -200,6 +200,7 @@ Expected<GemPort> Tcont::create_gem_port(const GemPortSpec& s) {
     AttrList a{{PAI_GEM_PORT_ATTR_GEM_ID, s.gem_id},
                {PAI_GEM_PORT_ATTR_DIRECTION, static_cast<std::uint32_t>(s.direction)},
                {PAI_GEM_PORT_ATTR_ENCRYPTED, s.encrypted}};
+    if (s.sai_bridge_port) a.emplace_back(PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT, *s.sai_bridge_port);
     a.insert(a.end(), s.extra.begin(), s.extra.end());
     auto id = ctx_->create(ObjectType::GemPort, id_, a);
     if (!id) return std::unexpected(id.error());
@@ -211,6 +212,36 @@ Expected<TcontState> Tcont::state() const {
     if (!v) return std::unexpected(v.error());
     return static_cast<TcontState>(*v);
 }
+
+// --- GemPort / Flow -------------------------------------------------------
+
+Expected<Flow> GemPort::create_flow(const FlowSpec& s) {
+    AttrList a{{PAI_FLOW_ATTR_DIRECTION, static_cast<std::uint32_t>(s.direction)}};
+    if (s.match_outer_vid) a.emplace_back(PAI_FLOW_ATTR_MATCH_OUTER_VID, *s.match_outer_vid);
+    if (s.match_inner_vid) a.emplace_back(PAI_FLOW_ATTR_MATCH_INNER_VID, *s.match_inner_vid);
+    if (s.match_outer_pcp) a.emplace_back(PAI_FLOW_ATTR_MATCH_OUTER_PCP, *s.match_outer_pcp);
+    if (s.match_ethertype) a.emplace_back(PAI_FLOW_ATTR_MATCH_ETHERTYPE, *s.match_ethertype);
+    if (s.action != VlanAction::None)
+        a.emplace_back(PAI_FLOW_ATTR_VLAN_ACTION, static_cast<std::uint32_t>(s.action));
+    if (s.action_vid) a.emplace_back(PAI_FLOW_ATTR_ACTION_VID, *s.action_vid);
+    if (s.action_pcp) a.emplace_back(PAI_FLOW_ATTR_ACTION_PCP, *s.action_pcp);
+    if (s.priority) a.emplace_back(PAI_FLOW_ATTR_PRIORITY, s.priority);
+    if (s.admin_up) a.emplace_back(PAI_FLOW_ATTR_ADMIN_STATE, *s.admin_up);
+    a.insert(a.end(), s.extra.begin(), s.extra.end());
+    auto id = ctx_->create(ObjectType::Flow, id_, a);
+    if (!id) return std::unexpected(id.error());
+    return Flow(ctx_, *id);
+}
+
+Expected<void> GemPort::set_sai_bridge_port(std::uint64_t sai_oid) {
+    return set(PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT, sai_oid);
+}
+
+Expected<std::uint64_t> GemPort::sai_bridge_port() const {
+    return get_as<std::uint64_t>(PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT);
+}
+
+Expected<void> Flow::set_admin_state(bool up) { return set(PAI_FLOW_ATTR_ADMIN_STATE, up); }
 
 // --- OmciChannel ----------------------------------------------------------
 
