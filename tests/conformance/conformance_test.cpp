@@ -228,7 +228,7 @@ protected:
     pai_fixture_host_t host_{};
 };
 
-// Tiers (see report.cpp): Core, Alarms, Flows, Protection, WarmRestart.
+// Tiers (see report.cpp): Core, Alarms, Flows, Protection, Twdm, WarmRestart.
 using Core = Conformance;
 
 // Spec clauses (docs/spec.md) a test checks; carried into the report.
@@ -522,14 +522,18 @@ TEST_F(Alarms, SignalDegradeAndFailFollowBitErrorRate) {
     auto onu = run(activate_one(p, 15));
     ASSERT_TRUE(onu);
     auto sub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuAlarmChanged), .object = onu->id()});
+    // A 10^-9 window is 10^10 bits: about 8 s on a 1.25 Gbit/s G-PON
+    // upstream, and clearing can take two windows.
+    constexpr auto kSdTime = 30s;
     stimulate(PAI_FIXTURE_ONU_SIGNAL_DEGRADE, p, &*onu);
-    EXPECT_TRUE(run(expect_alarms(sub, {{pai::OnuAlarm::SignalDegrade, true}})));
+    EXPECT_TRUE(run(expect_alarms(sub, {{pai::OnuAlarm::SignalDegrade, true}}, kSdTime)));
     if (auto fec = onu->stats(std::vector<pai::StatId>{PAI_ONU_STAT_FEC_CORRECTED_CODEWORDS}); fec)
         EXPECT_GT((*fec)[0], 0u);
     stimulate(PAI_FIXTURE_ONU_SIGNAL_FAIL, p, &*onu);
     EXPECT_TRUE(run(expect_alarms(sub, {{pai::OnuAlarm::SignalFail, true}})));
     stimulate(PAI_FIXTURE_ONU_SIGNAL_RESTORE, p, &*onu);
-    EXPECT_TRUE(run(expect_alarms(sub, {{pai::OnuAlarm::SignalFail, false}, {pai::OnuAlarm::SignalDegrade, false}})));
+    EXPECT_TRUE(run(expect_alarms(sub, {{pai::OnuAlarm::SignalFail, false}, {pai::OnuAlarm::SignalDegrade, false}},
+                                  kSdTime)));
     EXPECT_EQ(*onu->state(), pai::OnuState::O5);
 }
 
@@ -703,6 +707,157 @@ TEST_F(Protection, OperatorCommands) {
     EXPECT_EQ(*g->active_port(), w.id());
     EXPECT_FALSE(g->remove()) << "a group with ONUs cannot be removed";
     EXPECT_FALSE(w.remove()) << "a grouped port cannot be removed";
+}
+
+// NG-PON2 TWDM: channel terminations on PON ports 0 and 1 share one ODN.
+class Twdm : public Conformance {
+protected:
+    void SetUp() override {
+        Conformance::SetUp();
+        if (!ctx_->supports(pai::ObjectType::ChannelGroup)) GTEST_SKIP() << "no channel group support";
+    }
+
+    pai::Expected<pai::PonPort> ct(const pai::ChannelGroup& g, std::uint32_t index, std::uint32_t channel,
+                                   pai::Tech t = pai::Tech::NgPon2) {
+        return ctx_->create_pon_port({.index = index,
+                                      .tech = t,
+                                      .admin_up = true,
+                                      .keepalive_ms = 200,
+                                      .los_threshold = 2,
+                                      .channel_group = g.id(),
+                                      .channel_id = channel});
+    }
+
+    // Waits for the ONU_TUNED notification of `onu`.
+    pai::Task<std::optional<pai::Event>> tuned(pai::Subscription& sub, pai::ObjectId onu) {
+        const auto deadline = pai::Clock::now() + 10s;
+        while (pai::Clock::now() < deadline) {
+            auto ev = co_await sub.next(deadline - pai::Clock::now());
+            if (!ev) break;
+            if (ev->kind == pai::EventKind::OnuTuned && ev->object == onu) co_return *ev;
+        }
+        co_return std::nullopt;
+    }
+};
+
+TEST_F(Twdm, ValidatesChannelGroups) {
+    CLAUSES("S-5.5 S-8.22");
+    auto g = ctx_->create_channel_group();
+    ASSERT_TRUE(g) << g.error().describe();
+    auto ct0 = ct(*g, 0, 0);
+    ASSERT_TRUE(ct0) << ct0.error().describe();
+    EXPECT_EQ(ct(*g, 1, 0).error().status, pai::Status::ItemAlreadyExists) << "channel IDs are unique in a group";
+    EXPECT_EQ(ct(*g, 1, 16).error().status, pai::Status::InvalidAttrValue);
+    EXPECT_EQ(ct(*g, 1, 1, pai::Tech::XgsPon).error().status, pai::Status::InvalidAttrValue)
+        << "channel groups are NG-PON2";
+    auto no_channel = ctx_->create_pon_port({.index = 1, .tech = pai::Tech::NgPon2, .channel_group = g->id()});
+    ASSERT_FALSE(no_channel);
+    EXPECT_EQ(no_channel.error().status, pai::Status::MandatoryAttrMissing);
+    auto ct1 = ct(*g, 1, 1);
+    ASSERT_TRUE(ct1);
+    EXPECT_EQ(*g->get_as<std::uint32_t>(PAI_CHANNEL_GROUP_ATTR_PORT_COUNT), 2u);
+    EXPECT_EQ(*ct1->get_as<pai::ObjectId>(PAI_PON_PORT_ATTR_CHANNEL_GROUP), g->id());
+
+    const auto sn1 = *pai::SerialNumber::parse("TEST00000011");
+    const auto sn2 = *pai::SerialNumber::parse("TEST00000012");
+    EXPECT_FALSE(ct0->create_onu({.serial = sn1, .onu_id = 1})) << "ONUs of a channel termination belong to the group";
+    auto onu = g->create_onu({.serial = sn1, .onu_id = 1});
+    ASSERT_TRUE(onu) << onu.error().describe();
+    EXPECT_EQ(*onu->get_as<pai::ObjectId>(PAI_ONU_ATTR_PON_PORT), g->id());
+    EXPECT_EQ(g->create_onu({.serial = sn2, .onu_id = 1}).error().status, pai::Status::ItemAlreadyExists);
+    ASSERT_TRUE(onu->create_tcont({.alloc_id = 1030, .dba_profile = profile_.id()}));
+    auto onu2 = g->create_onu({.serial = sn2, .onu_id = 2});
+    ASSERT_TRUE(onu2);
+    EXPECT_EQ(onu2->create_tcont({.alloc_id = 1030}).error().status, pai::Status::ItemAlreadyExists);
+    EXPECT_EQ(*g->get_as<std::uint32_t>(PAI_CHANNEL_GROUP_ATTR_ONU_COUNT), 2u);
+
+    auto other = ctx_->create_pon_port({.index = 3, .tech = pai::Tech::NgPon2});
+    ASSERT_TRUE(other);
+    EXPECT_FALSE(onu->set(PAI_ONU_ATTR_CHANNEL_TERMINATION, other->id())) << "not a member of the ONU's group";
+    EXPECT_TRUE(onu->set(PAI_ONU_ATTR_CHANNEL_TERMINATION, ct1->id()));
+    EXPECT_EQ(g->create_onu({.serial = *pai::SerialNumber::parse("TEST00000013"), .onu_id = 3,
+                             .channel_termination = other->id()})
+                  .error()
+                  .status,
+              pai::Status::InvalidAttrValue);
+    EXPECT_EQ(ctx_->create_protection_group({.working = ct1->id(), .protect = other->id()}).error().status,
+              pai::Status::ObjectInUse);
+    EXPECT_FALSE(g->remove()) << "a group with members cannot be removed";
+    EXPECT_FALSE(ct0->remove()) << "the first member addresses the ODN";
+}
+
+TEST_F(Twdm, TunesOnuBetweenChannelTerminations) {
+    CLAUSES("S-8.22 S-8.23 S-9.3");
+    auto g = ctx_->create_channel_group();
+    ASSERT_TRUE(g);
+    auto ct0 = ct(*g, 0, 0);
+    auto ct1 = ct(*g, 1, 1);
+    ASSERT_TRUE(ct0 && ct1);
+
+    auto disc = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuDiscovered)});
+    auto sns = run(discover(disc, 2));
+    ASSERT_EQ(sns.size(), 2u);
+    auto onu = g->create_onu({.serial = sns[0], .onu_id = 1});
+    ASSERT_TRUE(onu);
+    ASSERT_TRUE(run(onu->activate(10s)));
+    EXPECT_EQ(*onu->active_channel_termination(), ct0->id()) << "found on the lowest channel ID";
+    auto tsub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::TcontStateChanged)});
+    auto tc = onu->create_tcont({.alloc_id = 1030, .dba_profile = profile_.id()});
+    ASSERT_TRUE(tc);
+    ASSERT_TRUE(tc->create_gem_port({.gem_id = 1030}));
+    ASSERT_TRUE(run(expect_event(tsub, [](const pai::Event&) { return true; })));
+
+    auto sub = ctx_->subscribe({.kinds = pai::EventFilter::mask({pai::EventKind::OnuTuned,
+                                                                 pai::EventKind::OnuStateChanged,
+                                                                 pai::EventKind::OnuAlarmChanged}),
+                                .object = onu->id()});
+    auto r = run(onu->tune(ct1->id(), 10s));
+    ASSERT_TRUE(r) << r.error().describe();
+    EXPECT_EQ(*onu->active_channel_termination(), ct1->id());
+    EXPECT_EQ(*onu->state(), pai::OnuState::O5);
+    EXPECT_EQ(*onu->onu_id(), 1);
+    EXPECT_EQ(*tc->state(), pai::TcontState::Assigned);
+    EXPECT_EQ(*ct1->get_as<std::uint32_t>(PAI_PON_PORT_ATTR_ONU_COUNT), 1u);
+    EXPECT_EQ(*ct0->get_as<std::uint32_t>(PAI_PON_PORT_ATTR_ONU_COUNT), 0u);
+    std::vector<pai::OnuState> states;
+    std::optional<pai::Event> ev;
+    while ((ev = sub.try_next())) {
+        if (auto* s = ev->as<pai::OnuStateChanged>()) states.push_back(s->to);
+        if (auto* t = ev->as<pai::OnuTuned>()) {
+            EXPECT_TRUE(t->success);
+            EXPECT_EQ(t->from, ct0->id());
+            EXPECT_EQ(ev->pon, ct1->id());
+        }
+        EXPECT_FALSE(ev->as<pai::OnuAlarmChanged>()) << "tuning raised an alarm";
+    }
+    EXPECT_EQ(states, (std::vector{pai::OnuState::O8, pai::OnuState::O9, pai::OnuState::O5}));
+
+    // Operational on the new channel: keepalive answered past the LOS threshold.
+    EXPECT_FALSE(run(expect_event(sub, [](const pai::Event& e) { return e.kind == pai::EventKind::OnuAlarmChanged; },
+                                  1s)));
+    ASSERT_TRUE(run(onu->tune(ct0->id(), 10s)));
+    EXPECT_EQ(*onu->active_channel_termination(), ct0->id());
+
+    // A preferred channel at creation: the ONU is tuned there once operational.
+    auto onu2 = g->create_onu({.serial = sns[1], .onu_id = 2, .channel_termination = ct1->id()});
+    ASSERT_TRUE(onu2);
+    auto sub2 = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuTuned), .object = onu2->id()});
+    ASSERT_TRUE(run(onu2->activate(10s)));
+    auto t2 = run(tuned(sub2, onu2->id()));
+    ASSERT_TRUE(t2);
+    EXPECT_TRUE(t2->as<pai::OnuTuned>()->success);
+    EXPECT_EQ(*onu2->active_channel_termination(), ct1->id());
+
+    // Shutting a channel: its ONUs come back on another one.
+    auto back = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuStateChanged), .object = onu2->id()});
+    ASSERT_TRUE(ct1->set(PAI_PON_PORT_ATTR_ADMIN_STATE, false));
+    EXPECT_TRUE(run(expect_event(back, [](const pai::Event& e) {
+        return e.as<pai::OnuStateChanged>()->to == pai::OnuState::O5;
+    })));
+    EXPECT_EQ(*onu2->active_channel_termination(), ct0->id());
+    auto down = run(onu->tune(ct1->id(), 2s));
+    ASSERT_FALSE(down);
+    EXPECT_EQ(down.error().status, pai::Status::Failure) << "the target channel is down";
 }
 
 // One context per chip; several chips driven from one RunLoop thread.
@@ -1003,6 +1158,56 @@ TEST_F(WarmRestart, KeepsOnusOperationalAndObjectIds) {
     // Keepalive keeps running across the restart without any state change.
     EXPECT_FALSE(run(expect_event(sub, [](const pai::Event&) { return true; }, 1s)));
     EXPECT_EQ(*kept2->state(), pai::OnuState::O5);
+}
+
+TEST_F(WarmRestart, ReconcilesChannelGroups) {
+    CLAUSES("S-3.9 S-8.22");
+    if (!ctx_->supports(pai::ObjectType::ChannelGroup)) GTEST_SKIP() << "no channel group support";
+    auto make = [&](const pai::ChannelGroup& g, std::uint32_t index) {
+        return ctx_->create_pon_port({.index = index,
+                                      .tech = pai::Tech::NgPon2,
+                                      .admin_up = true,
+                                      .keepalive_ms = 200,
+                                      .los_threshold = 2,
+                                      .channel_group = g.id(),
+                                      .channel_id = index});
+    };
+    auto g = ctx_->create_channel_group();
+    ASSERT_TRUE(g);
+    auto ct0 = make(*g, 0);
+    auto ct1 = make(*g, 1);
+    ASSERT_TRUE(ct0 && ct1);
+    auto disc = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuDiscovered)});
+    auto sns = run(discover(disc, 1));
+    ASSERT_EQ(sns.size(), 1u);
+    auto onu = g->create_onu({.serial = sns[0], .onu_id = 1, .channel_termination = ct1->id()});
+    ASSERT_TRUE(onu);
+    auto tsub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuTuned)});
+    ASSERT_TRUE(run(onu->activate(10s)));
+    ASSERT_TRUE(run(expect_event(tsub, [](const pai::Event& e) { return e.as<pai::OnuTuned>()->success; })));
+
+    ASSERT_TRUE(ctx_->shutdown_warm());
+    auto next = open(true);
+    ASSERT_TRUE(next);
+    ctx_ = std::move(next);
+    ASSERT_TRUE(ctx_->reconciling());
+    auto g2 = ctx_->create_channel_group();
+    ASSERT_TRUE(g2);
+    EXPECT_EQ(g2->id(), g->id());
+    auto ct0b = make(*g2, 0);
+    auto ct1b = make(*g2, 1);
+    ASSERT_TRUE(ct0b && ct1b);
+    EXPECT_EQ(ct0b->id(), ct0->id());
+    EXPECT_EQ(ct1b->id(), ct1->id());
+    auto onu2 = g2->create_onu({.serial = sns[0], .onu_id = 1, .channel_termination = ct1->id()});
+    ASSERT_TRUE(onu2) << onu2.error().describe();
+    EXPECT_EQ(onu2->id(), onu->id());
+    EXPECT_EQ(*onu2->state(), pai::OnuState::O5);
+    EXPECT_EQ(*onu2->active_channel_termination(), ct1->id());
+    auto removed = ctx_->end_reconcile();
+    ASSERT_TRUE(removed);
+    EXPECT_EQ(*removed, 0u);
+    EXPECT_TRUE(run(onu2->tune(ct0->id(), 10s)));
 }
 
 TEST_F(WarmRestart, ReconcilesFlowsAndBridgePorts) {

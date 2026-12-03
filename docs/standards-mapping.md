@@ -48,6 +48,15 @@ of the standard recognizes the objects.
 | `command`, `revertive`, `wtr_sec`, `hold_off_ms`, request priority | G.808.1 linear protection (lockout of protection, forced switch, manual switch, wait-to-restore, hold-off) | Signal degrade is not modelled. |
 | Signal fail | Loss of all upstream bursts on the active port | Suppresses per-ONU LOBi while the hold-off timer runs. |
 
+## NG-PON2
+
+| PAI | Standard | Notes |
+| --- | --- | --- |
+| ChannelGroup | G.989.1 TWDM channel group: the channel terminations sharing one ODN | |
+| PON port `channel_id` | G.989.3 TWDM channel (Channel_Profile PON-ID / channel index) | 0..15; wavelength plans stay in the driver. |
+| `channel_termination`, `Onu::tune` | G.989.3 Tuning_Control (Request, Complete_d) and states O8 / O9 | ONU-ID, Alloc-IDs and GEM ports are kept. |
+| `ONU_TUNED` success = false | G.989.3 tuning rollback | |
+
 ## Management channel
 
 | PAI | Standard | Notes |

@@ -46,6 +46,12 @@ if(PAI_BUILD_VPAI)
   gtest_discover_tests(pai_conformance PROPERTIES LABELS conformance TIMEOUT 120
     ENVIRONMENT "PAI_DRIVER_PATH=$<TARGET_FILE_DIR:pai_drv_vpai>")
   install(TARGETS pai_conformance RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  # The discovered tests run on XGS-PON; the core tier again per technology.
+  foreach(tech gpon xgpon ngpon2 50gpon)
+    add_test(NAME conformance_core_${tech} COMMAND pai_conformance --gtest_filter=Core.*)
+    set_tests_properties(conformance_core_${tech} PROPERTIES LABELS conformance TIMEOUT 120
+      ENVIRONMENT "PAI_DRIVER_PATH=$<TARGET_FILE_DIR:pai_drv_vpai>;PAI_CONFORMANCE_TECH=${tech}")
+  endforeach()
 endif()
 
 if(PAI_BUILD_TOOLS AND PAI_BUILD_VPAI)

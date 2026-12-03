@@ -37,11 +37,12 @@ const std::map<std::string, Tier>& tiers() {
         {"Flows", {"flow", "PAI_OBJECT_TYPE_FLOW"}},
         {"Protection", {"protection", "PAI_OBJECT_TYPE_PROTECTION_GROUP, fixture: feeder cut"}},
         {"WarmRestart", {"warm-restart", "shutdown_warm, reconcile_end"}},
+        {"Twdm", {"twdm", "PAI_OBJECT_TYPE_CHANNEL_GROUP, NG-PON2 tuning"}},
     };
     return t;
 }
 
-const char* order[] = {"core", "alarms", "flow", "protection", "warm-restart"};
+const char* order[] = {"core", "alarms", "flow", "protection", "twdm", "warm-restart"};
 
 class Report : public ::testing::EmptyTestEventListener {
     void OnTestProgramEnd(const ::testing::UnitTest& unit) override {

@@ -14,6 +14,7 @@ add_library(pai_drv_vpai SHARED
   phy.cpp
   flow.cpp
   protection.cpp
+  twdm.cpp
   warm.cpp)
 set_target_properties(pai_drv_vpai PROPERTIES
   CXX_STANDARD 17

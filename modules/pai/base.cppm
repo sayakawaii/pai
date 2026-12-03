@@ -104,6 +104,7 @@ enum class ObjectType : std::uint32_t {
     Transceiver = PAI_OBJECT_TYPE_TRANSCEIVER,
     Flow = PAI_OBJECT_TYPE_FLOW,
     ProtectionGroup = PAI_OBJECT_TYPE_PROTECTION_GROUP,
+    ChannelGroup = PAI_OBJECT_TYPE_CHANNEL_GROUP,
 };
 
 enum class Tech : std::uint32_t {

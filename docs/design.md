@@ -334,6 +334,38 @@ Because the simulated ONUs have a single PON index, vpai addresses the ODN by
 the working port's index whichever port is active; the protect port's own
 index carries no traffic.
 
+## NG-PON2 channel groups (API 0.3)
+
+NG-PON2 stacks up to eight TWDM channel pairs on one ODN (G.989.1); each
+channel termination is a PON port, and a tunable ONU works on one of them at
+a time. A `ChannelGroup` collects the channel terminations of one ODN:
+
+- PON ports join at creation (`PonPortSpec::channel_group`, `channel_id`).
+  ONUs are created under the group (`ChannelGroup::create_onu`), so ONU-IDs,
+  Alloc-IDs and GEM port IDs are allocated per group and survive a move.
+- An ONU nobody has provisioned is found on the admin-up member with the
+  lowest channel ID, and is activated there.
+- `Onu::tune(ct)` sets `channel_termination`. The source port sends
+  Tuning_Control (Request) with the target channel; once the ONU
+  acknowledges, it is in O8 then O9 and the target ranges it with
+  Ranging_Time, re-assigns its Alloc-IDs and sends Tuning_Control
+  (Complete_d). `OnuTuned{from, success}` reports the outcome on the ONU. If
+  the target never ranges the ONU, the source re-ranges it (rollback,
+  `success = false`). An ONU created with `channel_termination` is tuned there
+  as soon as it reaches O5, which is how an operator spreads ONUs over the
+  channels.
+- When a channel termination goes down its ONUs are lost (LOS) and, when
+  they announce themselves again, are activated on the default member.
+- A port can be in a channel group or a protection group, not both.
+
+Wavelength assignment, channel profiles and inter-channel-termination
+protocol (ICTP) are inside the driver: PAI exposes channels, not
+wavelengths. As with protection, vpai's simulated ONUs have one PON index,
+so every member sends and receives on the first member's index (the group's
+wire) and which channel an ONU is on is the member holding its record; only
+the default member sends the Burst_Profile beacon, so unprovisioned ONUs
+are discovered once.
+
 ## Multiple OLT chips
 
 One `Context` per chip instance. The driver configuration selects the
@@ -408,6 +440,6 @@ The full object correspondence and a worked example are in
 | Level | What | Where |
 | --- | --- | --- |
 | Unit | serial numbers, metadata tables, run loop, core validation against a mock driver, C99 header compile, vpai G.988 OMCI codec, vpai upstream FEC model and SD / SF detector | `tests/unit` |
-| Conformance | tiered (core, alarms, flow, protection, warm-restart): activation, provisioning, ID ranges, dependencies, OMCI passthrough, authentication, admin down, LOS, dying gasp, feeder cut, PHY counters, SD / SF, rogue ONU, deactivation failure, Type-B switchover and commands, flow rules and conflicts, warm restart (including flows); runs against any driver, with physical stimuli from a test fixture ([conformance](conformance.md)) | `tests/conformance` |
+| Conformance | tiered (core, alarms, flow, protection, twdm, warm-restart): activation, provisioning, ID ranges, dependencies, OMCI passthrough, authentication, admin down, LOS, dying gasp, feeder cut, PHY counters, SD / SF, rogue ONU, deactivation failure, Type-B switchover and commands, NG-PON2 channel groups and tuning, flow rules and conflicts, warm restart (including flows); runs against any driver, with physical stimuli from a test fixture ([conformance](conformance.md)) | `tests/conformance` |
 | Tool | `paictl bringup` over vpai's loopback transport with 64 ONUs and G.988 binary OMCI; Type-B switchover and revert plus a warm restart of 32 provisioned ONUs; two OLTs on one run loop | `tests/CMakeLists.txt` |
 | End-to-end | `paictl bringup` over Kafka against gopon's ont-simulator with 1024 ONUs and G.988 binary OMCI (`OMCI_FORMAT=json` for the envelope), plus LOS, dying gasp, deactivation failure, a Type-B switchover of 64 ONUs and a warm restart under the live PON; `OLTS=2` repeats all of it on two OLTs at once | `tests/e2e/run.sh` |

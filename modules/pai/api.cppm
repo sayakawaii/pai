@@ -46,6 +46,7 @@ enum class EventKind : std::uint32_t {
     PonStateChanged = PAI_NOTIFICATION_PON_STATE_CHANGE,
     TcontStateChanged = PAI_NOTIFICATION_TCONT_STATE_CHANGE,
     ProtectionSwitched = PAI_NOTIFICATION_PROTECTION_SWITCH,
+    OnuTuned = PAI_NOTIFICATION_ONU_TUNED,
 };
 
 enum class ProtectionCommand : std::uint32_t {
@@ -95,6 +96,11 @@ struct ProtectionSwitched {
     ObjectId from;
     SwitchReason reason = SwitchReason::SignalFail;
 };
+// Event::pon is the channel termination the ONU is on afterwards (API 0.3).
+struct OnuTuned {
+    ObjectId from;
+    bool success = false;
+};
 
 struct Event {
     EventKind kind;
@@ -102,7 +108,7 @@ struct Event {
     ObjectId object;
     Clock::time_point at;
     std::variant<OnuDiscovered, OnuStateChanged, OnuActivationFailed, OnuAlarmChanged,
-                 OmciReceived, KeyRotated, PonStateChanged, TcontStateChanged, ProtectionSwitched>
+                 OmciReceived, KeyRotated, PonStateChanged, TcontStateChanged, ProtectionSwitched, OnuTuned>
         data;
 
     template <class T>
@@ -228,6 +234,9 @@ struct PonPortSpec {
     std::optional<std::uint32_t> keepalive_ms;
     std::optional<std::uint32_t> los_threshold;
     std::optional<std::uint32_t> key_rotate_sec;
+    // NG-PON2 channel termination in a channel group (API 0.3).
+    ObjectId channel_group{};
+    std::optional<std::uint32_t> channel_id;
     AttrList extra;
 };
 
@@ -238,6 +247,8 @@ struct OnuSpec {
     // Unset: down on a cold create, unchanged when replaying after a warm
     // boot. Onu::activate() brings it up either way.
     std::optional<bool> admin_up;
+    // Under a channel group: the channel termination to tune to (API 0.3).
+    ObjectId channel_termination{};
     AttrList extra;
 };
 
@@ -396,6 +407,11 @@ public:
 
     Expected<Tcont> create_tcont(const TcontSpec& spec);
     OmciChannel open_omci(std::size_t queue_depth = 256);
+
+    // NG-PON2 (API 0.3): moves an ONU of a channel group to another channel
+    // termination of the group and waits for the outcome.
+    Task<Expected<void>> tune(ObjectId channel_termination, Clock::duration timeout = std::chrono::seconds(30));
+    Expected<ObjectId> active_channel_termination() const;
 };
 
 class PonPort : public ObjectHandle {
@@ -424,6 +440,16 @@ public:
     Expected<ObjectId> active_port() const;
     Expected<void> command(ProtectionCommand cmd);
     Expected<std::uint32_t> switch_count() const;
+};
+
+// NG-PON2 TWDM channel terminations on one ODN (API 0.3). ONUs created here
+// can be tuned between the member PON ports.
+class ChannelGroup : public ObjectHandle {
+public:
+    ChannelGroup() = default;
+    ChannelGroup(Context* c, ObjectId id) : ObjectHandle(c, ObjectType::ChannelGroup, id) {}
+
+    Expected<Onu> create_onu(const OnuSpec& spec);
 };
 
 // ---------------------------------------------------------------------------
@@ -466,6 +492,7 @@ public:
     Expected<PonPort> create_pon_port(const PonPortSpec& spec);
     Expected<DbaProfile> create_dba_profile(const DbaProfileSpec& spec);
     Expected<ProtectionGroup> create_protection_group(const ProtectionGroupSpec& spec);
+    Expected<ChannelGroup> create_channel_group(const AttrList& extra = {});
 
     Subscription subscribe(EventFilter filter = {}, std::size_t capacity = 8192);
 

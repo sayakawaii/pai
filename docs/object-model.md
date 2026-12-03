@@ -20,6 +20,9 @@ flowchart TB
   OLT --> PG[ProtectionGroup]
   PG -.working / protect.-> PON
   PG --> ONU
+  OLT --> CG[ChannelGroup]
+  CG -.members.-> PON
+  CG --> ONU
   PON --> ONU
   PON --> TRX[Transceiver]
   ONU --> TC["Tcont (Alloc-ID)"]
@@ -59,6 +62,8 @@ Parent: OLT. One per channel termination (per wavelength pair for NG-PON2).
 | min/max_onu_id, min/max_alloc_id, min/max_gem_id | u16 | RO | technology ranges |
 | sf_threshold | u32 | CS | 0.3: SF at upstream BER 10^-n, 3..8, default 5 |
 | sd_threshold | u32 | CS | 0.3: SD at upstream BER 10^-n, 4..10, default 9, above sf_threshold |
+| channel_group | oid | CO | 0.3: NG-PON2 channel group the port is a channel termination of |
+| channel_id | u32 | CO | 0.3: TWDM channel 0..15, unique in the group; required with channel_group |
 
 Stats: ds_ploam_tx, us_ploam_rx, sn_rx, omci_tx, omci_rx, dba_cycles; 0.3: us_bits,
 us_fec_codewords, us_fec_corrected_codewords, us_fec_uncorrectable_codewords,
@@ -72,7 +77,7 @@ allowed.
 
 | Attribute | Type | Flags | Notes |
 | --- | --- | --- | --- |
-| pon_port | oid | RO | |
+| pon_port | oid | RO | the parent: PON port, protection group or channel group |
 | serial_number | sn | MC, CO | unique per OLT |
 | onu_id | u16 | MC, CO | unique per PON; 0..253 GPON, 0..1020 XG(S)-PON / NG-PON2 |
 | password | chardata | CS | Registration ID when auth_mode = password |
@@ -82,6 +87,8 @@ allowed.
 | omcc_gem_id | u16 | RO | OMCC port, equals the ONU-ID in XG(S)-PON |
 | power_mw | u32 | RO | last Power_Consumption_Report |
 | last_fail | u32 | RO | last activation failure reason |
+| channel_termination | oid | CS | 0.3, channel group only: member port to tune the ONU to; 0 = none |
+| active_channel_termination | oid | RO | 0.3: the port the ONU is on |
 
 Stats: activations, los_events, omci_tx, omci_rx, ploam_rx, key_rotations; 0.3
 upstream PHY: us_bits, fec_codewords, fec_corrected_codewords,
@@ -148,6 +155,19 @@ Parent: OLT. A Type-B pair of PON ports; see design.md, "Type-B protection".
 
 ONUs created under a group report the group as their `pon_port`.
 
+## ChannelGroup (0.3)
+
+Parent: OLT. NG-PON2 TWDM channel terminations on one ODN; see design.md,
+"NG-PON2 channel groups". Member PON ports name the group at creation.
+
+| Attribute | Type | Flags | Notes |
+| --- | --- | --- | --- |
+| port_count | u32 | RO | member PON ports |
+| onu_count | u32 | RO | |
+
+ONUs are created under the group; ONU-IDs, Alloc-IDs and GEM port IDs are
+unique across it.
+
 ## Flow (0.2)
 
 Parent: GemPort. An IEEE 802.1Q classifier and outer-tag operation; see
@@ -183,10 +203,13 @@ and per PON port for downstream (`ITEM_ALREADY_EXISTS`).
 | PON_STATE_CHANGE | PON | oper status |
 | TCONT_STATE_CHANGE | T-CONT | pending / assigned |
 | PROTECTION_SWITCH (0.2) | ProtectionGroup | previously active port, reason (signal fail, WTR expired, command); `pon_port` is the new active port |
+| ONU_TUNED (0.3) | ONU | previous channel termination, success; `pon_port` is the port the ONU is on |
 
 ## Removal rules
 
 An object cannot be removed while it has children or is referenced:
-PonPort with ONUs or in a protection group, ProtectionGroup with ONUs, ONU
+PonPort with ONUs or in a protection group (or, while other members remain,
+the first member of a channel group), ProtectionGroup with ONUs,
+ChannelGroup with member ports, ONU
 with T-CONTs, T-CONT with GEM ports, GEM port with flows, DbaProfile used by
 a T-CONT. The driver returns `PAI_STATUS_OBJECT_IN_USE`.

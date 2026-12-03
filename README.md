@@ -14,7 +14,7 @@ key exchange; the application manages objects and reacts to events.
   (or an in-process loopback) for testing without hardware.
 
 Features since 0.1, all implemented in vpai and covered by the conformance
-suite and the Kafka end-to-end test:
+suite (the Kafka end-to-end test adds what the simulator models):
 
 - Warm restart: save the driver state, restart without touching the ONUs,
   replay the configuration and reconcile.
@@ -29,6 +29,8 @@ suite and the Kafka end-to-end test:
 - PHY performance monitoring (0.3): upstream FEC, BIP-8 and HEC counters per
   ONU and PON port, GEM port counters, SD / SF alarms against configurable
   BER thresholds, rogue ONU and deactivation failure detection.
+- NG-PON2 TWDM (0.3): channel groups of channel terminations on one ODN,
+  ONU tuning between them with rollback, IDs unique per group.
 
 ## Layout
 
@@ -155,7 +157,7 @@ PAI_CONFORMANCE_DRIVER=/path/libpai_drv_mychip.so PAI_CONFORMANCE_CONFIG="k=v,k=
   PAI_CONFORMANCE_REPORT=report.json pai-conformance
 ```
 
-It reports a verdict per tier (core, alarms, flow, protection,
+It reports a verdict per tier (core, alarms, flow, protection, twdm,
 warm-restart). Tests that need a physical stimulus (an ONU losing power, a
 feeder cut) go through a test fixture library you provide for your lab; see
 [conformance](docs/conformance.md).

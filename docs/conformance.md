@@ -13,7 +13,8 @@ when every test in that tier passes.
 | alarms | `Alarms` | LOS raised and cleared, dying gasp on power loss, re-activation on power return, LOS for every ONU on a feeder cut, SD / SF following the upstream bit error rate, rogue ONU, deactivation failure | a fixture |
 | flow | `Flows` | flow creation and read-back, rule validation, classifier conflicts per scope, GEM port dependencies, SAI bridge port binding | `PAI_OBJECT_TYPE_FLOW` |
 | protection | `Protection` | Type-B switchover on signal fail, revertive WTR, operator commands (forced switch, clear, lockout) | `PAI_OBJECT_TYPE_PROTECTION_GROUP`; a fixture for the signal-fail test |
-| warm-restart | `WarmRestart` | cold start without saved state, ONUs kept in O5 with the same IDs, reconciliation of T-CONTs, GEM ports, flows and bridge ports | `shutdown_warm`, `reconcile_end` |
+| twdm | `Twdm` | NG-PON2 channel group rules (channel IDs, ID uniqueness across the group, membership), tuning an ONU between channel terminations and back, tuning at creation, recovery on another channel when one goes down | `PAI_OBJECT_TYPE_CHANNEL_GROUP`; NG-PON2 ports 0 and 1 on one ODN |
+| warm-restart | `WarmRestart` | cold start without saved state, ONUs kept in O5 with the same IDs, reconciliation of T-CONTs, GEM ports, flows, bridge ports and channel groups | `shutdown_warm`, `reconcile_end` |
 
 Each tier gets one verdict:
 
@@ -39,7 +40,7 @@ PAI_CONFORMANCE_REPORT=report.json \
 | --- | --- | --- |
 | `PAI_CONFORMANCE_DRIVER` | driver name (looked up like `Context::open`) or path | `vpai` |
 | `PAI_CONFORMANCE_CONFIG` | driver configuration, `k=v,k=v` | vpai in-process loopback |
-| `PAI_CONFORMANCE_TECH` | `gpon`, `xgpon`, `xgspon`, `ngpon2` or `50gpon` | `xgspon` |
+| `PAI_CONFORMANCE_TECH` | `gpon`, `xgpon`, `xgspon`, `ngpon2` or `50gpon`; the twdm tier always uses `ngpon2` | `xgspon` |
 | `PAI_CONFORMANCE_FIXTURE` | fixture library path, or `none` | `libpai_fixture_<driver>.so` next to the driver, on `PAI_DRIVER_PATH`, or in `<libdir>/pai` |
 | `PAI_CONFORMANCE_FIXTURE_CONFIG` | fixture configuration, `k=v,k=v` | empty |
 | `PAI_CONFORMANCE_REPORT` | write the JSON report to this file | none |
@@ -47,7 +48,8 @@ PAI_CONFORMANCE_REPORT=report.json \
 The test bed needs:
 
 - PON ports 0 and 1 of the chip connected to the same 2:N splitter (Type-B
-  protection), with at least four ONUs behind it.
+  protection), with at least four ONUs behind it. For the twdm tier, ports 0
+  and 1 are NG-PON2 channel terminations on one ODN with tunable ONUs.
 - ONUs that announce themselves without pre-provisioning, and whose password
   (for the password test) is their serial number as text.
 - No other application driving the chip.
@@ -90,7 +92,8 @@ PAI conformance: PAI vpai virtual OLT (driver vpai 0.3.0)
   alarms        PASS       6 passed, 0 failed, 0 skipped
   flow          PASS       4 passed, 0 failed, 0 skipped
   protection    PASS       2 passed, 0 failed, 0 skipped
-  warm-restart  PASS       3 passed, 0 failed, 0 skipped
+  twdm          PASS       2 passed, 0 failed, 0 skipped
+  warm-restart  PASS       4 passed, 0 failed, 0 skipped
 ```
 
 With `PAI_CONFORMANCE_REPORT`, the same summary is written as JSON, with the

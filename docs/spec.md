@@ -140,8 +140,8 @@ both non-NULL. It MUST provide either both or neither.
   `PAI_OBJECT_TYPE_NULL` for any other ID. After a warm restart, restored
   objects keep their IDs.
 - **S-5.2** A driver MUST support the OLT, PonPort, Onu, Tcont, GemPort and
-  DbaProfile object types. Transceiver, Flow and ProtectionGroup are
-  OPTIONAL. `query_object_support` MUST report support exactly.
+  DbaProfile object types. Transceiver, Flow, ProtectionGroup and
+  ChannelGroup are OPTIONAL. `query_object_support` MUST report support exactly.
   `create_object` for an unsupported type MUST fail with
   `PAI_STATUS_NOT_SUPPORTED`.
 - **S-5.3** The parent of each type is fixed (object-model.md). Create with a
@@ -158,9 +158,9 @@ both non-NULL. It MUST provide either both or neither.
   | Rule | Status |
   | --- | --- |
   | ONU-ID, Alloc-ID, GEM port ID outside the range in `PAI_PON_PORT_ATTR_MIN/MAX_*` | `INVALID_ATTR_VALUE` |
-  | ONU-ID already used on the PON (or protection group) | `ITEM_ALREADY_EXISTS` |
+  | ONU-ID already used on the PON (or protection or channel group) | `ITEM_ALREADY_EXISTS` |
   | serial number already used on the OLT | `ITEM_ALREADY_EXISTS` |
-  | Alloc-ID or GEM port ID already used on the PON | `ITEM_ALREADY_EXISTS` |
+  | Alloc-ID or GEM port ID already used on the PON (or channel group) | `ITEM_ALREADY_EXISTS` |
   | PON port index already created, or ≥ `MAX_PON_PORTS` | `ITEM_ALREADY_EXISTS` / `INVALID_ATTR_VALUE` |
   | `sai_bridge_port` non-zero and already bound to another GEM port of the OLT | `ITEM_ALREADY_EXISTS` |
   | flow classifier already used in its scope (S-8.14) | `ITEM_ALREADY_EXISTS` |
@@ -352,10 +352,41 @@ both non-NULL. It MUST provide either both or neither.
   keeps retrying, and clears DF once the ONU is quiet, or when the ONU next
   reaches O5.
 
+### Channel group (optional, 0.3)
+
+An NG-PON2 channel group is the set of TWDM channel terminations (PON ports)
+on one ODN (G.989.1). A driver that supports it reports
+`PAI_OBJECT_TYPE_CHANNEL_GROUP`.
+
+- **S-8.22** A PON port joins a group at creation with `channel_group` and a
+  `channel_id` of 0 to 15 unique in the group; both are create-only. Only
+  NG-PON2 ports can join (`INVALID_ATTR_VALUE` otherwise), and a port in a
+  channel group cannot join a protection group (`OBJECT_IN_USE`). ONUs MUST
+  be created under the group, and creating them under a member port MUST
+  fail; the group is the ONUs' `pon_port`. ONU-IDs, Alloc-IDs and GEM port
+  IDs MUST be unique across the group (`ITEM_ALREADY_EXISTS`). A group with
+  member ports cannot be removed.
+- **S-8.23** `active_channel_termination` is the port the ONU is on. An
+  unprovisioned ONU is found on the admin-up member with the lowest channel
+  ID. Setting `channel_termination` to a member port tunes an operational ONU
+  there (G.989.3 Tuning_Control), and tunes the ONU once it reaches O5 if it
+  is not yet operational; any other port MUST be rejected with
+  `INVALID_ATTR_VALUE`, and setting it while a tuning is under way with
+  `OBJECT_IN_USE`. While tuning the ONU passes through O8 and O9 and returns
+  to O5 on the target, keeping ONU-ID, Alloc-IDs, GEM ports, flows and object
+  IDs, without raising LOS. The driver MUST report `ONU_TUNED` with the
+  previous port and `success`; when the target is down or never ranges the
+  ONU, `success` is false and the ONU stays on, or returns to, the previous
+  port.
+- **S-8.24** When a member port goes admin down, its ONUs are lost as with any
+  port; an ONU that announces itself again SHOULD be activated on the default
+  member port (S-8.23).
+
 ## 9. Notifications
 
 - **S-9.1** `pon_port` MUST be set for every notification. For ONUs in a
-  protection group it is the group's currently active port.
+  protection group it is the group's currently active port; in a channel
+  group, the port the ONU is on.
   `object` is the subject (ONU, T-CONT or protection group), or NULL for
   PON-level events.
 - **S-9.2** The driver MUST NOT emit notifications for objects it has already
@@ -379,6 +410,8 @@ both non-NULL. It MUST provide either both or neither.
   and each clear MUST be reported once.
 - **S-9.4** `OMCI_RX` carries one OMCI message from the ONU. The data pointer
   is valid only during the callback.
+- **S-9.5** `ONU_TUNED` (0.3) reports the end of a tuning (S-8.23): `pon_port`
+  is the port the ONU is on afterwards, `data.onu_tuned.from` the one before.
 
 ## 10. OMCI
 

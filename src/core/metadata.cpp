@@ -51,6 +51,8 @@ constexpr AttrMeta kAttrs[] = {
     {ObjectType::PonPort, PAI_PON_PORT_ATTR_MAX_GEM_ID, "max_gem_id", U16, RO},
     {ObjectType::PonPort, PAI_PON_PORT_ATTR_SF_THRESHOLD, "sf_threshold", U32, CS},
     {ObjectType::PonPort, PAI_PON_PORT_ATTR_SD_THRESHOLD, "sd_threshold", U32, CS},
+    {ObjectType::PonPort, PAI_PON_PORT_ATTR_CHANNEL_GROUP, "channel_group", Oid, CO},
+    {ObjectType::PonPort, PAI_PON_PORT_ATTR_CHANNEL_ID, "channel_id", U32, CO},
 
     {ObjectType::Onu, PAI_ONU_ATTR_PON_PORT, "pon_port", Oid, RO},
     {ObjectType::Onu, PAI_ONU_ATTR_SERIAL_NUMBER, "serial_number", Sn, MC | CO},
@@ -62,6 +64,8 @@ constexpr AttrMeta kAttrs[] = {
     {ObjectType::Onu, PAI_ONU_ATTR_OMCC_GEM_ID, "omcc_gem_id", U16, RO},
     {ObjectType::Onu, PAI_ONU_ATTR_POWER_MW, "power_mw", U32, RO},
     {ObjectType::Onu, PAI_ONU_ATTR_LAST_FAIL, "last_fail", U32, RO},
+    {ObjectType::Onu, PAI_ONU_ATTR_CHANNEL_TERMINATION, "channel_termination", Oid, CS},
+    {ObjectType::Onu, PAI_ONU_ATTR_ACTIVE_CHANNEL_TERMINATION, "active_channel_termination", Oid, RO},
 
     {ObjectType::Tcont, PAI_TCONT_ATTR_ONU, "onu", Oid, RO},
     {ObjectType::Tcont, PAI_TCONT_ATTR_ALLOC_ID, "alloc_id", U16, MC | CO},
@@ -105,6 +109,9 @@ constexpr AttrMeta kAttrs[] = {
     {ObjectType::ProtectionGroup, PAI_PROTECTION_GROUP_ATTR_ACTIVE_PORT, "active_port", Oid, RO},
     {ObjectType::ProtectionGroup, PAI_PROTECTION_GROUP_ATTR_COMMAND, "command", U32, CS},
     {ObjectType::ProtectionGroup, PAI_PROTECTION_GROUP_ATTR_SWITCH_COUNT, "switch_count", U32, RO},
+
+    {ObjectType::ChannelGroup, PAI_CHANNEL_GROUP_ATTR_PORT_COUNT, "port_count", U32, RO},
+    {ObjectType::ChannelGroup, PAI_CHANNEL_GROUP_ATTR_ONU_COUNT, "onu_count", U32, RO},
 };
 
 constexpr StatMeta kStats[] = {
@@ -183,6 +190,7 @@ std::string_view to_string(ObjectType type) noexcept {
     case ObjectType::Transceiver: return "transceiver";
     case ObjectType::Flow: return "flow";
     case ObjectType::ProtectionGroup: return "protection_group";
+    case ObjectType::ChannelGroup: return "channel_group";
     }
     return "unknown";
 }

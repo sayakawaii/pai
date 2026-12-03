@@ -30,7 +30,10 @@ namespace vpai {
 using Clock = std::chrono::steady_clock;
 
 // Reranging: an operational ONU re-ranged after a protection switchover (O6).
-enum class Step { Idle, WaitAssignAck, WaitRegistration, WaitRangingAck, Active, Reranging };
+// Tuning / TuneRanging: an NG-PON2 ONU moving to another channel termination,
+// waiting for the Tuning_Control ack on the source, then for ranging on the
+// target.
+enum class Step { Idle, WaitAssignAck, WaitRegistration, WaitRangingAck, Active, Reranging, Tuning, TuneRanging };
 
 struct PonObj {
     pai_object_id_t oid = 0;
@@ -46,6 +49,8 @@ struct PonObj {
     std::uint32_t sf_threshold = 5;  // BER 10^-n
     std::uint32_t sd_threshold = 9;
     pai_object_id_t group = 0;  // protection group this port belongs to
+    pai_object_id_t channel_group = 0;  // NG-PON2 channel group
+    std::uint32_t channel_id = 0;
     bool trunk_fail = false;    // emulated feeder fibre cut
     std::uint8_t seq = 0;
     std::uint64_t dba_cycle = 0;
@@ -74,8 +79,9 @@ struct OmciUpload {
 
 struct OnuObj {
     pai_object_id_t oid = 0;
-    pai_object_id_t pon = 0;     // wire port (the working port under a group)
-    pai_object_id_t parent = 0;  // PON port or protection group
+    pai_object_id_t pon = 0;     // wire port (the working port under a protection group,
+                                 // the current channel termination under a channel group)
+    pai_object_id_t parent = 0;  // PON port, protection group or channel group
     Sn sn{};
     std::uint16_t id = 0;
     std::string password;
@@ -108,6 +114,9 @@ struct OnuObj {
         Clock::time_point probe{};
         Clock::time_point deadline{};
     } deact;
+    pai_object_id_t preferred_ct = 0;  // PAI_ONU_ATTR_CHANNEL_TERMINATION
+    pai_object_id_t tune_from = 0;
+    pai_object_id_t tune_to = 0;
 };
 
 struct TcontObj {
@@ -201,6 +210,16 @@ struct GroupObj {
     Clock::time_point wtr_until{};
 };
 
+// NG-PON2 channel group: TWDM channel terminations on one ODN. The simulated
+// ONUs have a single PON index, so every member port sends and receives on
+// the index of the first member (the wire); a member's own index carries
+// nothing. Which channel an ONU is on is the port holding its maps.
+struct ChannelGroupObj {
+    pai_object_id_t oid = 0;
+    std::uint32_t wire = 0;
+    std::vector<pai_object_id_t> cts;  // in joining order
+};
+
 struct Settings {
     std::string olt_id = "olt-1";
     std::uint32_t max_pon_ports = 16;
@@ -286,6 +305,32 @@ private:
     std::uint32_t eqd_for(const OnuObj& onu) const;
     void update_oper(PonObj& pon);
 
+    // NG-PON2 channel groups (twdm.cpp).
+    pai_status_t create_channel_group(pai_object_id_t* oid);
+    pai_status_t remove_channel_group(pai_object_id_t oid);
+    pai_status_t get_channel_group(const ChannelGroupObj& g, pai_attribute_t& a) const;
+    pai_status_t join_channel_group(PonObj& pon, std::uint32_t count, const pai_attribute_t* attrs);
+    void leave_channel_group(PonObj& pon);
+    std::uint32_t wire_index(const PonObj& pon) const;
+    // The member ports of pon's channel group, or just pon.
+    std::vector<PonObj*> group_ports(PonObj& pon);
+    // The port an unknown ONU of the group is found on: the admin-up member
+    // with the lowest channel ID.
+    PonObj* default_ct(const ChannelGroupObj& g);
+    // The port receiving upstream on `index`: null if nothing listens there.
+    PonObj* rx_port(std::uint32_t index);
+    // The ONU sending as `id` on rx's ODN and the port it is on.
+    OnuObj* onu_rx(PonObj& rx, std::uint16_t id, PonObj*& on);
+    // The port a serial number announced on rx's ODN belongs to.
+    PonObj* sn_port(PonObj& rx, const Sn& sn);
+    void move_onu(OnuObj& onu, PonObj& from, PonObj& to);
+    pai_status_t set_channel_termination(OnuObj& onu, pai_object_id_t ct);
+    void start_tuning(PonObj& from, OnuObj& onu, PonObj& to, Clock::time_point now);
+    void tuning_acked(PonObj& from, OnuObj& onu, Clock::time_point now);
+    void tuning_done(PonObj& to, OnuObj& onu, Clock::time_point now);
+    void tuning_failed(PonObj& pon, OnuObj& onu, Clock::time_point now);
+    void notify_tuned(const OnuObj& onu, pai_object_id_t from, bool success);
+
     // Flows (flow.cpp).
     pai_status_t parse_flow(std::uint32_t count, const pai_attribute_t* attrs, FlowObj& f) const;
     pai_status_t create_flow(GemObj& gem, std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
@@ -359,6 +404,7 @@ private:
     std::unordered_map<pai_object_id_t, ProfileObj> profiles_;
     std::unordered_map<pai_object_id_t, TrxObj> trxs_;
     std::unordered_map<pai_object_id_t, GroupObj> groups_;
+    std::unordered_map<pai_object_id_t, ChannelGroupObj> cgroups_;
     std::unordered_map<pai_object_id_t, FlowObj> flows_;
     std::map<std::uint64_t, pai_object_id_t> bridge_ports_;  // SAI bridge port -> GEM port
 

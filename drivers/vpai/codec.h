@@ -35,9 +35,16 @@ constexpr std::uint8_t kDisableSerialNumber = 0x06;
 constexpr std::uint8_t kRequestRegistration = 0x09;
 constexpr std::uint8_t kAssignAllocId = 0x0A;
 constexpr std::uint8_t kKeyControl = 0x0D;
+constexpr std::uint8_t kTuningControl = 0x15;
 constexpr std::uint8_t kPowerInquiry = 0x1B;
 constexpr std::uint8_t kRebootOnu = 0x1D;
 }  // namespace ds
+
+// Tuning_Control operation codes (G.989.3).
+namespace tuning {
+constexpr std::uint8_t kRequest = 0x00;
+constexpr std::uint8_t kCompleteD = 0x01;
+}  // namespace tuning
 
 namespace us {
 constexpr std::uint8_t kSerialNumberOnu = 0x01;

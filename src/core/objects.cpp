@@ -31,6 +31,7 @@ std::string_view to_string(EventKind k) noexcept {
     case EventKind::PonStateChanged: return "pon-state";
     case EventKind::TcontStateChanged: return "tcont-state";
     case EventKind::ProtectionSwitched: return "protection-switch";
+    case EventKind::OnuTuned: return "onu-tuned";
     }
     return "unknown";
 }
@@ -55,6 +56,8 @@ std::string describe(const Event& e) {
         const auto r = static_cast<std::size_t>(p->reason);
         return std::format("{} from=0x{:x} reason={}", head, p->from.raw, r < 3 ? reasons[r] : "unknown");
     }
+    if (auto* t = e.as<OnuTuned>())
+        return std::format("{} from=0x{:x} {}", head, t->from.raw, t->success ? "tuned" : "rolled-back");
     return head;
 }
 
@@ -78,6 +81,7 @@ AttrList onu_attrs(const OnuSpec& s) {
                {PAI_ONU_ATTR_ONU_ID, s.onu_id}};
     if (s.admin_up) a.emplace_back(PAI_ONU_ATTR_ADMIN_STATE, *s.admin_up);
     if (!s.password.empty()) a.emplace_back(PAI_ONU_ATTR_PASSWORD, s.password);
+    if (!s.channel_termination.is_null()) a.emplace_back(PAI_ONU_ATTR_CHANNEL_TERMINATION, s.channel_termination);
     a.insert(a.end(), s.extra.begin(), s.extra.end());
     return a;
 }
@@ -115,6 +119,14 @@ Expected<std::uint32_t> PonPort::index() const { return get_as<std::uint32_t>(PA
 Subscription PonPort::subscribe(EventFilter filter) {
     filter.pon = id_;
     return ctx_->subscribe(filter);
+}
+
+// --- ChannelGroup ---------------------------------------------------------
+
+Expected<Onu> ChannelGroup::create_onu(const OnuSpec& spec) {
+    auto id = ctx_->create(ObjectType::Onu, id_, onu_attrs(spec));
+    if (!id) return std::unexpected(id.error());
+    return Onu(ctx_, *id);
 }
 
 // --- ProtectionGroup ------------------------------------------------------
@@ -168,6 +180,24 @@ Task<Expected<void>> Onu::activate(Clock::duration timeout) {
 }
 
 Expected<void> Onu::deactivate() { return set(PAI_ONU_ATTR_ADMIN_STATE, false); }
+
+Task<Expected<void>> Onu::tune(ObjectId ct, Clock::duration timeout) {
+    auto sub = ctx_->subscribe(EventFilter{.kinds = EventFilter::bit(EventKind::OnuTuned), .object = id_});
+    if (auto at = active_channel_termination(); at && *at == ct) {
+        if (auto r = set(PAI_ONU_ATTR_CHANNEL_TERMINATION, ct); !r) co_return std::unexpected(r.error());
+        co_return Expected<void>{};
+    }
+    if (auto r = set(PAI_ONU_ATTR_CHANNEL_TERMINATION, ct); !r) co_return std::unexpected(r.error());
+    auto ev = co_await sub.next(timeout);
+    if (!ev) co_return fail(Status::Timeout, std::format("ONU 0x{:x} not tuned after timeout", id_.raw));
+    if (!ev->as<OnuTuned>()->success)
+        co_return fail(Status::Failure, std::format("ONU 0x{:x} tuning rolled back", id_.raw));
+    co_return Expected<void>{};
+}
+
+Expected<ObjectId> Onu::active_channel_termination() const {
+    return get_as<ObjectId>(PAI_ONU_ATTR_ACTIVE_CHANNEL_TERMINATION);
+}
 
 Expected<OnuState> Onu::state() const {
     auto v = get_as<std::uint32_t>(PAI_ONU_ATTR_STATE);

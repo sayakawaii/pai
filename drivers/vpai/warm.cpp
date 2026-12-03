@@ -52,14 +52,15 @@ bool Driver::save_state(std::string& error) const {
                         {"key_rotate_sec", p.key_rotate_sec}, {"keepalive_ms", p.keepalive_ms},
                         {"los_threshold", p.los_threshold}, {"seq", p.seq}, {"dba_cycle", p.dba_cycle},
                         {"stats", p.stats}, {"pm", pm_json(p.pm)}, {"sf_threshold", p.sf_threshold},
-                        {"sd_threshold", p.sd_threshold}});
+                        {"sd_threshold", p.sd_threshold}, {"channel_group", p.channel_group},
+                        {"channel_id", p.channel_id}});
     auto& onus = st["onus"] = json::array();
     for (const auto& [_, o] : onus_)
         onus.push_back({{"oid", o.oid}, {"pon", o.pon}, {"parent", o.parent}, {"sn", o.sn}, {"id", o.id}, {"password", o.password},
                         {"admin", o.admin}, {"active", o.step == Step::Active}, {"eqd", o.eqd},
                         {"power_mw", o.power_mw}, {"alarms", o.alarms}, {"key_index", o.key_index},
                         {"key_seq", o.key_seq}, {"auth_blocked", o.auth_blocked}, {"last_fail", o.last_fail},
-                        {"stats", o.stats}, {"pm", pm_json(o.pm)}});
+                        {"stats", o.stats}, {"pm", pm_json(o.pm)}, {"preferred_ct", o.preferred_ct}});
     auto& tconts = st["tconts"] = json::array();
     for (const auto& [_, t] : tconts_)
         tconts.push_back({{"oid", t.oid}, {"onu", t.onu}, {"alloc", t.alloc}, {"profile", t.profile},
@@ -87,6 +88,8 @@ bool Driver::save_state(std::string& error) const {
         groups.push_back({{"oid", g.oid}, {"working", g.working}, {"protect", g.protect}, {"active", g.active},
                           {"revertive", g.revertive}, {"wtr_sec", g.wtr_sec}, {"hold_off_ms", g.hold_off_ms},
                           {"command", g.command}, {"switches", g.switches}});
+    auto& cgroups = st["channel_groups"] = json::array();
+    for (const auto& [_, g] : cgroups_) cgroups.push_back({{"oid", g.oid}, {"wire", g.wire}, {"cts", g.cts}});
 
     const std::string tmp = cfg_.state_path + ".tmp";
     {
@@ -140,6 +143,8 @@ bool Driver::load_state(std::string& error) {
             p.pm = pm_from(j);
             p.sf_threshold = j.value("sf_threshold", p.sf_threshold);
             p.sd_threshold = j.value("sd_threshold", p.sd_threshold);
+            p.channel_group = j.value("channel_group", pai_object_id_t{0});
+            p.channel_id = j.value("channel_id", 0u);
             p.next_beacon = now;
             p.next_dba = now + std::chrono::milliseconds(cfg_.dba_cycle_ms);
             if (p.key_rotate_sec) p.next_key_rotate = now + std::chrono::seconds(p.key_rotate_sec);
@@ -163,6 +168,7 @@ bool Driver::load_state(std::string& error) {
             o.last_fail = as<pai_activation_fail_t>(j, "last_fail");
             o.stats = j.at("stats").get<decltype(o.stats)>();
             o.pm = pm_from(j);
+            o.preferred_ct = j.value("preferred_ct", pai_object_id_t{0});
             o.sd.raised = o.alarms & (1u << PAI_ONU_ALARM_SD);
             o.sf.raised = o.alarms & (1u << PAI_ONU_ALARM_SF);
             if (j.at("active").get<bool>()) {
@@ -255,6 +261,13 @@ bool Driver::load_state(std::string& error) {
             pons_.at(g.working).group = pons_.at(g.protect).group = g.oid;
             groups_[g.oid] = g;
         }
+        for (const auto& j : st.value("channel_groups", json::array())) {
+            ChannelGroupObj g;
+            g.oid = as<pai_object_id_t>(j, "oid");
+            g.wire = as<std::uint32_t>(j, "wire");
+            g.cts = j.at("cts").get<std::vector<pai_object_id_t>>();
+            cgroups_[g.oid] = g;
+        }
         next_oid_ = as<std::uint64_t>(st, "next_oid");
         olt_oid_ = as<pai_object_id_t>(st, "olt_oid");
     } catch (const std::exception& e) {
@@ -267,6 +280,7 @@ bool Driver::load_state(std::string& error) {
         profiles_.clear();
         trxs_.clear();
         groups_.clear();
+        cgroups_.clear();
         error = std::string("corrupt state: ") + e.what();
         return false;
     }
@@ -280,6 +294,7 @@ bool Driver::load_state(std::string& error) {
     for (const auto& [oid, _] : profiles_) unconfirmed_.insert(oid);
     for (const auto& [oid, _] : trxs_) unconfirmed_.insert(oid);
     for (const auto& [oid, _] : groups_) unconfirmed_.insert(oid);
+    for (const auto& [oid, _] : cgroups_) unconfirmed_.insert(oid);
     return true;
 }
 
@@ -310,11 +325,17 @@ pai_status_t Driver::reconcile_create(pai_object_type_t type, pai_object_id_t pa
         if (parent != olt_oid_ || !idx || !tech) break;
         auto* pon = pon_by_index(idx->value.u32);
         if (!pon || !unconfirmed_.count(pon->oid)) break;
-        if (pon->tech != tech->value.u32) {
+        const auto* cg = find(count, attrs, PAI_PON_PORT_ATTR_CHANNEL_GROUP);
+        const auto* ch = find(count, attrs, PAI_PON_PORT_ATTR_CHANNEL_ID);
+        const bool same_channel = (cg ? cg->value.oid : 0) == pon->channel_group &&
+                                  (!pon->channel_group || (ch && ch->value.u32 == pon->channel_id));
+        if (pon->tech != tech->value.u32 || !same_channel) {
             stale(pon->oid);
             break;
         }
-        return confirm(pon->oid, {PAI_PON_PORT_ATTR_INDEX, PAI_PON_PORT_ATTR_TECH},
+        return confirm(pon->oid,
+                       {PAI_PON_PORT_ATTR_INDEX, PAI_PON_PORT_ATTR_TECH, PAI_PON_PORT_ATTR_CHANNEL_GROUP,
+                        PAI_PON_PORT_ATTR_CHANNEL_ID},
                        [&](const pai_attribute_t& a) { return set_pon(*pon, a); });
     }
     case PAI_OBJECT_TYPE_ONU: {
@@ -322,21 +343,28 @@ pai_status_t Driver::reconcile_create(pai_object_type_t type, pai_object_id_t pa
         const auto* id = find(count, attrs, PAI_ONU_ATTR_ONU_ID);
         auto* home = onu_home(parent);
         if (!sn || !id || !home) break;
-        auto& pon = *home;
         const Sn s = sn_of(sn->value.sn);
-        auto by_id = pon.by_id.find(id->value.u16);
-        auto by_sn = pon.by_sn.find(s);
-        if (by_id != pon.by_id.end() && by_sn != pon.by_sn.end() && by_id->second == by_sn->second &&
-            onus_.at(by_id->second).parent == parent) {
-            if (!unconfirmed_.count(by_id->second)) break;
-            auto& onu = onus_.at(by_id->second);
+        // Under a channel group the ONU may be on any member port.
+        const auto ports = group_ports(*home);
+        OnuObj* match = nullptr;
+        for (auto* p : ports) {
+            auto by_id = p->by_id.find(id->value.u16);
+            auto by_sn = p->by_sn.find(s);
+            if (by_id != p->by_id.end() && by_sn != p->by_sn.end() && by_id->second == by_sn->second &&
+                onus_.at(by_id->second).parent == parent)
+                match = &onus_.at(by_id->second);
+        }
+        if (match) {
+            if (!unconfirmed_.count(match->oid)) break;
+            auto& onu = *match;
             return confirm(onu.oid, {PAI_ONU_ATTR_SERIAL_NUMBER, PAI_ONU_ATTR_ONU_ID},
                            [&](const pai_attribute_t& a) { return set_onu(onu, a); });
         }
         // The ONU-ID or serial number moved: the old objects no longer describe the fibre.
-        if (by_id != pon.by_id.end()) stale(by_id->second);
-        by_sn = pon.by_sn.find(s);
-        if (by_sn != pon.by_sn.end()) stale(by_sn->second);
+        for (auto* p : ports) {
+            if (auto by_id = p->by_id.find(id->value.u16); by_id != p->by_id.end()) stale(by_id->second);
+            if (auto by_sn = p->by_sn.find(s); by_sn != p->by_sn.end()) stale(by_sn->second);
+        }
         break;
     }
     case PAI_OBJECT_TYPE_TCONT: {
@@ -447,6 +475,18 @@ pai_status_t Driver::reconcile_create(pai_object_type_t type, pai_object_id_t pa
         return confirm(g.oid, {PAI_PROTECTION_GROUP_ATTR_WORKING_PORT, PAI_PROTECTION_GROUP_ATTR_PROTECT_PORT},
                        [&](const pai_attribute_t& a) { return set_group(g, a); });
     }
+    case PAI_OBJECT_TYPE_CHANNEL_GROUP: {
+        if (parent != olt_oid_ || count) break;
+        // Groups carry no identity: replayed in creation order, they match
+        // the saved ones in object ID order.
+        pai_object_id_t first = 0;
+        for (const auto& [goid, _] : cgroups_)
+            if (unconfirmed_.count(goid) && (!first || goid < first)) first = goid;
+        if (!first) break;
+        unconfirmed_.erase(first);
+        *oid = first;
+        return PAI_STATUS_SUCCESS;
+    }
     case PAI_OBJECT_TYPE_TRANSCEIVER: {
         const auto* p = find(count, attrs, PAI_TRANSCEIVER_ATTR_PON_PORT);
         if (!p) break;
@@ -476,6 +516,9 @@ std::uint32_t Driver::remove_tree(pai_object_id_t oid) {
     } else if (groups_.count(oid)) {
         for (const auto& [ooid, o] : onus_)
             if (o.parent == oid) children.push_back(ooid);
+    } else if (auto it = cgroups_.find(oid); it != cgroups_.end()) {
+        // Members last-joined first: the first one addresses the ODN.
+        children.assign(it->second.cts.rbegin(), it->second.cts.rend());
     } else if (auto it = onus_.find(oid); it != onus_.end()) {
         children = it->second.tconts;
     } else if (auto it = tconts_.find(oid); it != tconts_.end()) {
@@ -500,6 +543,7 @@ std::uint32_t Driver::end_reconcile_locked() {
     };
     sweep(pons_);
     sweep(groups_);
+    sweep(cgroups_);
     sweep(onus_);
     sweep(tconts_);
     sweep(gems_);

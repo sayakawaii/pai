@@ -103,6 +103,9 @@ Event to_event(const pai_notification_t& n) {
         e.data = ProtectionSwitched{ObjectId{n.data.protection_switch.from},
                                     static_cast<SwitchReason>(n.data.protection_switch.reason)};
         break;
+    case PAI_NOTIFICATION_ONU_TUNED:
+        e.data = OnuTuned{ObjectId{n.data.onu_tuned.from}, n.data.onu_tuned.success};
+        break;
     }
     return e;
 }
@@ -480,10 +483,18 @@ Expected<PonPort> Context::create_pon_port(const PonPortSpec& s) {
     if (s.keepalive_ms) a.emplace_back(PAI_PON_PORT_ATTR_KEEPALIVE_MS, *s.keepalive_ms);
     if (s.los_threshold) a.emplace_back(PAI_PON_PORT_ATTR_LOS_THRESHOLD, *s.los_threshold);
     if (s.key_rotate_sec) a.emplace_back(PAI_PON_PORT_ATTR_KEY_ROTATE_SEC, *s.key_rotate_sec);
+    if (!s.channel_group.is_null()) a.emplace_back(PAI_PON_PORT_ATTR_CHANNEL_GROUP, s.channel_group);
+    if (s.channel_id) a.emplace_back(PAI_PON_PORT_ATTR_CHANNEL_ID, *s.channel_id);
     a.insert(a.end(), s.extra.begin(), s.extra.end());
     auto id = create(ObjectType::PonPort, impl_->olt, a);
     if (!id) return std::unexpected(id.error());
     return PonPort(this, *id);
+}
+
+Expected<ChannelGroup> Context::create_channel_group(const AttrList& extra) {
+    auto id = create(ObjectType::ChannelGroup, impl_->olt, extra);
+    if (!id) return std::unexpected(id.error());
+    return ChannelGroup(this, *id);
 }
 
 Expected<DbaProfile> Context::create_dba_profile(const DbaProfileSpec& s) {

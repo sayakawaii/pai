@@ -99,6 +99,7 @@ std::string ds_name(std::uint8_t id) {
     case ds::kRequestRegistration: return "Request_Registration";
     case ds::kAssignAllocId: return "Assign_Alloc_ID";
     case ds::kKeyControl: return "Key_Control";
+    case ds::kTuningControl: return "Tuning_Control";
     case ds::kPowerInquiry: return "Power_Consumption_Inquiry";
     case ds::kRebootOnu: return "Reboot_ONU";
     }

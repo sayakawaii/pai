@@ -20,8 +20,14 @@ bool failed(const PonObj& p) { return p.trunk_fail || !p.admin; }
 }  // namespace
 
 PonObj* Driver::onu_home(pai_object_id_t parent) {
-    if (auto it = pons_.find(parent); it != pons_.end()) return it->second.group ? nullptr : &it->second;
+    if (auto it = pons_.find(parent); it != pons_.end())
+        return it->second.group || it->second.channel_group ? nullptr : &it->second;
     if (auto it = groups_.find(parent); it != groups_.end()) return &pons_.at(it->second.working);
+    if (auto it = cgroups_.find(parent); it != cgroups_.end() && !it->second.cts.empty()) {
+        // New ONUs start where an unknown ONU is found.
+        auto* home = default_ct(it->second);
+        return home ? home : &pons_.at(it->second.cts.front());
+    }
     return nullptr;
 }
 
@@ -60,7 +66,8 @@ pai_status_t Driver::create_group(std::uint32_t count, const pai_attribute_t* at
     auto pi = pons_.find(p->value.oid);
     if (wi == pons_.end() || pi == pons_.end() || wi == pi || wi->second.tech != pi->second.tech)
         return PAI_STATUS_INVALID_ATTR_VALUE;
-    if (wi->second.group || pi->second.group || !wi->second.by_id.empty() || !pi->second.by_id.empty())
+    if (wi->second.group || pi->second.group || wi->second.channel_group || pi->second.channel_group ||
+        !wi->second.by_id.empty() || !pi->second.by_id.empty())
         return PAI_STATUS_OBJECT_IN_USE;
     GroupObj g;
     g.working = g.active = wi->first;

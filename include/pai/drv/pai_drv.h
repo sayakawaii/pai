@@ -35,6 +35,7 @@ extern "C" {
  * after 0.1 may only be read when the driver's minor is at least this. */
 #define PAI_API_MINOR_WARM_RESTART 2
 #define PAI_API_MINOR_PM 3 /* PHY counters, SD/SF alarms, GEM port stats */
+#define PAI_API_MINOR_TWDM 3 /* NG-PON2 channel groups and ONU tuning */
 
 /* Symbol every driver library must export. */
 #define PAI_DRV_ENTRY_SYMBOL "pai_drv_get_api"
@@ -88,6 +89,7 @@ typedef enum pai_object_type_t {
     PAI_OBJECT_TYPE_TRANSCEIVER = 7, /* PON-side optics (DDM)                 */
     PAI_OBJECT_TYPE_FLOW = 8,        /* classifier + VLAN action (0.2)        */
     PAI_OBJECT_TYPE_PROTECTION_GROUP = 9, /* Type-B pair of PON ports (0.2)   */
+    PAI_OBJECT_TYPE_CHANNEL_GROUP = 10,   /* NG-PON2 TWDM channels on one ODN (0.3) */
     PAI_OBJECT_TYPE_MAX
 } pai_object_type_t;
 
@@ -250,6 +252,11 @@ typedef enum pai_pon_port_attr_t {
     /* u32 CS: signal degrade at BER >= 10^-value, 4..10, default 9, greater
      * than SF_THRESHOLD (0.3) */
     PAI_PON_PORT_ATTR_SD_THRESHOLD = 17,
+    /* oid CO: NG-PON2 channel group this channel termination belongs to (0.3) */
+    PAI_PON_PORT_ATTR_CHANNEL_GROUP = 18,
+    /* u32 CO: TWDM channel ID 0..15 (G.989.3), unique in the channel group;
+     * mandatory with CHANNEL_GROUP (0.3) */
+    PAI_PON_PORT_ATTR_CHANNEL_ID = 19,
     PAI_PON_PORT_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
 } pai_pon_port_attr_t;
 
@@ -264,6 +271,12 @@ typedef enum pai_onu_attr_t {
     PAI_ONU_ATTR_OMCC_GEM_ID = 7,     /* u16 RO: OMCI channel port-ID          */
     PAI_ONU_ATTR_POWER_MW = 8,        /* u32 RO: last power report             */
     PAI_ONU_ATTR_LAST_FAIL = 9,       /* u32 pai_activation_fail_t RO          */
+    /* oid CS: channel termination of the ONU's channel group it should work
+     * on; 0 = wherever it activates. Setting it on an operational ONU tunes
+     * the ONU there (0.3) */
+    PAI_ONU_ATTR_CHANNEL_TERMINATION = 10,
+    /* oid RO: the channel termination (PON port) the ONU is on (0.3) */
+    PAI_ONU_ATTR_ACTIVE_CHANNEL_TERMINATION = 11,
     PAI_ONU_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
 } pai_onu_attr_t;
 
@@ -334,6 +347,19 @@ typedef enum pai_protection_group_attr_t {
     PAI_PROTECTION_GROUP_ATTR_SWITCH_COUNT = 7, /* u32 RO                       */
     PAI_PROTECTION_GROUP_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
 } pai_protection_group_attr_t;
+
+/*
+ * Channel group (0.3): the NG-PON2 TWDM channel terminations sharing one ODN
+ * (G.989.1 channel group). Member PON ports name the group at creation. ONUs
+ * created under the group can move between its channel terminations
+ * (G.989.3 Tuning_Control) keeping ONU-ID, Alloc-IDs, GEM ports, flows and
+ * object IDs, so ONU-IDs, Alloc-IDs and GEM port IDs are unique per group.
+ */
+typedef enum pai_channel_group_attr_t {
+    PAI_CHANNEL_GROUP_ATTR_PORT_COUNT = 0, /* u32 RO: member PON ports      */
+    PAI_CHANNEL_GROUP_ATTR_ONU_COUNT = 1,  /* u32 RO                        */
+    PAI_CHANNEL_GROUP_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
+} pai_channel_group_attr_t;
 
 /*
  * Flow (0.2): an IEEE 802.1Q classifier and VLAN tag operation bound to one
@@ -454,7 +480,8 @@ typedef enum pai_notification_type_t {
     PAI_NOTIFICATION_KEY_ROTATED = 5,
     PAI_NOTIFICATION_PON_STATE_CHANGE = 6,
     PAI_NOTIFICATION_TCONT_STATE_CHANGE = 7,
-    PAI_NOTIFICATION_PROTECTION_SWITCH = 8   /* 0.2; pon_port = new active  */
+    PAI_NOTIFICATION_PROTECTION_SWITCH = 8,  /* 0.2; pon_port = new active  */
+    PAI_NOTIFICATION_ONU_TUNED = 9           /* 0.3; pon_port = CT now used */
 } pai_notification_type_t;
 
 typedef struct pai_notification_t {
@@ -496,6 +523,10 @@ typedef struct pai_notification_t {
             pai_object_id_t from; /* previously active port */
             pai_protection_switch_reason_t reason;
         } protection_switch;
+        struct {
+            pai_object_id_t from; /* channel termination before tuning */
+            bool success;         /* false: rolled back to `from`       */
+        } onu_tuned;
         /* Fixes the union's size so new notification payloads fit without
          * changing sizeof(pai_notification_t). */
         uint8_t reserved[64];
