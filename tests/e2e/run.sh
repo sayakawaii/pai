@@ -14,6 +14,9 @@
 #   OMCI_FORMAT   vpai omci.format: g988 or json (default: g988)
 #   KEEP_STACK    leave containers running when set
 #   PAICTL_TESTS  bring-up checks (default: all of them)
+#   CLIENT        paictl (default), or openolt: run pai-openolt-agent on vpai
+#                 and drive it over gRPC with pai-openolt-e2e as VOLTHA's
+#                 openolt adapter would (OLTS=1 only)
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -30,6 +33,11 @@ command -v docker >/dev/null || { echo "docker not available, skipping"; exit 77
 [[ -f "$GOPON_DIR/docker-compose.yml" ]] || { echo "gopon not found at $GOPON_DIR, skipping"; exit 77; }
 [[ -x "$REPO/$BUILD_DIR/tools/paictl/paictl" ]] || { echo "build $BUILD_DIR first"; exit 1; }
 [[ "$OLTS" == 1 || "$OLTS" == 2 ]] || { echo "OLTS must be 1 or 2"; exit 1; }
+CLIENT="${CLIENT:-paictl}"
+if [[ "$CLIENT" == openolt ]]; then
+  [[ "$OLTS" == 1 ]] || { echo "CLIENT=openolt runs one OLT"; exit 1; }
+  [[ -x "$REPO/$BUILD_DIR/adapters/openolt/pai-openolt-agent" ]] || { echo "build $BUILD_DIR with gRPC first"; exit 1; }
+fi
 
 WORK="$(mktemp -d)"
 
@@ -103,6 +111,20 @@ done
 compose up -d --no-build --force-recreate "${SIMS[@]}"
 sleep 3  # join the consumer groups before bring-up
 NETWORK="$(docker inspect gopon-redpanda --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}')"
+
+if [[ "$CLIENT" == openolt ]]; then
+  echo "running pai-openolt-agent on olt-1 and the OpenOLT client: $ONUS ONUs over $PONS PONs, network $NETWORK"
+  docker run --rm --network "$NETWORK" -v "$REPO:/src" -w /src -e PAI_DRIVER_PATH="/src/$BUILD_DIR/drivers/vpai" \
+    "$IMAGE" sh -c "
+      $BUILD_DIR/adapters/openolt/pai-openolt-agent --listen 127.0.0.1:9191 --pon-ports $PONS \
+        --config transport=kafka,brokers=redpanda:9092,olt_id=olt-1,max_pon_ports=32,omci.format=g988 &
+      agent=\$!
+      $BUILD_DIR/adapters/openolt/pai-openolt-e2e --agent 127.0.0.1:9191 --onus $ONUS --pons $PONS --timeout $TIMEOUT
+      rc=\$?
+      kill -INT \$agent; wait \$agent
+      exit \$rc"
+  exit
+fi
 
 echo "running paictl bringup on $OLT_IDS: $ONUS ONUs over $PONS PONs each, network $NETWORK"
 docker run --rm --network "$NETWORK" -v "$REPO:/src" -w /src "$IMAGE" \

@@ -54,4 +54,11 @@ set_target_properties(pai-openolt-agent PROPERTIES CXX_SCAN_FOR_MODULES OFF
   INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
 target_compile_options(pai-openolt-agent PRIVATE -Wall -Wextra)
 target_link_libraries(pai-openolt-agent PRIVATE pai_openolt)
+# Test client for tests/e2e/run.sh (CLIENT=openolt); not installed.
+add_executable(pai-openolt-e2e e2e_client.cpp)
+set_target_properties(pai-openolt-e2e PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+target_compile_features(pai-openolt-e2e PRIVATE cxx_std_20)
+target_compile_options(pai-openolt-e2e PRIVATE -Wall -Wextra)
+target_link_libraries(pai-openolt-e2e PRIVATE pai_openolt_proto Threads::Threads)
+
 install(TARGETS pai-openolt-agent RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

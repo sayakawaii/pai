@@ -8,6 +8,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <tuple>
 
@@ -174,7 +175,9 @@ struct Agent::Impl {
     std::map<pai_object_id_t, std::pair<uint32_t, uint32_t>> onu_key;
     std::map<TpKey, TcontRec> tconts;
     std::map<std::pair<uint32_t, uint32_t>, GemRec> gems;  // (intf, gem id)
-    std::map<std::pair<uint64_t, std::string>, std::vector<pai_object_id_t>> flows;
+    using FlowKey = std::pair<uint64_t, std::string>;  // (flow_id, flow_type)
+    std::map<FlowKey, std::vector<pai_object_id_t>> flows;
+    std::map<std::pair<uint32_t, uint32_t>, std::set<FlowKey>> onu_flows;  // (intf, ONU-ID)
     bool enabled = false;  // PON ports brought up by the first EnableIndication
     bool disabled = false; // DisableOlt in force
     bool connected = false;
@@ -247,24 +250,22 @@ struct Agent::Impl {
 
     // Removes flows, GEM ports, T-CONTs and DBA profiles of one ONU.
     pai_status_t remove_children(uint32_t intf, uint32_t onu_id) {
+        if (auto of = onu_flows.find({intf, onu_id}); of != onu_flows.end()) {
+            for (const auto& key : of->second) {
+                auto f = flows.find(key);
+                if (f == flows.end()) continue;
+                while (!f->second.empty()) {
+                    if (auto rc = pai_remove(h, f->second.back()); rc != PAI_STATUS_SUCCESS) return rc;
+                    f->second.pop_back();
+                }
+                flows.erase(f);
+            }
+            onu_flows.erase(of);
+        }
         for (auto it = gems.begin(); it != gems.end();) {
             if (it->first.first != intf || it->second.tp.onu != onu_id) {
                 ++it;
                 continue;
-            }
-            for (auto f = flows.begin(); f != flows.end();) {
-                bool mine = false;
-                for (auto oid : f->second) {
-                    pai_attribute_t a{};
-                    a.id = PAI_FLOW_ATTR_GEM_PORT;
-                    if (pai_get(h, oid, 1, &a) == PAI_STATUS_SUCCESS && a.value.oid == it->second.oid) mine = true;
-                }
-                if (mine) {
-                    for (auto oid : f->second) pai_remove(h, oid);
-                    f = flows.erase(f);
-                } else {
-                    ++f;
-                }
             }
             if (auto rc = pai_remove(h, it->second.oid); rc != PAI_STATUS_SUCCESS) return rc;
             it = gems.erase(it);
@@ -978,6 +979,7 @@ Status Agent::FlowAdd(Ctx*, const oo::Flow* in, Empty*) {
         created.push_back(oid);
     }
     s.flows[key] = std::move(created);
+    s.onu_flows[{static_cast<uint32_t>(in->access_intf_id()), static_cast<uint32_t>(in->onu_id())}].insert(key);
     return Status::OK;
 }
 
@@ -992,6 +994,9 @@ Status Agent::FlowRemove(Ctx*, const oo::Flow* in, Empty*) {
         oids.pop_back();
     }
     s.flows.erase(it);
+    if (auto of = s.onu_flows.find({static_cast<uint32_t>(in->access_intf_id()), static_cast<uint32_t>(in->onu_id())});
+        of != s.onu_flows.end())
+        of->second.erase({in->flow_id(), in->flow_type()});
     return Status::OK;
 }
 

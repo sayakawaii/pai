@@ -111,4 +111,18 @@ one outer tag operation is the switch's, as in [the SAI mapping](sai-mapping.md)
 `tests/openolt/agent_test.cpp` runs the agent in-process on vpai's loopback
 and drives it over gRPC the way the adapter does: indications, discovery,
 activation, OMCI round trip, tech profile, flows, teardown and error codes.
+Over Kafka against gopon's ont-simulator, `pai-openolt-e2e` plays the
+adapter against a running agent: it activates every ONU as it is
+discovered, runs OMCI MIB reset and MIB upload on each (and a full
+upload-next walk on a few), provisions a tech profile (T-CONT, GEM port)
+and EAPOL / upstream / downstream flows per ONU, reads statistics and
+deletes everything:
+
+```sh
+CLIENT=openolt GOPON_DIR=../gopon tests/e2e/run.sh   # 1024 ONUs over 16 PONs
+```
+
+With 1024 ONUs it runs in about 40 s with no OMCI retries; most of that is
+the 2048 OMCI round trips through Kafka.
+
 The protos are vendored unmodified under `third_party/voltha-protos`.
