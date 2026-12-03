@@ -178,6 +178,17 @@ TEST(OmciPayload, DecodesHexTextAndPassesBinaryThrough) {
     EXPECT_EQ(pai::openolt::omci_payload("abc").size(), 3u);  // odd length: not hex
 }
 
+TEST(DeviceId, DerivedMacIsStablePerConfiguration) {
+    pai::openolt::Options a, b;
+    a.config = {{"olt_id", "olt-1"}};
+    b.config = {{"olt_id", "olt-2"}};
+    EXPECT_TRUE(pai::openolt::is_mac(pai::openolt::derive_mac(a)));
+    EXPECT_EQ(pai::openolt::derive_mac(a), pai::openolt::derive_mac(a));
+    EXPECT_NE(pai::openolt::derive_mac(a), pai::openolt::derive_mac(b));
+    EXPECT_EQ(pai::openolt::derive_mac(a).substr(0, 3), "02:");
+    EXPECT_FALSE(pai::openolt::is_mac("pai-olt-1"));
+}
+
 TEST_F(OpenOlt, ReportsDeviceAndInterfaces) {
     enable_indications();
     auto olt = next([](auto& i) { return i.has_olt_ind(); });
@@ -191,6 +202,7 @@ TEST_F(OpenOlt, ReportsDeviceAndInterfaces) {
     oo::DeviceInfo info;
     ASSERT_TRUE(call(&oo::Openolt::Stub::GetDeviceInfo, oo::Empty{}, &info).ok());
     EXPECT_FALSE(info.vendor().empty());
+    EXPECT_TRUE(pai::openolt::is_mac(info.device_id())) << info.device_id();
     EXPECT_EQ(info.pon_ports(), 1u);
     EXPECT_TRUE(info.previously_connected());
     ASSERT_EQ(info.ranges_size(), 1);
@@ -346,6 +358,27 @@ TEST_F(OpenOlt, RejectsUnknownTargets) {
     msg.set_pkt("00");
     EXPECT_EQ(call(&oo::Openolt::Stub::OmciMsgOut, msg).error_code(), grpc::StatusCode::NOT_FOUND);
     EXPECT_EQ(call(&oo::Openolt::Stub::DeleteOnu, onu).error_code(), grpc::StatusCode::NOT_FOUND);
+}
+
+TEST_F(OpenOlt, RebootClearsTheChipAndEndsTheStream) {
+    auto onu = bring_up_onu();
+    ASSERT_TRUE(call(&oo::Openolt::Stub::CreateTrafficSchedulers, schedulers(1024)).ok());
+    ASSERT_TRUE(call(&oo::Openolt::Stub::Reboot, oo::Empty{}).ok());
+    reader_.join();
+    oo::OnuInfo info;
+    ASSERT_TRUE(call(&oo::Openolt::Stub::GetOnuInfo, onu, &info).ok());
+    EXPECT_EQ(info.state(), oo::OnuInfo::NOT_CONFIGURED);
+    oo::DeviceInfo dev;
+    ASSERT_TRUE(call(&oo::Openolt::Stub::GetDeviceInfo, oo::Empty{}, &dev).ok());
+    EXPECT_FALSE(dev.previously_connected());
+
+    // Comes back like a freshly booted OLT: same ONU, same IDs.
+    {
+        std::lock_guard lk(m_);
+        inds_.clear();
+    }
+    bring_up_onu();
+    EXPECT_TRUE(call(&oo::Openolt::Stub::CreateTrafficSchedulers, schedulers(1024)).ok());
 }
 
 TEST_F(OpenOlt, DisableOltTakesPonPortsDown) {

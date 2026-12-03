@@ -19,7 +19,8 @@ pai-openolt-agent --listen 0.0.0.0:9191 --driver vpai \
 | `--pon-ports N` | all | PON ports to create, index 0..N-1 |
 | `--tech` | `xgspon` | `gpon`, `xgpon`, `xgspon`, `ngpon2`, `50gpon` |
 | `--nni-ports N` | 1 | NNI ports reported (forwarding is SAI's) |
-| `--device-id` | vendor-model | `DeviceInfo.device_id` |
+| `--device-id MAC` | derived | `DeviceInfo.device_id`; VOLTHA turns it into the logical device's datapath ID, so it must be a MAC. By default it is a locally administered MAC hashed from driver and configuration, stable across restarts |
+| `--serial-number` | device ID | `DeviceInfo.device_serial_number`, the OLT's name in VOLTHA |
 
 The driver must carry G.988 binary OMCI (`PAI_OLT_ATTR_OMCI_FORMAT`); the
 agent refuses to start otherwise, since OpenOLT passes OMCI through
@@ -35,13 +36,19 @@ untouched.
   65536, oldest dropped).
 - `DisableOlt` / `ReenableOlt` set every PON port's admin state and send
   `OltIndication` down / up.
+- `Reboot` (VOLTHA's last call when an OLT device is deleted) returns the
+  chip to its start state: every ONU is removed with its flows, GEM ports,
+  T-CONTs and DBA profiles, the PON ports go admin-down, the open
+  indication stream ends with nothing queued, and the heartbeat signature
+  changes. The next `EnableIndication` starts over as on a fresh OLT.
 
 ## RPCs
 
 | RPC | PAI |
 | --- | --- |
-| `GetDeviceInfo` | OLT vendor, model, driver version; one resource range for all PON ports from the PON port ID ranges (`MIN/MAX_ONU_ID`, `_ALLOC_ID`, `_GEM_ID`) |
-| `HeartbeatCheck` | constant signature per agent run (changes on restart) |
+| `GetDeviceInfo` | OLT vendor, model, driver version; one resource range for all PON ports from the PON port ID ranges (`MIN/MAX_ONU_ID`, `_ALLOC_ID`, `_GEM_ID`), each start raised to at least 1 (OpenOLT reads 0 as unset) |
+| `HeartbeatCheck` | constant signature per agent run (changes on restart and `Reboot`) |
+| `Reboot` | remove every ONU and its resources, PON ports admin-down (Lifecycle) |
 | `EnablePonIf` / `DisablePonIf` | PON port `ADMIN_STATE` |
 | `GetPonInterfaceInfo` | `ADMIN_STATE`, `OPER_STATUS` |
 | `ActivateOnu` | create ONU (SN, ONU-ID, admin up); an existing ONU is set admin up |
@@ -58,7 +65,7 @@ untouched.
 | `FlowAdd` / `FlowRemove` | PAI flows on the GEM port, below |
 
 Not implemented (gRPC UNIMPLEMENTED): packet-out (`OnuPacketOut`,
-`UplinkPacketOut`), multicast groups, `Reboot`, `CollectStatistics`, NNI
+`UplinkPacketOut`), multicast groups, `CollectStatistics`, NNI
 statistics, `GetExtValue` and the other optional calls. Packet I/O and the
 NNI belong to the switch side (SAI), which PAI does not cover.
 
@@ -124,5 +131,31 @@ CLIENT=openolt GOPON_DIR=../gopon tests/e2e/run.sh   # 1024 ONUs over 16 PONs
 
 With 1024 ONUs it runs in about 40 s with no OMCI retries; most of that is
 the 2048 OMCI round trips through Kafka.
+
+### VOLTHA
+
+`CLIENT=voltha` runs VOLTHA itself (`tests/e2e/voltha/docker-compose.yml`:
+etcd, rw-core, openolt adapter, openonu adapter, on gopon's Kafka) and one
+`pai-openolt-agent` per OLT, then drives it with
+[voltctl](https://github.com/opencord/voltctl) (`tests/e2e/voltha/check.sh`):
+create and enable each OLT, wait until VOLTHA has the OLTs active and
+every ONU through the openonu adapter's OMCI bring-up, check one logical
+device per OLT, the PON and NNI ports and the ONUs per OLT, then disable
+and delete everything.
+
+```sh
+CLIENT=voltha OLTS=2 ONUS=128 PONS=4 VOLTCTL=voltctl GOPON_DIR=../gopon \
+  ONU_DONE="ACTIVATING REACHABLE discovery-mibsync-complete" tests/e2e/run.sh
+```
+
+The openonu adapter only serves vendor IDs it is told to
+(`-allowed_onu_vendors`; the compose file lists the e2e fleet's). Two OLTs
+with 256 ONUs reach MIB sync in about 35 s. By default `check.sh` waits for
+`ACTIVE REACHABLE initial-mib-downloaded`, which needs the ONU to accept
+the initial MIB download; its first message sets ONU2-G (G.988 9.1.2)
+current connectivity mode, an attribute gopon's ont-simulator does not
+model, so against it ONUs stop after MIB sync with a parameter error.
+Subscriber flows come from an SDN controller (ONOS) and are not part of
+this test; `pai-openolt-e2e` covers them.
 
 The protos are vendored unmodified under `third_party/voltha-protos`.

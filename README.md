@@ -35,7 +35,8 @@ suite (the Kafka end-to-end test adds what the simulator models):
   ONU tuning between them with rollback, IDs unique per group.
 - C API (0.3): `pai.h` / `libpai_c` for C, Go (cgo) and Python (ctypes).
 - OpenOLT agent (0.3): `pai-openolt-agent` serves VOLTHA's OpenOLT gRPC
-  API on any PAI driver ([mapping](docs/openolt.md)).
+  API on any PAI driver ([mapping](docs/openolt.md)), tested against VOLTHA
+  (rw-core, openolt and openonu adapters) with two OLTs.
 
 ## Layout
 

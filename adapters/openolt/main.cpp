@@ -27,7 +27,8 @@ void usage(const char* argv0) {
                  "  --pon-ports N       PON ports to serve (default: all the OLT has)\n"
                  "  --tech T            gpon | xgpon | xgspon | ngpon2 | 50gpon (default xgspon)\n"
                  "  --nni-ports N       NNI ports to report (default 1)\n"
-                 "  --device-id ID      DeviceInfo.device_id\n",
+                 "  --device-id MAC     DeviceInfo.device_id (default: derived from the configuration)\n"
+                 "  --serial-number SN  DeviceInfo.device_serial_number (default: the device ID)\n",
                  argv0);
 }
 
@@ -89,6 +90,8 @@ int main(int argc, char** argv) {
             }
         } else if (arg == "--device-id") {
             opt.device_id = value();
+        } else if (arg == "--serial-number") {
+            opt.serial_number = value();
         } else {
             usage(argv[0]);
             return arg == "--help" || arg == "-h" ? 0 : 2;

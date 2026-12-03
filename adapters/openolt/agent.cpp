@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "agent.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -159,6 +161,32 @@ std::vector<uint8_t> omci_payload(const std::string& pkt) {
     std::vector<uint8_t> out(pkt.size() / 2);
     for (std::size_t i = 0; i < out.size(); ++i)
         out[i] = static_cast<uint8_t>(hex_digit(pkt[2 * i]) << 4 | hex_digit(pkt[2 * i + 1]));
+    return out;
+}
+
+bool is_mac(const std::string& s) {
+    if (s.size() != 17) return false;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if (i % 3 == 2 ? s[i] != ':' : hex_digit(s[i]) < 0) return false;
+    }
+    return true;
+}
+
+std::string derive_mac(const Options& o) {
+    uint64_t h = 1469598103934665603ull;  // FNV-1a
+    auto mix = [&](const std::string& s) {
+        for (unsigned char c : s) h = (h ^ c) * 1099511628211ull;
+        h = (h ^ 0xFF) * 1099511628211ull;
+    };
+    mix(o.driver);
+    for (const auto& [k, v] : o.config) {
+        mix(k);
+        mix(v);
+    }
+    uint8_t b[6] = {0x02};  // locally administered, unicast
+    for (int i = 1; i < 6; ++i) b[i] = static_cast<uint8_t>(h >> (8 * (i - 1)));
+    char out[18];
+    std::snprintf(out, sizeof out, "%02x:%02x:%02x:%02x:%02x:%02x", b[0], b[1], b[2], b[3], b[4], b[5]);
     return out;
 }
 
@@ -450,6 +478,11 @@ void Agent::stop() { impl_->stop(); }
 std::unique_ptr<Agent> Agent::create(const Options& options, std::string* error) {
     auto s = std::make_unique<Impl>();
     s->opt = options;
+    if (s->opt.device_id.empty()) s->opt.device_id = derive_mac(s->opt);
+    if (!is_mac(s->opt.device_id)) {
+        if (error) *error = "device ID must be a MAC address (aa:bb:cc:dd:ee:ff): " + s->opt.device_id;
+        return nullptr;
+    }
     std::vector<pai_kv_t> kv;
     for (const auto& [k, v] : s->opt.config) kv.push_back({k.c_str(), v.c_str()});
     if (pai_open(s->opt.driver.c_str(), static_cast<uint32_t>(kv.size()), kv.data(), &s->h) != PAI_STATUS_SUCCESS) {
@@ -569,6 +602,34 @@ Status Agent::ReenableOlt(Ctx*, const Empty*, Empty*) {
     return Status::OK;
 }
 
+Status Agent::Reboot(Ctx*, const Empty*, Empty*) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    std::vector<std::pair<uint32_t, uint32_t>> keys;
+    keys.reserve(s.onus.size());
+    for (const auto& [key, rec] : s.onus) keys.push_back(key);
+    for (const auto& [intf, onu_id] : keys) {
+        if (auto rc = s.remove_children(intf, onu_id); rc != PAI_STATUS_SUCCESS)
+            return to_status(rc, "remove ONU resources");
+        auto& rec = s.onus.at({intf, onu_id});
+        if (auto rc = pai_remove(s.h, rec.oid); rc != PAI_STATUS_SUCCESS) return to_status(rc, "remove ONU");
+        s.onu_key.erase(rec.oid);
+        s.onus.erase({intf, onu_id});
+    }
+    if (auto rc = s.set_admin_all(false); rc != PAI_STATUS_SUCCESS) return to_status(rc, "disable PON ports");
+    s.enabled = s.disabled = s.connected = false;
+    s.heartbeat = static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    // A rebooted OLT drops its indication stream and has nothing queued.
+    {
+        std::lock_guard qlk(s.qm);
+        ++s.stream_gen;
+        s.queue.clear();
+    }
+    s.qcv.notify_all();
+    return Status::OK;
+}
+
 Status Agent::HeartbeatCheck(Ctx*, const Empty*, oo::Heartbeat* out) {
     out->set_heartbeat_signature(impl_->heartbeat);
     return Status::OK;
@@ -585,9 +646,8 @@ Status Agent::GetDeviceInfo(Ctx*, const Empty*, oo::DeviceInfo* out) {
     out->set_model(a[1].value.chardata);
     out->set_hardware_version(a[1].value.chardata);
     out->set_firmware_version(a[2].value.chardata);
-    out->set_device_id(s.opt.device_id.empty() ? std::string(a[0].value.chardata) + "-" + a[1].value.chardata
-                                               : s.opt.device_id);
-    out->set_device_serial_number(out->device_id());
+    out->set_device_id(s.opt.device_id);
+    out->set_device_serial_number(s.opt.serial_number.empty() ? s.opt.device_id : s.opt.serial_number);
     std::lock_guard lk(s.m);
     out->set_previously_connected(s.connected);
     out->set_pon_ports(static_cast<uint32_t>(s.pons.size()));
@@ -602,7 +662,9 @@ Status Agent::GetDeviceInfo(Ctx*, const Empty*, oo::DeviceInfo* out) {
         auto* p = r->add_pools();
         p->set_type(type);
         p->set_sharing(sharing);
-        p->set_start(lo);
+        // OpenOLT reads a range start of 0 as unset (VOLTHA's resource
+        // manager then fails), and ONU-ID 0 is never handed out there.
+        p->set_start(std::max<uint32_t>(lo, 1));
         p->set_end(hi);
     };
     auto pon = s.pons.front();

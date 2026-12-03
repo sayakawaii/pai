@@ -37,6 +37,15 @@ TEST(VpaiOmciCodec, DecodesSetWithMaskOrderedValues) {
     EXPECT_EQ(r->envelope["attrs"]["administrative_state"], 1);
 }
 
+TEST(VpaiOmciCodec, DecodesOnu2gCurrentConnectivityMode) {
+    // The first Set of a typical initial MIB download (G.988 9.1.2, attribute 12).
+    auto f = frame(0x8016, 0x40 | kSet, 257, 0, {0x00, 0x10, 0x05});
+    auto r = decode_request(f.data(), f.size());
+    ASSERT_TRUE(r);
+    EXPECT_EQ(r->envelope["attr_mask"], 0x0010);
+    EXPECT_EQ(r->envelope["attrs"]["current_connectivity_mode"], 5);
+}
+
 TEST(VpaiOmciCodec, DecodesCreateFromSetByCreateAttributes) {
     // T-CONT has no set-by-create attributes; GEM port network CTP (268) does.
     const MeDef* me = find_me(268);

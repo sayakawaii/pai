@@ -22,7 +22,11 @@ struct Options {
     uint32_t pon_ports = 1;
     pai_pon_tech_t tech = PAI_PON_TECH_XGSPON;
     uint32_t nni_ports = 1;
-    std::string device_id;  // DeviceInfo.device_id; vendor-model if empty
+    // DeviceInfo.device_id, the OLT's MAC address (VOLTHA derives the
+    // OpenFlow datapath ID from it); empty: a locally administered MAC
+    // derived from the driver and its configuration.
+    std::string device_id;
+    std::string serial_number;  // DeviceInfo.device_serial_number; device_id if empty
 };
 
 class Agent final : public ::openolt::Openolt::Service {
@@ -42,6 +46,7 @@ public:
     ::grpc::Status EnableIndication(Ctx*, const Empty*, ::grpc::ServerWriter<::openolt::Indication>*) override;
     ::grpc::Status DisableOlt(Ctx*, const Empty*, Empty*) override;
     ::grpc::Status ReenableOlt(Ctx*, const Empty*, Empty*) override;
+    ::grpc::Status Reboot(Ctx*, const Empty*, Empty*) override;
     ::grpc::Status HeartbeatCheck(Ctx*, const Empty*, ::openolt::Heartbeat*) override;
     ::grpc::Status GetDeviceInfo(Ctx*, const Empty*, ::openolt::DeviceInfo*) override;
     ::grpc::Status EnablePonIf(Ctx*, const ::openolt::Interface*, Empty*) override;
@@ -73,5 +78,10 @@ private:
 // Hex-decodes an OmciMsg payload when it is hex text (VOLTHA's adapter sends
 // OMCI that way); anything else is taken as binary.
 std::vector<uint8_t> omci_payload(const std::string& pkt);
+
+// "aa:bb:cc:dd:ee:ff"
+bool is_mac(const std::string& s);
+// Stable locally administered unicast MAC for one driver instance.
+std::string derive_mac(const Options& options);
 
 }  // namespace pai::openolt

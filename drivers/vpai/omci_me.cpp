@@ -160,6 +160,10 @@ const std::vector<MeDef>& table() {
             {8, "mode", Kind::Uint, 1, kR},
             {9, "total_gem_port_number", Kind::Uint, 2, kR},
             {10, "sys_up_time", Kind::Uint, 4, kR},
+            {11, "connectivity_capability", Kind::Uint, 2, kR},
+            {12, "current_connectivity_mode", Kind::Uint, 1, kR | kW},
+            {13, "qos_configuration_flexibility", Kind::Uint, 2, kR},
+            {14, "priority_queue_scale_factor", Kind::Uint, 2, kR | kW},
         }},
         {262, "T-CONT", {
             {1, "alloc_id", Kind::Uint, 2, kR | kW},

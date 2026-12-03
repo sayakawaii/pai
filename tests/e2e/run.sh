@@ -16,7 +16,11 @@
 #   PAICTL_TESTS  bring-up checks (default: all of them)
 #   CLIENT        paictl (default), or openolt: run pai-openolt-agent on vpai
 #                 and drive it over gRPC with pai-openolt-e2e as VOLTHA's
-#                 openolt adapter would (OLTS=1 only)
+#                 openolt adapter would (OLTS=1 only), or voltha: run
+#                 VOLTHA (rw-core, openolt and openonu adapters) against one
+#                 pai-openolt-agent per OLT and check it with voltctl
+#   VOLTCTL       voltctl binary for CLIENT=voltha (default: voltctl)
+#   ONU_DONE      ONU state CLIENT=voltha waits for (see voltha/check.sh)
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -37,6 +41,10 @@ CLIENT="${CLIENT:-paictl}"
 if [[ "$CLIENT" == openolt ]]; then
   [[ "$OLTS" == 1 ]] || { echo "CLIENT=openolt runs one OLT"; exit 1; }
   [[ -x "$REPO/$BUILD_DIR/adapters/openolt/pai-openolt-agent" ]] || { echo "build $BUILD_DIR with gRPC first"; exit 1; }
+fi
+if [[ "$CLIENT" == voltha ]]; then
+  [[ -x "$REPO/$BUILD_DIR/adapters/openolt/pai-openolt-agent" ]] || { echo "build $BUILD_DIR with gRPC first"; exit 1; }
+  command -v "${VOLTCTL:-voltctl}" >/dev/null || { echo "voltctl not found (set VOLTCTL)"; exit 1; }
 fi
 
 WORK="$(mktemp -d)"
@@ -78,7 +86,17 @@ compose() {
     --profile multi-olt "$@"
 }
 
+vcompose() {
+  local profile=()
+  [[ "$OLTS" == 2 ]] && profile=(--profile multi-olt)
+  PAI_REPO="$REPO" PONS="$PONS" BUILD_DIR="$BUILD_DIR" PAI_DEV_IMAGE="$IMAGE" GOPON_NETWORK="${NETWORK:-gopon_default}" \
+    docker compose -f "$REPO/tests/e2e/voltha/docker-compose.yml" "${profile[@]}" "$@"
+}
+
 cleanup() {
+  if [[ "$CLIENT" == voltha && -z "${KEEP_STACK:-}" ]]; then
+    vcompose --profile multi-olt down >/dev/null 2>&1 || true
+  fi
   [[ -n "${KEEP_STACK:-}" ]] || compose stop "${SIMS[@]}" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
@@ -111,6 +129,15 @@ done
 compose up -d --no-build --force-recreate "${SIMS[@]}"
 sleep 3  # join the consumer groups before bring-up
 NETWORK="$(docker inspect gopon-redpanda --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}')"
+
+if [[ "$CLIENT" == voltha ]]; then
+  echo "running VOLTHA with pai-openolt-agent on $OLT_IDS: $ONUS ONUs over $PONS PONs each, network $NETWORK"
+  # Fresh etcd: VOLTHA keeps devices and adapter registrations there.
+  vcompose --profile multi-olt down >/dev/null 2>&1 || true
+  vcompose up -d >/dev/null
+  VOLTCTL="${VOLTCTL:-voltctl}" "$REPO/tests/e2e/voltha/check.sh" "$OLTS" "$ONUS" "$PONS" "$TIMEOUT"
+  exit
+fi
 
 if [[ "$CLIENT" == openolt ]]; then
   echo "running pai-openolt-agent on olt-1 and the OpenOLT client: $ONUS ONUs over $PONS PONs, network $NETWORK"
