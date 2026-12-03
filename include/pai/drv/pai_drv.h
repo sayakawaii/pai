@@ -464,6 +464,9 @@ typedef struct pai_notification_t {
             pai_object_id_t from; /* previously active port */
             pai_protection_switch_reason_t reason;
         } protection_switch;
+        /* Fixes the union's size so new notification payloads fit without
+         * changing sizeof(pai_notification_t). */
+        uint8_t reserved[64];
     } data;
 } pai_notification_t;
 

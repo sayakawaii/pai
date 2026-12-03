@@ -34,8 +34,9 @@ suite and the Kafka end-to-end test:
 | `src/core/` | metadata, driver loading, validation, event dispatch |
 | `drivers/vpai/` | virtual chip driver (C++17) |
 | `tools/paictl/` | command line client |
-| `tests/` | unit, conformance, e2e |
-| `docs/` | [design](docs/design.md), [object model](docs/object-model.md), [standards mapping](docs/standards-mapping.md), [SAI mapping](docs/sai-mapping.md), [ADRs](docs/adr) |
+| `tests/` | unit, conformance, package, e2e |
+| `examples/` | minimal C99 driver and application, built against an install |
+| `docs/` | [design](docs/design.md), [object model](docs/object-model.md), [standards mapping](docs/standards-mapping.md), [SAI mapping](docs/sai-mapping.md), [ABI policy](docs/abi-policy.md), [ADRs](docs/adr) |
 
 ## Build
 
@@ -107,12 +108,39 @@ int main() {
 }
 ```
 
+## Install
+
+```sh
+cmake --install build/dev --prefix /opt/pai
+```
+
+This installs the driver header, the `pai` module interfaces and core
+library, a CMake package and `pai-drv.pc`. A driver needs only the header:
+
+```cmake
+find_package(pai 0.2 REQUIRED)
+add_library(pai_drv_mychip SHARED mychip.c)
+target_link_libraries(pai_drv_mychip PRIVATE pai::drv_abi)
+install(TARGETS pai_drv_mychip DESTINATION ${PAI_DRIVER_DIR})
+```
+
+```sh
+cc -std=c99 -shared -fPIC $(pkg-config --cflags pai-drv) mychip.c -o libpai_drv_mychip.so
+```
+
+An application links `pai::core` and does `import pai;`. It must be built
+with the same compiler and with `CXX_EXTENSIONS OFF`. Complete examples are in
+[`examples/driver-skeleton`](examples/driver-skeleton) (C99) and
+[`examples/app`](examples/app), and `tests/package/run.sh` builds both
+against a staged install.
+
 ## Writing a driver
 
 Implement the functions in `pai_drv_api_t`, export
 `const pai_drv_api_t* pai_drv_get_api(void)`, and install the library as
-`libpai_drv_<name>.so` in `$PAI_DRIVER_PATH` or `<libdir>/pai`. Run the
-conformance suite against it:
+`libpai_drv_<name>.so` in `$PAI_DRIVER_PATH` or `<libdir>/pai`. The
+[ABI policy](docs/abi-policy.md) says what stays stable across releases.
+Run the conformance suite against it:
 
 ```sh
 PAI_CONFORMANCE_DRIVER=/path/libpai_drv_mychip.so PAI_CONFORMANCE_CONFIG="k=v,k=v" \

@@ -193,6 +193,9 @@ different major. Minor additions must be backward compatible:
 Vendor extensions use attribute IDs from `PAI_ATTR_CUSTOM_RANGE_START`
 (0x10000000); the core passes them through without metadata validation.
 
+The full set of rules, and what freezes at 1.0, is in
+[abi-policy.md](abi-policy.md).
+
 ## Warm restart (API 0.2)
 
 Modelled on SAI warm boot: a planned driver restart (software upgrade, crash

@@ -1,0 +1,11 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
+include("${CMAKE_CURRENT_LIST_DIR}/paiTargets.cmake")
+
+# Where drivers are looked up by short name (libpai_drv_<name>.so).
+set(PAI_DRIVER_DIR "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@/pai")
+
+check_required_components(pai)

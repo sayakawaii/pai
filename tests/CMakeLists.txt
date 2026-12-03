@@ -1,6 +1,11 @@
 find_package(GTest REQUIRED)
 include(GoogleTest)
 
+# Install into a staging prefix and build the examples against it.
+add_test(NAME package_install_and_examples
+  COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/package/run.sh ${PROJECT_BINARY_DIR})
+set_tests_properties(package_install_and_examples PROPERTIES LABELS package TIMEOUT 600)
+
 # The southbound header must stay plain C99 so any vendor toolchain can use it.
 add_library(pai_c99_check OBJECT unit/c99_header_check.c)
 set_target_properties(pai_c99_check PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
@@ -12,6 +17,7 @@ add_executable(pai_unit_tests
   unit/metadata_test.cpp
   unit/async_test.cpp
   unit/context_test.cpp
+  unit/abi_layout_test.cpp
   $<TARGET_OBJECTS:pai_c99_check>)
 target_compile_features(pai_unit_tests PRIVATE cxx_std_26)
 target_link_libraries(pai_unit_tests PRIVATE pai::core GTest::gtest_main)

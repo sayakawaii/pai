@@ -1,0 +1,8 @@
+prefix=${pcfiledir}/@PAI_PC_TO_PREFIX@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+driverdir=${prefix}/@CMAKE_INSTALL_LIBDIR@/pai
+
+Name: pai-drv
+Description: PAI southbound driver ABI (C99 header)
+Version: @PROJECT_VERSION@
+Cflags: -I${includedir}
