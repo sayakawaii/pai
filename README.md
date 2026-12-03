@@ -36,7 +36,7 @@ suite and the Kafka end-to-end test:
 | `tools/paictl/` | command line client |
 | `tests/` | unit, conformance, package, e2e |
 | `examples/` | minimal C99 driver and application, built against an install |
-| `docs/` | [design](docs/design.md), [object model](docs/object-model.md), [standards mapping](docs/standards-mapping.md), [SAI mapping](docs/sai-mapping.md), [ABI policy](docs/abi-policy.md), [conformance](docs/conformance.md), [ADRs](docs/adr) |
+| `docs/` | [driver spec](docs/spec.md), [design](docs/design.md), [object model](docs/object-model.md), [standards mapping](docs/standards-mapping.md), [SAI mapping](docs/sai-mapping.md), [ABI policy](docs/abi-policy.md), [conformance](docs/conformance.md), [ADRs](docs/adr) |
 
 ## Build
 
@@ -139,7 +139,9 @@ against a staged install.
 Implement the functions in `pai_drv_api_t`, export
 `const pai_drv_api_t* pai_drv_get_api(void)`, and install the library as
 `libpai_drv_<name>.so` in `$PAI_DRIVER_PATH` or `<libdir>/pai`. The
-[ABI policy](docs/abi-policy.md) says what stays stable across releases.
+[driver specification](docs/spec.md) states the required behaviour (MUST /
+SHOULD, clause by clause), and the [ABI policy](docs/abi-policy.md) what stays
+stable across releases.
 Run the conformance suite against it:
 
 ```sh

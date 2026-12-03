@@ -70,6 +70,9 @@ class Report : public ::testing::EmptyTestEventListener {
                     }
                 (status == "passed" ? r.passed : status == "failed" ? r.failed : r.skipped)++;
                 nlohmann::json tj = {{"name", std::string(suite->name()) + "." + info->name()}, {"status", status}};
+                for (int k = 0; k < res->test_property_count(); ++k)
+                    if (const auto& p = res->GetTestProperty(k); std::string(p.key()) == "clauses")
+                        tj["clauses"] = p.value();
                 if (!note.empty() && status != "passed") tj["note"] = note;
                 r.tests.push_back(std::move(tj));
             }

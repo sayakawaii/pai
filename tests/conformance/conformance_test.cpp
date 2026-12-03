@@ -230,6 +230,9 @@ protected:
 // Tiers (see report.cpp): Core, Alarms, Flows, Protection, WarmRestart.
 using Core = Conformance;
 
+// Spec clauses (docs/spec.md) a test checks; carried into the report.
+#define CLAUSES(list) ::testing::Test::RecordProperty("clauses", list)
+
 #define REQUIRE_FIXTURE(action) \
     if (!fixture(action)) GTEST_SKIP() << "fixture cannot perform " #action
 
@@ -246,6 +249,7 @@ pai::Task<bool> expect_event(pai::Subscription& sub, auto pred, pai::Clock::dura
 }
 
 TEST_F(Core, ReportsIdentityAndCapabilities) {
+    CLAUSES("S-3.4 S-5.2 S-6.5");
     auto vendor = ctx_->olt_attr(PAI_OLT_ATTR_VENDOR);
     ASSERT_TRUE(vendor);
     EXPECT_FALSE(std::get<std::string>(*vendor).empty());
@@ -260,6 +264,7 @@ TEST_F(Core, ReportsIdentityAndCapabilities) {
 }
 
 TEST_F(Core, DiscoversActivatesAndProvisions) {
+    CLAUSES("S-7.1 S-8.2 S-8.3 S-8.4 S-8.9");
     auto p = pon();
     auto onu = run(activate_one(p, 1));
     ASSERT_TRUE(onu);
@@ -283,6 +288,7 @@ TEST_F(Core, DiscoversActivatesAndProvisions) {
 }
 
 TEST_F(Core, EnforcesIdRangesAndUniqueness) {
+    CLAUSES("S-5.5");
     auto p = pon();
     auto sn = *pai::SerialNumber::parse("TEST00000001");
     auto out_of_range = p.create_onu({.serial = sn, .onu_id = 1021});
@@ -298,6 +304,7 @@ TEST_F(Core, EnforcesIdRangesAndUniqueness) {
 }
 
 TEST_F(Core, RemoveRespectsDependencies) {
+    CLAUSES("S-5.1 S-5.4");
     auto p = pon();
     auto onu = p.create_onu({.serial = *pai::SerialNumber::parse("TEST00000003"), .onu_id = 7});
     ASSERT_TRUE(onu);
@@ -313,6 +320,7 @@ TEST_F(Core, RemoveRespectsDependencies) {
 }
 
 TEST_F(Core, OmciPassthroughMibUpload) {
+    CLAUSES("S-10.1");
     auto p = pon();
     auto onu = run(activate_one(p, 2));
     ASSERT_TRUE(onu);
@@ -345,6 +353,7 @@ TEST_F(Core, OmciPassthroughMibUpload) {
 }
 
 TEST_F(Alarms, LosRaisedAndClearedOnRecovery) {
+    CLAUSES("S-8.7 S-9.3");
     REQUIRE_FIXTURE(PAI_FIXTURE_ONU_LOS);
     auto p = pon();
     auto onu = run(activate_one(p, 3));
@@ -363,6 +372,7 @@ TEST_F(Alarms, LosRaisedAndClearedOnRecovery) {
 }
 
 TEST_F(Alarms, DyingGaspOnPowerOffAndRecoveryOnPowerOn) {
+    CLAUSES("S-8.7 S-9.3");
     REQUIRE_FIXTURE(PAI_FIXTURE_ONU_POWER_OFF);
     auto p = pon();
     auto onu = run(activate_one(p, 4));
@@ -388,6 +398,7 @@ TEST_F(Alarms, DyingGaspOnPowerOffAndRecoveryOnPowerOn) {
 }
 
 TEST_F(Core, PasswordMismatchFailsActivation) {
+    CLAUSES("S-8.5");
     auto p = pon(pai::AuthMode::Password);
     auto sub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuDiscovered)});
     auto sns = run(discover(sub, 1));
@@ -403,6 +414,7 @@ TEST_F(Core, PasswordMismatchFailsActivation) {
 }
 
 TEST_F(Core, PasswordMatchActivates) {
+    CLAUSES("S-8.4");
     auto p = pon(pai::AuthMode::Password);
     auto sub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuDiscovered)});
     auto sns = run(discover(sub, 1));
@@ -414,6 +426,7 @@ TEST_F(Core, PasswordMatchActivates) {
 }
 
 TEST_F(Core, AdminDownDeactivates) {
+    CLAUSES("S-8.6");
     auto p = pon();
     auto onu = run(activate_one(p, 12));
     ASSERT_TRUE(onu);
@@ -422,6 +435,7 @@ TEST_F(Core, AdminDownDeactivates) {
 }
 
 TEST_F(Alarms, FeederCutWithoutProtectionLosesOnus) {
+    CLAUSES("S-8.1 S-9.3");
     REQUIRE_FIXTURE(PAI_FIXTURE_FEEDER_CUT);
     auto p = pon();
     auto onu = run(activate_one(p, 13));
@@ -474,6 +488,7 @@ protected:
 };
 
 TEST_F(Protection, SwitchesOnSignalFailAndReverts) {
+    CLAUSES("S-8.15 S-8.16 S-8.17");
     REQUIRE_FIXTURE(PAI_FIXTURE_FEEDER_CUT);
     REQUIRE_FIXTURE(PAI_FIXTURE_FEEDER_RESTORE);
     auto w = pon();
@@ -524,6 +539,7 @@ TEST_F(Protection, SwitchesOnSignalFailAndReverts) {
 }
 
 TEST_F(Protection, OperatorCommands) {
+    CLAUSES("S-5.4 S-8.15 S-8.17");
     auto w = pon();
     auto p = protect_port();
     auto g = ctx_->create_protection_group({.working = w.id(), .protect = p.id(), .revertive = false});
@@ -585,6 +601,7 @@ pai::Task<std::size_t> bring_up(pai::Context& c, std::size_t n, std::set<pai::Ob
 }
 
 TEST(MultiOlt, ContextsShareOneRunLoop) {
+    CLAUSES("S-2.5");
     if (std::getenv("PAI_CONFORMANCE_CONFIG")) GTEST_SKIP() << "needs two loopback instances";
     pai::RunLoop loop;
     std::vector<std::unique_ptr<pai::Context>> olts;
@@ -646,6 +663,7 @@ protected:
 };
 
 TEST_F(Flows, CreateAndReadBack) {
+    CLAUSES("S-6.2 S-6.3 S-6.5");
     auto g = gem(1, 1025);
     auto f = g.create_flow({.direction = pai::FlowDirection::Upstream,
                             .match_outer_vid = 10,
@@ -680,6 +698,7 @@ TEST_F(Flows, CreateAndReadBack) {
 }
 
 TEST_F(Flows, RejectsInvalidRules) {
+    CLAUSES("S-8.12");
     auto g = gem(1, 1025);
     auto mc = gem(1, 1026, pai::GemDirection::Downstream);
     const auto status = [](const pai::Expected<pai::Flow>& r) { return r ? pai::Status::Success : r.error().status; };
@@ -713,6 +732,7 @@ TEST_F(Flows, RejectsInvalidRules) {
 }
 
 TEST_F(Flows, ClassifiersAreUniquePerScope) {
+    CLAUSES("S-8.14");
     auto a1 = gem(1, 1025), a2 = gem(1, 1026), b1 = gem(2, 1027);
     ASSERT_TRUE(a1.create_flow(upstream(10)));
     // Upstream scope is the ONU: another GEM port of ONU 1 cannot take the same frames ...
@@ -737,6 +757,7 @@ TEST_F(Flows, ClassifiersAreUniquePerScope) {
 }
 
 TEST_F(Flows, GemPortDependenciesAndBridgePort) {
+    CLAUSES("S-5.4 S-5.5 S-8.11");
     auto g = gem(1, 1025), other = gem(1, 1026);
     constexpr std::uint64_t kBridgePort = 0x3a000000000001;
     ASSERT_TRUE(g.set_sai_bridge_port(kBridgePort));
@@ -795,6 +816,7 @@ protected:
 };
 
 TEST_F(WarmRestart, ColdStartWithoutSavedState) {
+    CLAUSES("S-3.8");
     auto c = open(true);
     ASSERT_TRUE(c);
     EXPECT_FALSE(c->warm_booted());
@@ -802,6 +824,7 @@ TEST_F(WarmRestart, ColdStartWithoutSavedState) {
 }
 
 TEST_F(WarmRestart, KeepsOnusOperationalAndObjectIds) {
+    CLAUSES("S-3.7 S-3.8 S-3.9 S-3.10 S-3.11");
     auto prof = ctx_->create_dba_profile({.assured_bps = 1'000'000, .max_bps = 10'000'000});
     ASSERT_TRUE(prof);
     auto p = pon();
@@ -855,6 +878,7 @@ TEST_F(WarmRestart, KeepsOnusOperationalAndObjectIds) {
 }
 
 TEST_F(WarmRestart, ReconcilesFlowsAndBridgePorts) {
+    CLAUSES("S-3.9 S-3.10");
     auto prof = ctx_->create_dba_profile({.max_bps = 10'000'000});
     ASSERT_TRUE(prof);
     auto p = pon();

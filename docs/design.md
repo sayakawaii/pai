@@ -101,7 +101,8 @@ Notifications flow up through one callback registered at `initialize`. The
 core copies the payload and marshals it onto the application's `RunLoop`, so
 application code never runs on a driver thread.
 
-See [ADR 0002](adr/0002-two-layer-abi.md).
+The normative contract for drivers is [spec.md](spec.md). See also
+[ADR 0002](adr/0002-two-layer-abi.md).
 
 ## Concurrency model
 

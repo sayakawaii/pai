@@ -1,6 +1,6 @@
 # Driver conformance
 
-`pai-conformance` checks a driver against the behaviour PAI defines. It is a
+`pai-conformance` checks a driver against the [driver specification](spec.md). It is a
 GoogleTest program built from `tests/conformance` and installed to `bin/`. It
 groups its tests into tiers, and a driver claims a tier for an API version
 when every test in that tier passes.
@@ -90,5 +90,5 @@ PAI conformance: PAI vpai virtual OLT (driver vpai 0.2.0)
 
 With `PAI_CONFORMANCE_REPORT`, the same summary is written as JSON, with the
 API version, the driver identity (`PAI_OLT_ATTR_VENDOR`, `_MODEL`,
-`_DRIVER_VERSION`), the fixture, and every test's status plus the reason for
-each skip or failure. Submit the JSON report with a conformance claim.
+`_DRIVER_VERSION`), the fixture, and every test's status, the spec clauses
+it covers, and the reason for each skip or failure. Submit the JSON report with a conformance claim.
