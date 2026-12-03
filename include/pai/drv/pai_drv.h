@@ -28,12 +28,13 @@ extern "C" {
 /* ------------------------------------------------------------------------ */
 
 #define PAI_API_VERSION_MAJOR 0
-#define PAI_API_VERSION_MINOR 2
+#define PAI_API_VERSION_MINOR 3
 #define PAI_API_VERSION ((PAI_API_VERSION_MAJOR << 16) | PAI_API_VERSION_MINOR)
 
 /* Minor version that introduced a feature; members of pai_drv_api_t added
  * after 0.1 may only be read when the driver's minor is at least this. */
 #define PAI_API_MINOR_WARM_RESTART 2
+#define PAI_API_MINOR_PM 3 /* PHY counters, SD/SF alarms, GEM port stats */
 
 /* Symbol every driver library must export. */
 #define PAI_DRV_ENTRY_SYMBOL "pai_drv_get_api"
@@ -158,6 +159,8 @@ typedef enum pai_onu_alarm_t {
     PAI_ONU_ALARM_SUF = 3,        /* start-up failure                         */
     PAI_ONU_ALARM_DF = 4,         /* deactivation failure                     */
     PAI_ONU_ALARM_AUTH_FAIL = 5,  /* registration ID mismatch                 */
+    PAI_ONU_ALARM_SD = 6,         /* SDi: upstream BER above SD threshold (0.3) */
+    PAI_ONU_ALARM_SF = 7,         /* SFi: upstream BER above SF threshold (0.3) */
     PAI_ONU_ALARM_MAX
 } pai_onu_alarm_t;
 
@@ -242,6 +245,11 @@ typedef enum pai_pon_port_attr_t {
     PAI_PON_PORT_ATTR_MAX_ALLOC_ID = 13,    /* u16 RO                            */
     PAI_PON_PORT_ATTR_MIN_GEM_ID = 14,      /* u16 RO                            */
     PAI_PON_PORT_ATTR_MAX_GEM_ID = 15,      /* u16 RO                            */
+    /* u32 CS: signal fail at upstream BER >= 10^-value, 3..8, default 5 (0.3) */
+    PAI_PON_PORT_ATTR_SF_THRESHOLD = 16,
+    /* u32 CS: signal degrade at BER >= 10^-value, 4..10, default 9, greater
+     * than SF_THRESHOLD (0.3) */
+    PAI_PON_PORT_ATTR_SD_THRESHOLD = 17,
     PAI_PON_PORT_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
 } pai_pon_port_attr_t;
 
@@ -379,7 +387,14 @@ typedef enum pai_pon_port_stat_t {
     PAI_PON_PORT_STAT_SN_RX = 2,
     PAI_PON_PORT_STAT_OMCI_TX = 3,
     PAI_PON_PORT_STAT_OMCI_RX = 4,
-    PAI_PON_PORT_STAT_DBA_CYCLES = 5
+    PAI_PON_PORT_STAT_DBA_CYCLES = 5,
+    /* 0.3: sums of the ONU PHY counters below over every ONU on the port. */
+    PAI_PON_PORT_STAT_US_BITS = 6,
+    PAI_PON_PORT_STAT_US_FEC_CODEWORDS = 7,
+    PAI_PON_PORT_STAT_US_FEC_CORRECTED_CODEWORDS = 8,
+    PAI_PON_PORT_STAT_US_FEC_UNCORRECTABLE_CODEWORDS = 9,
+    PAI_PON_PORT_STAT_US_BIP_ERRORS = 10,
+    PAI_PON_PORT_STAT_US_HEC_ERRORS = 11
 } pai_pon_port_stat_t;
 
 typedef enum pai_onu_stat_t {
@@ -388,13 +403,30 @@ typedef enum pai_onu_stat_t {
     PAI_ONU_STAT_OMCI_TX = 2,
     PAI_ONU_STAT_OMCI_RX = 3,
     PAI_ONU_STAT_PLOAM_RX = 4,
-    PAI_ONU_STAT_KEY_ROTATIONS = 5
+    PAI_ONU_STAT_KEY_ROTATIONS = 5,
+    /* 0.3: upstream PHY counters for this ONU's bursts, measured at the OLT. */
+    PAI_ONU_STAT_US_BITS = 6,                    /* bits received               */
+    PAI_ONU_STAT_FEC_CODEWORDS = 7,              /* FEC codewords received      */
+    PAI_ONU_STAT_FEC_CORRECTED_CODEWORDS = 8,
+    PAI_ONU_STAT_FEC_UNCORRECTABLE_CODEWORDS = 9,
+    PAI_ONU_STAT_FEC_CORRECTED_SYMBOLS = 10,     /* bits for LDPC (G.9804)      */
+    PAI_ONU_STAT_BIP_ERRORS = 11,                /* BIP-8, G-PON only           */
+    PAI_ONU_STAT_HEC_ERRORS = 12                 /* GEM / XGEM header errors    */
 } pai_onu_stat_t;
 
 typedef enum pai_tcont_stat_t {
     PAI_TCONT_STAT_GRANTED_BYTES = 0,
     PAI_TCONT_STAT_REPORTED_BYTES = 1
 } pai_tcont_stat_t;
+
+/* 0.3; G.988 GEM port network CTP PM, seen from the OLT. */
+typedef enum pai_gem_port_stat_t {
+    PAI_GEM_PORT_STAT_US_FRAMES = 0,  /* GEM frames received              */
+    PAI_GEM_PORT_STAT_US_BYTES = 1,   /* payload bytes received           */
+    PAI_GEM_PORT_STAT_DS_FRAMES = 2,  /* GEM frames transmitted           */
+    PAI_GEM_PORT_STAT_DS_BYTES = 3,   /* payload bytes transmitted        */
+    PAI_GEM_PORT_STAT_KEY_ERRORS = 4  /* frames with an unknown key index */
+} pai_gem_port_stat_t;
 
 /* ------------------------------------------------------------------------ */
 /* Capabilities                                                             */

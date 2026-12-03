@@ -13,7 +13,7 @@ key exchange; the application manages objects and reacts to events.
 - `vpai`: a virtual chip that speaks gopon's PLOAM/OMCI/DBA JSON over Kafka
   (or an in-process loopback) for testing without hardware.
 
-API 0.2 features, all implemented in vpai and covered by the conformance
+Features since 0.1, all implemented in vpai and covered by the conformance
 suite and the Kafka end-to-end test:
 
 - Warm restart: save the driver state, restart without touching the ONUs,
@@ -24,6 +24,11 @@ suite and the Kafka end-to-end test:
 - Flows and SAI: IEEE 802.1Q classifier and tag operations on GEM ports,
   with each GEM port bound to a SAI bridge port; the forwarding side stays
   in SAI ([mapping](docs/sai-mapping.md)).
+- G.988 binary OMCI (0.3 in vpai): 44-octet baseline messages at the PAI
+  boundary, translated to the simulator's envelope inside vpai.
+- PHY performance monitoring (0.3): upstream FEC, BIP-8 and HEC counters per
+  ONU and PON port, GEM port counters, SD / SF alarms against configurable
+  BER thresholds, rogue ONU and deactivation failure detection.
 
 ## Layout
 
@@ -71,7 +76,8 @@ ports):
   given a T-CONT, a GEM port bound to a SAI bridge port and two flows, and
   MIB-uploaded over OMCI. Per-ONU activation p99 is 661 ms.
 - LOS (`inject_los`) and dying gasp (`onu_power_off`) are both reported, and
-  the ONUs re-activate.
+  the ONUs re-activate. An ONU ignoring Deactivate_ONU-ID raises DF, which
+  clears once it complies.
 - A Type-B switchover of 64 ONUs switches in under 100 ms, with all of them
   back in O5 within about 120 ms and no LOS.
 - A warm restart under the live PON keeps all 1024 ONUs in O5 with the same
@@ -118,7 +124,7 @@ This installs the driver header, the `pai` module interfaces and core
 library, a CMake package and `pai-drv.pc`. A driver needs only the header:
 
 ```cmake
-find_package(pai 0.2 REQUIRED)
+find_package(pai 0.3 REQUIRED)
 add_library(pai_drv_mychip SHARED mychip.c)
 target_link_libraries(pai_drv_mychip PRIVATE pai::drv_abi)
 install(TARGETS pai_drv_mychip DESTINATION ${PAI_DRIVER_DIR})

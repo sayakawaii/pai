@@ -33,7 +33,20 @@ typedef enum pai_fixture_action_t {
     PAI_FIXTURE_ONU_POWER_ON = 2,
     /* The feeder fibre between the PON port and the splitter is cut. */
     PAI_FIXTURE_FEEDER_CUT = 3,
-    PAI_FIXTURE_FEEDER_RESTORE = 4
+    PAI_FIXTURE_FEEDER_RESTORE = 4,
+    /* The ONU's upstream path degrades to a pre-FEC bit error rate of about
+     * 10^-7: above the default SD threshold (10^-9), below SF (10^-5). */
+    PAI_FIXTURE_ONU_SIGNAL_DEGRADE = 5,
+    /* Upstream bit error rate of about 10^-4: above the default SF threshold. */
+    PAI_FIXTURE_ONU_SIGNAL_FAIL = 6,
+    /* The upstream path is clean again. */
+    PAI_FIXTURE_ONU_SIGNAL_RESTORE = 7,
+    /* The ONU's transmitter stays on outside its grants (rogue ONU). */
+    PAI_FIXTURE_ONU_ROGUE_START = 8,
+    PAI_FIXTURE_ONU_ROGUE_STOP = 9,
+    /* The ONU stops acting on Deactivate_ONU-ID, and starts again. */
+    PAI_FIXTURE_ONU_IGNORE_DEACTIVATE = 10,
+    PAI_FIXTURE_ONU_OBEY_DEACTIVATE = 11
 } pai_fixture_action_t;
 
 /* What an action applies to. The ONU fields are unset for feeder actions. */

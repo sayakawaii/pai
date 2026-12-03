@@ -57,8 +57,12 @@ Parent: OLT. One per channel termination (per wavelength pair for NG-PON2).
 | los_threshold | u32 | CS | missed probes before LOS |
 | onu_count | u32 | RO | |
 | min/max_onu_id, min/max_alloc_id, min/max_gem_id | u16 | RO | technology ranges |
+| sf_threshold | u32 | CS | 0.3: SF at upstream BER 10^-n, 3..8, default 5 |
+| sd_threshold | u32 | CS | 0.3: SD at upstream BER 10^-n, 4..10, default 9, above sf_threshold |
 
-Stats: ds_ploam_tx, us_ploam_rx, sn_rx, omci_tx, omci_rx, dba_cycles.
+Stats: ds_ploam_tx, us_ploam_rx, sn_rx, omci_tx, omci_rx, dba_cycles; 0.3: us_bits,
+us_fec_codewords, us_fec_corrected_codewords, us_fec_uncorrectable_codewords,
+us_bip_errors (G-PON), us_hec_errors, summed over the port's ONUs.
 
 ## Onu
 
@@ -79,7 +83,10 @@ allowed.
 | power_mw | u32 | RO | last Power_Consumption_Report |
 | last_fail | u32 | RO | last activation failure reason |
 
-Stats: activations, los_events, omci_tx, omci_rx, ploam_rx, key_rotations.
+Stats: activations, los_events, omci_tx, omci_rx, ploam_rx, key_rotations; 0.3
+upstream PHY: us_bits, fec_codewords, fec_corrected_codewords,
+fec_uncorrectable_codewords, fec_corrected_symbols, bip_errors (G-PON),
+hec_errors.
 
 ## Tcont
 
@@ -170,7 +177,7 @@ and per PON port for downstream (`ITEM_ALREADY_EXISTS`).
 | ONU_DISCOVERED | NULL | serial number, upstream line rate |
 | ONU_STATE_CHANGE | ONU | from, to (reaching O5 is "OnuActivated") |
 | ONU_ACTIVATION_FAILED | ONU | timeout, auth, admin-down, ID conflict |
-| ONU_ALARM | ONU | LOS, dying gasp, rogue, SUF, DF, auth failure; raised/cleared |
+| ONU_ALARM | ONU | LOS, dying gasp, rogue, SUF, DF, auth failure, SD, SF; raised/cleared |
 | OMCI_RX | ONU | raw OMCI bytes |
 | KEY_ROTATED | ONU | key index |
 | PON_STATE_CHANGE | PON | oper status |

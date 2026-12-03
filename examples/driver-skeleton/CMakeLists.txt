@@ -4,7 +4,7 @@
 cmake_minimum_required(VERSION 3.16)
 project(pai_driver_skeleton LANGUAGES C)
 
-find_package(pai 0.2 REQUIRED)
+find_package(pai 0.3 REQUIRED)
 
 add_library(pai_drv_skeleton SHARED skeleton.c)
 set_target_properties(pai_drv_skeleton PROPERTIES

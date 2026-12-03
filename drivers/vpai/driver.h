@@ -22,6 +22,7 @@
 
 #include "codec.h"
 #include "omci_codec.h"
+#include "phy.h"
 #include "transport.h"
 
 namespace vpai {
@@ -42,6 +43,8 @@ struct PonObj {
     std::uint32_t key_rotate_sec = 0;
     std::uint32_t keepalive_ms = 2000;
     std::uint32_t los_threshold = 3;
+    std::uint32_t sf_threshold = 5;  // BER 10^-n
+    std::uint32_t sd_threshold = 9;
     pai_object_id_t group = 0;  // protection group this port belongs to
     bool trunk_fail = false;    // emulated feeder fibre cut
     std::uint8_t seq = 0;
@@ -56,6 +59,7 @@ struct PonObj {
     std::map<Sn, Clock::time_point> last_seen;
     std::map<Sn, Clock::time_point> discovered_at;
     std::array<std::uint64_t, 6> stats{};
+    phy::Pm pm;  // all ONUs, including removed ones
 };
 
 // A binary MIB upload in progress: the driver fetches the ONU's MIB in the
@@ -94,6 +98,16 @@ struct OnuObj {
     std::vector<pai_object_id_t> tconts;
     std::array<std::uint64_t, 6> stats{};
     OmciUpload upload;
+    phy::Pm pm;
+    phy::Detector sd, sf;
+    // Checking that a deactivated ONU went quiet (G.984.3 DFi): each round
+    // sends Deactivate_ONU-ID and a probe on the old ONU-ID.
+    struct {
+        bool active = false;
+        int sent = 0;
+        Clock::time_point probe{};
+        Clock::time_point deadline{};
+    } deact;
 };
 
 struct TcontObj {
@@ -120,6 +134,14 @@ struct GemObj {
     bool encrypted = false;
     std::uint64_t sai_bridge_port = 0;
     std::vector<pai_object_id_t> flows;
+    std::uint64_t us_bytes = 0;
+};
+
+// Optical impairments of one physical ONU (VPAI_OLT_ATTR_IMPAIR).
+struct Impair {
+    double ber = 0;
+    bool rogue = false;
+    bool ignore_deactivate = false;
 };
 
 struct FlowObj {
@@ -298,6 +320,12 @@ private:
     void lose_onu(PonObj& pon, OnuObj& onu, bool send_deactivate);
     void assign_alloc(PonObj& pon, OnuObj& onu, TcontObj& t, Clock::time_point now);
     void rotate_key(PonObj& pon, OnuObj& onu);
+    // Deactivate_ONU-ID, unless the impaired ONU ignores it.
+    void deactivate(PonObj& pon, OnuObj& onu);
+    void start_deact_check(PonObj& pon, OnuObj& onu, Clock::time_point now);
+    void deact_check(PonObj& pon, OnuObj& onu, Clock::time_point now);
+    void run_phy(PonObj& pon);
+    pai_status_t set_impair(const pai_u8_list_t& v);
     void set_state(OnuObj& onu, pai_onu_state_t to);
     void set_alarm(OnuObj& onu, pai_onu_alarm_t alarm, bool raised);
     void set_tcont_state(OnuObj& onu, TcontObj& t, pai_tcont_state_t s);
@@ -338,6 +366,7 @@ private:
     bool reconciling_ = false;
     Clock::time_point reconcile_deadline_{};
     std::set<pai_object_id_t> unconfirmed_;
+    std::map<Sn, Impair> impair_;
     std::uint64_t command_seq_ = 0;
     std::mt19937 rng_{42};
 };

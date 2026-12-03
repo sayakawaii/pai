@@ -11,6 +11,7 @@ add_library(pai_drv_vpai SHARED
   loopback.cpp
   omci_codec.cpp
   omci_me.cpp
+  phy.cpp
   flow.cpp
   protection.cpp
   warm.cpp)

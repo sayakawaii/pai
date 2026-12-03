@@ -107,7 +107,7 @@ void Driver::stop() {
         for (auto& [_, onu] : onus_) {
             if (onu.step == Step::Idle || onu.step == Step::WaitAssignAck) continue;
             auto& pon = pons_.at(onu.pon);
-            if (pon.admin) send_ploam(pon, onu.id, ds::kDeactivateOnuId, "deactivate_onu_id", json{{"mode", 0}});
+            if (pon.admin) deactivate(pon, onu);
         }
     }
     halt();
@@ -449,8 +449,7 @@ pai_status_t Driver::remove_locked(pai_object_id_t oid) {
             rc = PAI_STATUS_OBJECT_IN_USE;
         } else {
             auto& pon = pons_.at(onu.pon);
-            if (onu.step != Step::Idle) send_ploam(pon, onu.id, ds::kDeactivateOnuId, "deactivate_onu_id",
-                                                    json{{"mode", 0}});
+            if (onu.step != Step::Idle) deactivate(pon, onu);
             pon.by_sn.erase(onu.sn);
             pon.by_id.erase(onu.id);
             onus_.erase(it);
@@ -515,6 +514,8 @@ pai_status_t Driver::set(pai_object_id_t oid, const pai_attribute_t* attr) {
                     tr_->send(topic::kCommands, cfg_.olt_id, cmd.dump());
                     rc = PAI_STATUS_SUCCESS;
                 }
+            } else if (attr->id == VPAI_OLT_ATTR_IMPAIR) {
+                rc = set_impair(attr->value.u8list);
             } else {
                 rc = PAI_STATUS_ATTR_NOT_SETTABLE;
             }
@@ -604,6 +605,16 @@ pai_status_t Driver::set_pon(PonObj& pon, const pai_attribute_t& a) {
         if (a.value.u32 == 0) return PAI_STATUS_INVALID_ATTR_VALUE;
         pon.los_threshold = a.value.u32;
         return PAI_STATUS_SUCCESS;
+    case PAI_PON_PORT_ATTR_SF_THRESHOLD:
+        if (a.value.u32 < 3 || a.value.u32 > 8 || a.value.u32 >= pon.sd_threshold)
+            return PAI_STATUS_INVALID_ATTR_VALUE;
+        pon.sf_threshold = a.value.u32;
+        return PAI_STATUS_SUCCESS;
+    case PAI_PON_PORT_ATTR_SD_THRESHOLD:
+        if (a.value.u32 < 4 || a.value.u32 > 10 || a.value.u32 <= pon.sf_threshold)
+            return PAI_STATUS_INVALID_ATTR_VALUE;
+        pon.sd_threshold = a.value.u32;
+        return PAI_STATUS_SUCCESS;
     case PAI_PON_PORT_ATTR_INDEX:
     case PAI_PON_PORT_ATTR_TECH:
         return PAI_STATUS_ATTR_NOT_SETTABLE;
@@ -625,13 +636,17 @@ pai_status_t Driver::set_onu(OnuObj& onu, const pai_attribute_t& a) {
         onu.admin = a.value.booldata;
         onu.auth_blocked = false;
         if (onu.admin) {
+            onu.deact.active = false;
             // Start right away when the ONU is already announcing itself.
             auto seen = pon.last_seen.find(onu.sn);
             if (pon.admin && seen != pon.last_seen.end() && now - seen->second < std::chrono::seconds(2))
                 start_activation(pon, onu, now);
         } else {
             const bool mid = onu.step != Step::Idle && onu.step != Step::Active;
-            if (onu.step != Step::Idle) lose_onu(pon, onu, true);
+            if (onu.step != Step::Idle) {
+                lose_onu(pon, onu, true);
+                start_deact_check(pon, onu, now);
+            }
             if (mid) activation_failed(pon, onu, PAI_ACTIVATION_FAIL_ADMIN_DOWN);
         }
         return PAI_STATUS_SUCCESS;
@@ -662,7 +677,7 @@ pai_status_t Driver::get_one(pai_object_id_t oid, pai_attribute_t& a) {
         case PAI_OLT_ATTR_OMCI_FORMAT:
             v.u32 = cfg_.omci_binary ? PAI_OMCI_FORMAT_G988_BINARY : PAI_OMCI_FORMAT_JSON;
             return PAI_STATUS_SUCCESS;
-        case PAI_OLT_ATTR_DRIVER_VERSION: put_chars(a, "0.2.0"); return PAI_STATUS_SUCCESS;
+        case PAI_OLT_ATTR_DRIVER_VERSION: put_chars(a, "0.3.0"); return PAI_STATUS_SUCCESS;
         case PAI_OLT_ATTR_WARM_BOOT: v.booldata = warm_boot_; return PAI_STATUS_SUCCESS;
         case PAI_OLT_ATTR_RECONCILING: v.booldata = reconciling_; return PAI_STATUS_SUCCESS;
         case VPAI_OLT_ATTR_TRANSPORT: put_chars(a, tr_->describe()); return PAI_STATUS_SUCCESS;
@@ -689,6 +704,8 @@ pai_status_t Driver::get_one(pai_object_id_t oid, pai_attribute_t& a) {
         case PAI_PON_PORT_ATTR_MAX_ALLOC_ID: v.u16 = r.alloc_max; break;
         case PAI_PON_PORT_ATTR_MIN_GEM_ID: v.u16 = r.gem_min; break;
         case PAI_PON_PORT_ATTR_MAX_GEM_ID: v.u16 = r.gem_max; break;
+        case PAI_PON_PORT_ATTR_SF_THRESHOLD: v.u32 = p.sf_threshold; break;
+        case PAI_PON_PORT_ATTR_SD_THRESHOLD: v.u32 = p.sd_threshold; break;
         case VPAI_PON_ATTR_TRUNK_FAIL: v.booldata = p.trunk_fail; break;
         default: return PAI_STATUS_INVALID_ATTRIBUTE;
         }
@@ -774,11 +791,50 @@ pai_status_t Driver::stats(pai_object_id_t oid, std::uint32_t count, const pai_s
         }
         return PAI_STATUS_SUCCESS;
     };
-    if (auto it = pons_.find(oid); it != pons_.end()) return read(it->second.stats);
-    if (auto it = onus_.find(oid); it != onus_.end()) return read(it->second.stats);
+    auto n = [](double v) { return static_cast<std::uint64_t>(v); };
+    if (auto it = pons_.find(oid); it != pons_.end()) {
+        const auto& p = it->second;
+        std::array<std::uint64_t, 12> arr{};
+        std::copy(p.stats.begin(), p.stats.end(), arr.begin());
+        arr[PAI_PON_PORT_STAT_US_BITS] = n(p.pm.bits);
+        arr[PAI_PON_PORT_STAT_US_FEC_CODEWORDS] = n(p.pm.codewords);
+        arr[PAI_PON_PORT_STAT_US_FEC_CORRECTED_CODEWORDS] = n(p.pm.corrected_codewords);
+        arr[PAI_PON_PORT_STAT_US_FEC_UNCORRECTABLE_CODEWORDS] = n(p.pm.uncorrectable_codewords);
+        arr[PAI_PON_PORT_STAT_US_BIP_ERRORS] = n(p.pm.residual_bits);
+        arr[PAI_PON_PORT_STAT_US_HEC_ERRORS] = n(p.pm.hec_errors);
+        for (std::uint32_t i = 0; i < count; ++i)
+            if (ids[i] == PAI_PON_PORT_STAT_US_BIP_ERRORS && p.tech != PAI_PON_TECH_GPON) return PAI_STATUS_NOT_SUPPORTED;
+        return read(arr);
+    }
+    if (auto it = onus_.find(oid); it != onus_.end()) {
+        const auto& o = it->second;
+        std::array<std::uint64_t, 13> arr{};
+        std::copy(o.stats.begin(), o.stats.end(), arr.begin());
+        arr[PAI_ONU_STAT_US_BITS] = n(o.pm.bits);
+        arr[PAI_ONU_STAT_FEC_CODEWORDS] = n(o.pm.codewords);
+        arr[PAI_ONU_STAT_FEC_CORRECTED_CODEWORDS] = n(o.pm.corrected_codewords);
+        arr[PAI_ONU_STAT_FEC_UNCORRECTABLE_CODEWORDS] = n(o.pm.uncorrectable_codewords);
+        arr[PAI_ONU_STAT_FEC_CORRECTED_SYMBOLS] = n(o.pm.corrected_symbols);
+        arr[PAI_ONU_STAT_BIP_ERRORS] = n(o.pm.residual_bits);
+        arr[PAI_ONU_STAT_HEC_ERRORS] = n(o.pm.hec_errors);
+        const bool gpon = pons_.at(o.pon).tech == PAI_PON_TECH_GPON;
+        for (std::uint32_t i = 0; i < count; ++i)
+            if (ids[i] == PAI_ONU_STAT_BIP_ERRORS && !gpon) return PAI_STATUS_NOT_SUPPORTED;
+        return read(arr);
+    }
     if (auto it = tconts_.find(oid); it != tconts_.end()) {
         const std::array<std::uint64_t, 2> arr{it->second.granted_total, it->second.reported_total};
         return read(arr);
+    }
+    if (auto it = gems_.find(oid); it != gems_.end()) {
+        // No data plane: upstream bytes are the granted bytes the ONU had
+        // queued; frame counts and downstream are not modelled.
+        for (std::uint32_t i = 0; i < count; ++i) {
+            if (ids[i] > PAI_GEM_PORT_STAT_KEY_ERRORS) return PAI_STATUS_INVALID_PARAMETER;
+            if (ids[i] != PAI_GEM_PORT_STAT_US_BYTES) return PAI_STATUS_NOT_SUPPORTED;
+            out[i] = it->second.us_bytes;
+        }
+        return PAI_STATUS_SUCCESS;
     }
     return PAI_STATUS_INVALID_OBJECT_ID;
 }
@@ -796,20 +852,23 @@ pai_status_t Driver::capability(pai_object_type_t type, pai_attr_id_t attr, pai_
     switch (type) {
     case PAI_OBJECT_TYPE_OLT:
         if (attr > PAI_OLT_ATTR_RECONCILING && attr != VPAI_OLT_ATTR_TRANSPORT &&
-            attr != VPAI_OLT_ATTR_INJECT_COMMAND)
+            attr != VPAI_OLT_ATTR_INJECT_COMMAND && attr != VPAI_OLT_ATTR_IMPAIR)
             return PAI_STATUS_INVALID_ATTRIBUTE;
-        cap->set_implemented = attr == VPAI_OLT_ATTR_INJECT_COMMAND;
-        cap->get_implemented = attr != VPAI_OLT_ATTR_INJECT_COMMAND;
+        cap->set_implemented = attr == VPAI_OLT_ATTR_INJECT_COMMAND || attr == VPAI_OLT_ATTR_IMPAIR;
+        cap->get_implemented = !cap->set_implemented;
         return PAI_STATUS_SUCCESS;
     case PAI_OBJECT_TYPE_PON_PORT:
         if (attr == VPAI_PON_ATTR_TRUNK_FAIL) {
             cap->set_implemented = true;
             return PAI_STATUS_SUCCESS;
         }
-        if (attr > PAI_PON_PORT_ATTR_MAX_GEM_ID) return PAI_STATUS_INVALID_ATTRIBUTE;
-        cap->create_implemented = attr <= PAI_PON_PORT_ATTR_LOS_THRESHOLD && attr != PAI_PON_PORT_ATTR_OPER_STATUS;
+        if (attr > PAI_PON_PORT_ATTR_SD_THRESHOLD) return PAI_STATUS_INVALID_ATTRIBUTE;
+        cap->create_implemented = (attr <= PAI_PON_PORT_ATTR_LOS_THRESHOLD && attr != PAI_PON_PORT_ATTR_OPER_STATUS) ||
+                                  attr >= PAI_PON_PORT_ATTR_SF_THRESHOLD;
         cap->set_implemented = cap->create_implemented && attr >= PAI_PON_PORT_ATTR_ADMIN_STATE;
         if (attr == PAI_PON_PORT_ATTR_INDEX) range(0, cfg_.max_pon_ports - 1);
+        if (attr == PAI_PON_PORT_ATTR_SF_THRESHOLD) range(3, 8);
+        if (attr == PAI_PON_PORT_ATTR_SD_THRESHOLD) range(4, 10);
         return PAI_STATUS_SUCCESS;
     case PAI_OBJECT_TYPE_ONU:
         if (attr > PAI_ONU_ATTR_LAST_FAIL) return PAI_STATUS_INVALID_ATTRIBUTE;
@@ -1038,7 +1097,11 @@ void Driver::on_ploam(const PloamFrame& f, Clock::time_point now) {
         return;
     }
     auto* onu = onu_on(*pon, f.onu);
-    if (!onu || onu->step == Step::Idle) return;
+    if (!onu) return;
+    if (onu->step == Step::Idle) {
+        if (onu->deact.active) onu->last_rx = now;
+        return;
+    }
     onu->last_rx = now;
     ++onu->stats[PAI_ONU_STAT_PLOAM_RX];
     switch (f.msg_id) {
@@ -1175,6 +1238,8 @@ void Driver::become_active(PonObj& pon, OnuObj& onu, Clock::time_point now) {
     set_alarm(onu, PAI_ONU_ALARM_SUF, false);
     set_alarm(onu, PAI_ONU_ALARM_LOS, false);
     set_alarm(onu, PAI_ONU_ALARM_DYING_GASP, false);
+    set_alarm(onu, PAI_ONU_ALARM_DF, false);
+    onu.deact.active = false;
     for (auto toid : onu.tconts) assign_alloc(pon, onu, tconts_.at(toid), now);
     if (pon.encryption) rotate_key(pon, onu);
 }
@@ -1183,10 +1248,12 @@ void Driver::lose_onu(PonObj& pon, OnuObj& onu, bool send_deactivate) {
     const bool was_active = onu.step == Step::Active;
     // Also while waiting for the Assign_ONU-ID ack: the ONU may hold the ID
     // with its ack lost, and would otherwise sit in O3 without re-announcing.
-    if (send_deactivate && onu.step != Step::Idle)
-        send_ploam(pon, onu.id, ds::kDeactivateOnuId, "deactivate_onu_id", json{{"mode", 0}});
+    if (send_deactivate && onu.step != Step::Idle) deactivate(pon, onu);
     onu.step = Step::Idle;
     onu.key_seq = 0;
+    onu.sd = onu.sf = {};
+    set_alarm(onu, PAI_ONU_ALARM_SD, false);
+    set_alarm(onu, PAI_ONU_ALARM_SF, false);
     if (was_active && onu.admin && pon.admin) {
         set_alarm(onu, PAI_ONU_ALARM_LOS, true);
         ++onu.stats[PAI_ONU_STAT_LOS_EVENTS];
@@ -1213,6 +1280,98 @@ void Driver::rotate_key(PonObj& pon, OnuObj& onu) {
                              json{{"key_index", onu.key_index}, {"action", 0}});
 }
 
+// ---------------------------------------------------------------------------
+// Physical layer
+// ---------------------------------------------------------------------------
+
+namespace {
+// Pre-FEC BER a rogue transmitter adds to the other ONUs' bursts.
+constexpr double kRogueInterference = 1e-6;
+// Deactivate_ONU-ID rounds before DFi (G.984.3).
+constexpr int kDeactivateAttempts = 3;
+}  // namespace
+
+void Driver::deactivate(PonObj& pon, OnuObj& onu) {
+    if (auto it = impair_.find(onu.sn); it != impair_.end() && it->second.ignore_deactivate) {
+        if (++pon.seq == 0) pon.seq = 1;  // sent, but the ONU does not act on it
+        ++pon.stats[PAI_PON_PORT_STAT_DS_PLOAM_TX];
+        return;
+    }
+    send_ploam(pon, onu.id, ds::kDeactivateOnuId, "deactivate_onu_id", json{{"mode", 0}});
+}
+
+void Driver::start_deact_check(PonObj& pon, OnuObj& onu, Clock::time_point now) {
+    onu.deact.active = true;
+    onu.deact.sent = 1;
+    onu.deact.probe = now;
+    onu.deact.deadline = now + milliseconds(cfg_.step_timeout_ms);
+    send_ploam(pon, onu.id, ds::kPowerInquiry, "power_inquiry", json::object());
+}
+
+void Driver::deact_check(PonObj& pon, OnuObj& onu, Clock::time_point now) {
+    if (onu.last_rx < onu.deact.probe) {  // quiet: deactivated
+        onu.deact.active = false;
+        set_alarm(onu, PAI_ONU_ALARM_DF, false);
+        return;
+    }
+    if (++onu.deact.sent > kDeactivateAttempts) set_alarm(onu, PAI_ONU_ALARM_DF, true);
+    deactivate(pon, onu);
+    send_ploam(pon, onu.id, ds::kPowerInquiry, "power_inquiry", json::object());
+    onu.deact.probe = now;
+    const bool df = onu.alarms & (1u << PAI_ONU_ALARM_DF);
+    onu.deact.deadline = now + milliseconds(df ? pon.keepalive_ms : cfg_.step_timeout_ms);
+}
+
+void Driver::run_phy(PonObj& pon) {
+    std::vector<OnuObj*> active;
+    bool rogue = false;
+    for (auto& [sn, oid] : pon.by_sn) {
+        auto& onu = onus_.at(oid);
+        auto it = impair_.find(sn);
+        const bool r = it != impair_.end() && it->second.rogue;
+        set_alarm(onu, PAI_ONU_ALARM_ROGUE, r);
+        rogue |= r;
+        if (onu.step == Step::Active) active.push_back(&onu);
+    }
+    if (active.empty()) return;
+    // Every ONU fills its share of the upstream frame (idle XGEM / GEM frames
+    // when it has no data).
+    const double bits = us_line_rate_bps(pon.tech) * cfg_.dba_cycle_ms / 1000.0 / active.size();
+    for (auto* onu : active) {
+        auto it = impair_.find(onu->sn);
+        const bool self_rogue = it != impair_.end() && it->second.rogue;
+        const double ber = (it != impair_.end() ? it->second.ber : 0) + (rogue && !self_rogue ? kRogueInterference : 0);
+        const auto pm = phy::receive(pon.tech, bits, ber);
+        onu->pm += pm;
+        pon.pm += pm;
+        const double errors = pm.detected_errors();
+        if (onu->sf.add(bits, errors, pon.sf_threshold)) set_alarm(*onu, PAI_ONU_ALARM_SF, onu->sf.raised);
+        if (onu->sd.add(bits, errors, pon.sd_threshold)) set_alarm(*onu, PAI_ONU_ALARM_SD, onu->sd.raised);
+    }
+}
+
+pai_status_t Driver::set_impair(const pai_u8_list_t& v) {
+    if (!v.list) return PAI_STATUS_INVALID_ATTR_VALUE;
+    json j = json::parse(v.list, v.list + v.count, nullptr, false);
+    if (!j.is_object()) return PAI_STATUS_INVALID_ATTR_VALUE;
+    auto sn = sn_from_json(j.value("sn", json()));
+    if (!sn) return PAI_STATUS_INVALID_ATTR_VALUE;
+    Impair e = impair_.count(*sn) ? impair_.at(*sn) : Impair{};
+    if (j.contains("ber")) {
+        if (!j["ber"].is_number() || j["ber"].get<double>() < 0 || j["ber"].get<double>() > 0.5)
+            return PAI_STATUS_INVALID_ATTR_VALUE;
+        e.ber = j["ber"].get<double>();
+    }
+    for (auto [key, field] : {std::pair{"rogue", &Impair::rogue}, {"ignore_deactivate", &Impair::ignore_deactivate}}) {
+        if (!j.contains(key)) continue;
+        if (!j[key].is_boolean()) return PAI_STATUS_INVALID_ATTR_VALUE;
+        e.*field = j[key].get<bool>();
+    }
+    if (e.ber == 0 && !e.rogue && !e.ignore_deactivate) impair_.erase(*sn);
+    else impair_[*sn] = e;
+    return PAI_STATUS_SUCCESS;
+}
+
 void Driver::timers(Clock::time_point now) {
     if (reconciling_ && cfg_.reconcile_window_ms > 0 && now >= reconcile_deadline_) end_reconcile_locked();
     for (auto& [_, g] : groups_) group_timers(g, now);
@@ -1225,6 +1384,7 @@ void Driver::timers(Clock::time_point now) {
             pon.next_beacon = now + milliseconds(cfg_.beacon_ms);
         }
         if (now >= pon.next_dba) {
+            run_phy(pon);
             run_dba(pon, now);
             pon.next_dba = now + milliseconds(cfg_.dba_cycle_ms);
         }
@@ -1235,6 +1395,7 @@ void Driver::timers(Clock::time_point now) {
             auto& onu = onus_.at(oid);
             switch (onu.step) {
             case Step::Idle:
+                if (onu.deact.active && now >= onu.deact.deadline) deact_check(pon, onu, now);
                 break;
             case Step::WaitAssignAck:
             case Step::WaitRegistration:
@@ -1326,6 +1487,13 @@ void Driver::run_dba(PonObj& pon, Clock::time_point) {
     json entries = json::array();
     for (auto& r : rows) {
         r.t->granted_total += r.grant;
+        std::vector<GemObj*> us;
+        for (auto g : r.t->gems)
+            if (gems_.at(g).direction == PAI_GEM_DIRECTION_BIDIRECTIONAL) us.push_back(&gems_.at(g));
+        if (const auto sent = std::min(r.grant, r.t->pending_bytes); sent && !us.empty()) {
+            for (std::size_t i = 0; i < us.size(); ++i)
+                us[i]->us_bytes += sent / us.size() + (i < sent % us.size());
+        }
         entries.push_back({{"olt", cfg_.olt_id},
                            {"pon", pon.index},
                            {"onu", r.onu->id},

@@ -404,7 +404,25 @@ pai::Task<json> fault_test(Bringup& b, std::shared_ptr<OnuRecord> los_onu, std::
     if (auto r = inject(*b.ctx, on); !r) co_return json{{"error", r.error().describe()}};
     const bool dg_back = co_await wait_for(dsub, 30s, [](auto& e) { return reached(e, pai::OnuState::O5); });
     out["dying_gasp"] = {{"onu", dg_onu->sn.to_string()}, {"dg_raised", dg}, {"los_raised", dg_los}, {"reactivated", dg_back}};
-    out["passed"] = los_raised && back && los_cleared && dg && dg_los && dg_back;
+
+    // The ONU keeps answering after Deactivate_ONU-ID (vpai impairment).
+    std::println("fault test 3: deactivation failure on {} (pon {} onu {})", los_onu->sn.to_string(),
+                 los_onu->pon_index, los_onu->onu_id);
+    auto impair = [&](bool ignore) {
+        json j = {{"sn", json::array()}, {"ignore_deactivate", ignore}};
+        for (auto byte : los_onu->sn.bytes) j["sn"].push_back(byte);
+        return b.ctx->set(b.ctx->olt(), pai::ObjectType::Olt, VPAI_OLT_ATTR_IMPAIR, bytes_of(j));
+    };
+    if (auto r = impair(true); !r) co_return json{{"error", r.error().describe()}};
+    if (auto r = los_onu->onu.deactivate(); !r) co_return json{{"error", r.error().describe()}};
+    const bool df = co_await wait_for(lsub, 10s, [](auto& e) { return alarm_is(e, pai::OnuAlarm::DeactivationFailure, true); });
+    if (auto r = impair(false); !r) co_return json{{"error", r.error().describe()}};
+    const bool df_cleared =
+        co_await wait_for(lsub, 10s, [](auto& e) { return alarm_is(e, pai::OnuAlarm::DeactivationFailure, false); });
+    const bool df_back = (co_await los_onu->onu.activate(30s)).has_value();
+    out["deactivation_failure"] = {{"onu", los_onu->sn.to_string()}, {"raised", df}, {"cleared", df_cleared},
+                                   {"reactivated", df_back}};
+    out["passed"] = los_raised && back && los_cleared && dg && dg_los && dg_back && df && df_cleared && df_back;
     co_return out;
 }
 

@@ -1,4 +1,4 @@
-# PAI driver specification (API 0.2)
+# PAI driver specification (API 0.3)
 
 This document is normative. It states what a PAI driver has to do so that any
 PAI application can drive it. [object-model.md](object-model.md) lists every
@@ -204,6 +204,19 @@ both non-NULL. It MUST provide either both or neither.
 - **S-7.1** Counters MUST be monotonic, starting at 0 when the object is
   created and surviving a warm restart. `get_stats` for a counter the driver
   does not implement MUST fail with `PAI_STATUS_NOT_SUPPORTED`.
+- **S-7.2** (0.3) The upstream PHY counters of an ONU count what the OLT
+  receives in that ONU's bursts. `US_BITS` MUST be implemented. With upstream
+  FEC enabled, the `FEC_*` counters SHOULD be implemented: codewords
+  received, corrected, and uncorrectable, and symbols corrected (bits for
+  the G.9804 LDPC code). `BIP_ERRORS` is the G.984.3 upstream BIP-8 count and
+  exists only on G-PON ports; on other technologies it MUST fail with
+  `NOT_SUPPORTED`. `HEC_ERRORS` counts GEM / XGEM headers that failed their
+  HEC. The matching PON port counters are sums over all ONUs the port has
+  served, including removed ones.
+- **S-7.3** (0.3) GEM port counters follow the G.988 GEM port network CTP PM
+  seen from the OLT: `US_*` received from the ONU, `DS_*` sent to it,
+  `KEY_ERRORS` frames received with an unknown key index. A driver without a
+  data path MAY implement a subset.
 
 ## 8. Object behaviour
 
@@ -317,6 +330,28 @@ both non-NULL. It MUST provide either both or neither.
 - **S-8.18** Values MUST be the PON-side optics' digital diagnostics in the
   units given in the header, refreshed at least every 10 s.
 
+### Upstream signal quality (0.3)
+
+- **S-8.19** The driver MUST estimate each active ONU's upstream bit error
+  rate (from FEC corrections, or from BIP-8 without FEC) and raise SF when it
+  is at least 10^-`sf_threshold`, SD when it is at least 10^-`sd_threshold`
+  (G.984.3 SFi / SDi). Each clears when the rate falls below a tenth of its
+  threshold. The measurement interval MUST be long enough to see about ten
+  errors at the threshold, so detection of a low SD threshold takes longer.
+  The ONU stays in O5. `sf_threshold` MUST accept 3 to 8 (default 5) and
+  `sd_threshold` 4 to 10 (default 9). A value that would leave
+  `sd_threshold <= sf_threshold` MUST be rejected with `INVALID_ATTR_VALUE`.
+  Both alarms clear when the ONU leaves O5.
+- **S-8.20** A driver that detects upstream transmission outside the grants
+  of an identified ONU (rogue ONU) SHOULD raise ROGUE on that ONU in any
+  state, and clear it once the transmission stops. Isolating the ONU is the
+  application's decision.
+- **S-8.21** After deactivating an ONU because `admin_state` went false, the
+  driver SHOULD check that the ONU went quiet on its ONU-ID, and if it still
+  answers after three Deactivate_ONU-ID messages, raise DF (G.984.3 DFi). It
+  keeps retrying, and clears DF once the ONU is quiet, or when the ONU next
+  reaches O5.
+
 ## 9. Notifications
 
 - **S-9.1** `pon_port` MUST be set for every notification. For ONUs in a
@@ -334,8 +369,10 @@ both non-NULL. It MUST provide either both or neither.
   | DYING_GASP | dying gasp indication from the ONU | ONU back in O5 |
   | SUF | activation step timed out | ONU back in O5 |
   | AUTH_FAIL | registration ID mismatch | ONU back in O5 |
-  | ROGUE | an ONU transmitting outside its grants (OPTIONAL) | condition gone |
-  | DF | deactivation not acknowledged (OPTIONAL) | condition gone |
+  | ROGUE | an ONU transmitting outside its grants (S-8.20, OPTIONAL) | condition gone |
+  | DF | deactivation not acknowledged (S-8.21, OPTIONAL) | ONU quiet or back in O5 |
+  | SD | upstream BER at or above 10^-`sd_threshold` (S-8.19) | BER below a tenth of it, or ONU out of O5 |
+  | SF | upstream BER at or above 10^-`sf_threshold` (S-8.19) | BER below a tenth of it, or ONU out of O5 |
 
   A loss MUST be reported as LOS within `keepalive_ms` × `los_threshold` plus
   1 s, and the ONU's state MUST leave O5 with `ONU_STATE_CHANGE`. Each raise

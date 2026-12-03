@@ -3,7 +3,7 @@
 cmake_minimum_required(VERSION 3.30)
 project(pai_example_app LANGUAGES CXX)
 
-find_package(pai 0.2 REQUIRED)
+find_package(pai 0.3 REQUIRED)
 
 add_executable(pai-example-app main.cpp)
 target_compile_features(pai-example-app PRIVATE cxx_std_26)

@@ -25,10 +25,11 @@ gtest_discover_tests(pai_unit_tests PROPERTIES LABELS unit)
 
 if(PAI_BUILD_VPAI)
   find_package(nlohmann_json 3.10 REQUIRED)
-  add_executable(vpai_unit_tests unit/vpai_omci_codec_test.cpp
-    ${PROJECT_SOURCE_DIR}/drivers/vpai/omci_codec.cpp ${PROJECT_SOURCE_DIR}/drivers/vpai/omci_me.cpp)
+  add_executable(vpai_unit_tests unit/vpai_omci_codec_test.cpp unit/vpai_phy_test.cpp
+    ${PROJECT_SOURCE_DIR}/drivers/vpai/omci_codec.cpp ${PROJECT_SOURCE_DIR}/drivers/vpai/omci_me.cpp
+    ${PROJECT_SOURCE_DIR}/drivers/vpai/phy.cpp)
   set_target_properties(vpai_unit_tests PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
-  target_include_directories(vpai_unit_tests PRIVATE ${PROJECT_SOURCE_DIR}/drivers/vpai)
+  target_include_directories(vpai_unit_tests PRIVATE ${PROJECT_SOURCE_DIR}/drivers/vpai ${PROJECT_SOURCE_DIR}/include)
   target_link_libraries(vpai_unit_tests PRIVATE nlohmann_json::nlohmann_json GTest::gtest_main)
   gtest_discover_tests(vpai_unit_tests PROPERTIES LABELS unit)
 

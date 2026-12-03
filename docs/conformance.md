@@ -9,8 +9,8 @@ when every test in that tier passes.
 
 | Tier | Suites | What it covers | Needs |
 | --- | --- | --- | --- |
-| core | `Core`, `MultiOlt` | identity and capability queries, discovery and activation to O5, T-CONT / GEM provisioning, ONU-ID / serial number rules, removal order, OMCI passthrough (MIB upload), serial-number and password authentication, deactivation, several instances on one run loop | nothing beyond the driver |
-| alarms | `Alarms` | LOS raised and cleared, dying gasp on power loss, re-activation on power return, LOS for every ONU on a feeder cut | a fixture |
+| core | `Core`, `MultiOlt` | identity and capability queries, discovery and activation to O5, T-CONT / GEM provisioning, ONU-ID / serial number rules, removal order, OMCI passthrough (MIB upload), serial-number and password authentication, deactivation, upstream bit counter, SD / SF threshold validation, several instances on one run loop | nothing beyond the driver |
+| alarms | `Alarms` | LOS raised and cleared, dying gasp on power loss, re-activation on power return, LOS for every ONU on a feeder cut, SD / SF following the upstream bit error rate, rogue ONU, deactivation failure | a fixture |
 | flow | `Flows` | flow creation and read-back, rule validation, classifier conflicts per scope, GEM port dependencies, SAI bridge port binding | `PAI_OBJECT_TYPE_FLOW` |
 | protection | `Protection` | Type-B switchover on signal fail, revertive WTR, operator commands (forced switch, clear, lockout) | `PAI_OBJECT_TYPE_PROTECTION_GROUP`; a fixture for the signal-fail test |
 | warm-restart | `WarmRestart` | cold start without saved state, ONUs kept in O5 with the same IDs, reconciliation of T-CONTs, GEM ports, flows and bridge ports | `shutdown_warm`, `reconcile_end` |
@@ -66,10 +66,15 @@ fixture, a shared library implementing `include/pai/test/pai_fixture.h`:
 | `PAI_FIXTURE_ONU_LOS` | the ONU loses downstream signal briefly and recovers |
 | `PAI_FIXTURE_ONU_POWER_OFF` / `_ON` | the ONU sends dying gasp and goes silent / comes back |
 | `PAI_FIXTURE_FEEDER_CUT` / `_RESTORE` | the feeder of one PON port is cut / restored |
+| `PAI_FIXTURE_ONU_SIGNAL_DEGRADE` / `_FAIL` / `_RESTORE` | the ONU's upstream reaches a pre-FEC bit error rate of about 10^-7 / 10^-4 / is clean |
+| `PAI_FIXTURE_ONU_ROGUE_START` / `_STOP` | the ONU transmits outside its grants / stops |
+| `PAI_FIXTURE_ONU_IGNORE_DEACTIVATE` / `_OBEY_DEACTIVATE` | the ONU stops / resumes acting on Deactivate_ONU-ID |
 
 Each action names its target by PON port index and object, and for ONU
 actions by ONU-ID and serial number. A lab fixture typically maps the serial
-number to a power relay and the PON index to an optical switch. A fixture for
+number to a power relay and the PON index to an optical switch, and the
+signal actions to a variable optical attenuator in the ONU's drop. The rogue
+and deactivation actions need an ONU with a test mode for them. A fixture for
 a simulated chip can use the host callbacks to set the driver's own vendor
 attributes; `drivers/vpai/fixture.cpp` does that with vpai's test hooks. A
 fixture reports the actions it supports, and the runner skips the tests that
@@ -80,9 +85,9 @@ need the others. `close` undoes whatever is still in effect.
 The summary is printed at the end of every run:
 
 ```text
-PAI conformance: PAI vpai virtual OLT (driver vpai 0.2.0)
-  core          PASS       9 passed, 0 failed, 0 skipped
-  alarms        PASS       3 passed, 0 failed, 0 skipped
+PAI conformance: PAI vpai virtual OLT (driver vpai 0.3.0)
+  core          PASS       11 passed, 0 failed, 0 skipped
+  alarms        PASS       6 passed, 0 failed, 0 skipped
   flow          PASS       4 passed, 0 failed, 0 skipped
   protection    PASS       2 passed, 0 failed, 0 skipped
   warm-restart  PASS       3 passed, 0 failed, 0 skipped

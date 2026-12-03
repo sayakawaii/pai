@@ -166,9 +166,27 @@ recreated.
 | Dying gasp (DGi) | Power-off event on the `commands` topic (the simulator does not model the DG flag in upstream bursts) | `OnuAlarmChanged(DyingGasp, raised)` |
 | Start-up failure (SUFi) | Activation step retries exhausted | `OnuAlarmChanged(StartupFailure)`, `OnuActivationFailed(Timeout)` |
 | Authentication | Registration password mismatch | `OnuAlarmChanged(AuthFailure)`, `OnuActivationFailed(Auth)` |
+| Signal degrade / fail (SDi / SFi) | Upstream BER estimated from FEC corrections against `sd_threshold` / `sf_threshold` | `OnuAlarmChanged(SignalDegrade / SignalFail)` |
+| Rogue ONU | An impaired ONU transmitting outside its grants, checked every DBA cycle | `OnuAlarmChanged(Rogue)` |
+| Deactivation failure (DFi) | After an admin-down Deactivate_ONU-ID, a Power_Consumption_Inquiry on the old ONU-ID still answered after three rounds | `OnuAlarmChanged(DeactivationFailure)` |
 
-All alarms clear when the ONU next reaches O5. Real chips detect LOBi and DGi
-in hardware; the contract at the PAI boundary is the same.
+LOS, dying gasp, SUF, authentication and DF clear when the ONU next reaches
+O5; SD, SF, rogue and DF also clear when their condition goes away. Real
+chips detect these in hardware; the contract at the PAI boundary is the same.
+
+### Upstream PHY model
+
+The simulator carries no line errors, so vpai models the upstream physical
+layer itself. `VPAI_OLT_ATTR_IMPAIR` gives a physical ONU (by serial number)
+a pre-FEC bit error rate, a rogue transmitter, or a habit of ignoring
+Deactivate_ONU-ID; the vpai conformance fixture drives it. Every DBA cycle,
+each active ONU receives its share of the upstream line rate (idle frames
+fill unused grants). The bits go through the technology's upstream FEC code
+(RS(255,239), RS(248,232), RS(248,216) or the 50G-PON LDPC code) with
+Poisson-distributed symbol errors per codeword. That yields the FEC, BIP-8 and
+HEC counters and the error count behind SD / SF. A rogue ONU adds a 10^-6
+error rate to the other ONUs on its port. GEM port upstream bytes are the
+granted bytes the ONU had queued, because there is no data path.
 
 ## OMCI
 
@@ -389,7 +407,7 @@ The full object correspondence and a worked example are in
 
 | Level | What | Where |
 | --- | --- | --- |
-| Unit | serial numbers, metadata tables, run loop, core validation against a mock driver, C99 header compile, vpai G.988 OMCI codec | `tests/unit` |
-| Conformance | tiered (core, alarms, flow, protection, warm-restart): activation, provisioning, ID ranges, dependencies, OMCI passthrough, authentication, admin down, LOS, dying gasp, feeder cut, Type-B switchover and commands, flow rules and conflicts, warm restart (including flows); runs against any driver, with physical stimuli from a test fixture ([conformance](conformance.md)) | `tests/conformance` |
+| Unit | serial numbers, metadata tables, run loop, core validation against a mock driver, C99 header compile, vpai G.988 OMCI codec, vpai upstream FEC model and SD / SF detector | `tests/unit` |
+| Conformance | tiered (core, alarms, flow, protection, warm-restart): activation, provisioning, ID ranges, dependencies, OMCI passthrough, authentication, admin down, LOS, dying gasp, feeder cut, PHY counters, SD / SF, rogue ONU, deactivation failure, Type-B switchover and commands, flow rules and conflicts, warm restart (including flows); runs against any driver, with physical stimuli from a test fixture ([conformance](conformance.md)) | `tests/conformance` |
 | Tool | `paictl bringup` over vpai's loopback transport with 64 ONUs and G.988 binary OMCI; Type-B switchover and revert plus a warm restart of 32 provisioned ONUs; two OLTs on one run loop | `tests/CMakeLists.txt` |
-| End-to-end | `paictl bringup` over Kafka against gopon's ont-simulator with 1024 ONUs and G.988 binary OMCI (`OMCI_FORMAT=json` for the envelope), plus LOS, dying gasp, a Type-B switchover of 64 ONUs and a warm restart under the live PON; `OLTS=2` repeats all of it on two OLTs at once | `tests/e2e/run.sh` |
+| End-to-end | `paictl bringup` over Kafka against gopon's ont-simulator with 1024 ONUs and G.988 binary OMCI (`OMCI_FORMAT=json` for the envelope), plus LOS, dying gasp, deactivation failure, a Type-B switchover of 64 ONUs and a warm restart under the live PON; `OLTS=2` repeats all of it on two OLTs at once | `tests/e2e/run.sh` |

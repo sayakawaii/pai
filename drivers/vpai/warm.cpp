@@ -18,6 +18,25 @@ T as(const json& j, const char* key) {
     return static_cast<T>(j.at(key).get<std::uint64_t>());
 }
 
+json pm_json(const phy::Pm& pm) {
+    return {pm.bits, pm.codewords, pm.corrected_codewords, pm.uncorrectable_codewords,
+            pm.corrected_symbols, pm.residual_bits, pm.hec_errors};
+}
+
+phy::Pm pm_from(const json& j) {
+    phy::Pm pm;
+    const auto v = j.value("pm", std::vector<double>{});
+    if (v.size() != 7) return pm;
+    pm.bits = v[0];
+    pm.codewords = v[1];
+    pm.corrected_codewords = v[2];
+    pm.uncorrectable_codewords = v[3];
+    pm.corrected_symbols = v[4];
+    pm.residual_bits = v[5];
+    pm.hec_errors = v[6];
+    return pm;
+}
+
 }  // namespace
 
 bool Driver::save_state(std::string& error) const {
@@ -32,14 +51,15 @@ bool Driver::save_state(std::string& error) const {
                         {"oper", p.oper}, {"auth", p.auth}, {"encryption", p.encryption},
                         {"key_rotate_sec", p.key_rotate_sec}, {"keepalive_ms", p.keepalive_ms},
                         {"los_threshold", p.los_threshold}, {"seq", p.seq}, {"dba_cycle", p.dba_cycle},
-                        {"stats", p.stats}});
+                        {"stats", p.stats}, {"pm", pm_json(p.pm)}, {"sf_threshold", p.sf_threshold},
+                        {"sd_threshold", p.sd_threshold}});
     auto& onus = st["onus"] = json::array();
     for (const auto& [_, o] : onus_)
         onus.push_back({{"oid", o.oid}, {"pon", o.pon}, {"parent", o.parent}, {"sn", o.sn}, {"id", o.id}, {"password", o.password},
                         {"admin", o.admin}, {"active", o.step == Step::Active}, {"eqd", o.eqd},
                         {"power_mw", o.power_mw}, {"alarms", o.alarms}, {"key_index", o.key_index},
                         {"key_seq", o.key_seq}, {"auth_blocked", o.auth_blocked}, {"last_fail", o.last_fail},
-                        {"stats", o.stats}});
+                        {"stats", o.stats}, {"pm", pm_json(o.pm)}});
     auto& tconts = st["tconts"] = json::array();
     for (const auto& [_, t] : tconts_)
         tconts.push_back({{"oid", t.oid}, {"onu", t.onu}, {"alloc", t.alloc}, {"profile", t.profile},
@@ -48,7 +68,8 @@ bool Driver::save_state(std::string& error) const {
     auto& gems = st["gems"] = json::array();
     for (const auto& [_, g] : gems_)
         gems.push_back({{"oid", g.oid}, {"tcont", g.tcont}, {"gem_id", g.gem_id}, {"direction", g.direction},
-                        {"encrypted", g.encrypted}, {"sai_bridge_port", g.sai_bridge_port}});
+                        {"encrypted", g.encrypted}, {"sai_bridge_port", g.sai_bridge_port},
+                        {"us_bytes", g.us_bytes}});
     auto& flows = st["flows"] = json::array();
     for (const auto& [_, f] : flows_)
         flows.push_back({{"oid", f.oid}, {"gem", f.gem}, {"direction", f.direction}, {"outer_vid", f.outer_vid},
@@ -116,6 +137,9 @@ bool Driver::load_state(std::string& error) {
             p.seq = as<std::uint8_t>(j, "seq");
             p.dba_cycle = as<std::uint64_t>(j, "dba_cycle");
             p.stats = j.at("stats").get<decltype(p.stats)>();
+            p.pm = pm_from(j);
+            p.sf_threshold = j.value("sf_threshold", p.sf_threshold);
+            p.sd_threshold = j.value("sd_threshold", p.sd_threshold);
             p.next_beacon = now;
             p.next_dba = now + std::chrono::milliseconds(cfg_.dba_cycle_ms);
             if (p.key_rotate_sec) p.next_key_rotate = now + std::chrono::seconds(p.key_rotate_sec);
@@ -138,6 +162,9 @@ bool Driver::load_state(std::string& error) {
             o.auth_blocked = j.at("auth_blocked").get<bool>();
             o.last_fail = as<pai_activation_fail_t>(j, "last_fail");
             o.stats = j.at("stats").get<decltype(o.stats)>();
+            o.pm = pm_from(j);
+            o.sd.raised = o.alarms & (1u << PAI_ONU_ALARM_SD);
+            o.sf.raised = o.alarms & (1u << PAI_ONU_ALARM_SF);
             if (j.at("active").get<bool>()) {
                 // The ONU kept running; resume keepalive as if it had just answered.
                 o.step = Step::Active;
@@ -175,6 +202,7 @@ bool Driver::load_state(std::string& error) {
             g.direction = as<pai_gem_direction_t>(j, "direction");
             g.encrypted = j.at("encrypted").get<bool>();
             g.sai_bridge_port = as<std::uint64_t>(j, "sai_bridge_port");
+            g.us_bytes = j.value("us_bytes", std::uint64_t{0});
             auto& t = tconts_.at(g.tcont);
             t.gems.push_back(g.oid);
             pons_.at(onus_.at(t.onu).pon).gem_ids[g.gem_id] = g.oid;

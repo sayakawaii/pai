@@ -26,9 +26,19 @@ of the standard recognizes the objects.
 | LOS | TR-385 `bbf-xpon-defects`, items detected at OLT for v-ANI: LOBi (loss of burst); G.9807.1 C.14 LOBi | Raised when an active ONU stops answering. |
 | DYING_GASP | TR-385 DGi; G.9807.1 dying gasp indication in the upstream PLOAM / burst header | |
 | SUF | TR-385 SUFi; G.984.3 / G.9807.1 start-up failure | Activation retries exhausted. |
-| DF | TR-385 DFi (deactivation failure) | Reserved in vpai. |
-| ROGUE | G.9807.1 rogue ONU behaviour, TR-385 rogue detection | Reserved in vpai. |
+| DF | TR-385 DFi; G.984.3 DFi (no reaction to three Deactivate_ONU-ID) | vpai probes the old ONU-ID after each Deactivate_ONU-ID. |
+| ROGUE | G.9807.1 rogue ONU behaviour, TR-385 rogue detection | vpai: an impaired ONU transmitting outside its grants. |
 | AUTH_FAIL | Registration ID mismatch | |
+| SD / SF | G.984.3 SDi / SFi (BER thresholds 10^-x, 10^-y); TR-385 sd-threshold / sf-threshold | BER estimated from FEC corrections. |
+
+## Performance monitoring
+
+| PAI | Standard | Notes |
+| --- | --- | --- |
+| ONU `fec_*` stats | Upstream FEC: RS(255,239) G.984.3, RS(248,232) G.987.3, RS(248,216) G.9807.1 / G.989.3, LDPC G.9804.2 | Corrected / uncorrectable codewords, corrected symbols. |
+| ONU `bip_errors` | G.984.3 upstream BIP-8 | G-PON only. |
+| ONU `hec_errors` | GEM header HEC (G.984.3), XGEM header HEC (G.987.3 / G.9807.1) | |
+| GemPort stats | G.988 9.2.13 GEM port network CTP PM | Seen from the OLT: US = received. |
 
 ## Protection
 

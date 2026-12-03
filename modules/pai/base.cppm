@@ -198,6 +198,8 @@ enum class OnuAlarm : std::uint32_t {
     StartupFailure = PAI_ONU_ALARM_SUF,
     DeactivationFailure = PAI_ONU_ALARM_DF,
     AuthFailure = PAI_ONU_ALARM_AUTH_FAIL,
+    SignalDegrade = PAI_ONU_ALARM_SD,
+    SignalFail = PAI_ONU_ALARM_SF,
 };
 
 constexpr std::string_view to_string(OnuAlarm a) noexcept {
@@ -208,6 +210,8 @@ constexpr std::string_view to_string(OnuAlarm a) noexcept {
     case OnuAlarm::StartupFailure: return "SUF";
     case OnuAlarm::DeactivationFailure: return "DF";
     case OnuAlarm::AuthFailure: return "AuthFailure";
+    case OnuAlarm::SignalDegrade: return "SD";
+    case OnuAlarm::SignalFail: return "SF";
     }
     return "unknown";
 }

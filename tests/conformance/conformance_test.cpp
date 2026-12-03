@@ -469,6 +469,99 @@ TEST_F(Core, AdminDownDeactivates) {
     EXPECT_NE(*onu->state(), pai::OnuState::O5);
 }
 
+TEST_F(Core, CountsUpstreamBits) {
+    CLAUSES("S-7.1 S-7.2");
+    auto p = pon();
+    auto onu = run(activate_one(p, 14));
+    ASSERT_TRUE(onu);
+    auto quiet = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuDiscovered), .object = onu->id()});
+    const std::vector<pai::StatId> ids{PAI_ONU_STAT_US_BITS};
+    run(expect_event(quiet, [](const pai::Event&) { return false; }, 1500ms));
+    auto first = onu->stats(ids);
+    ASSERT_TRUE(first) << first.error().describe();
+    EXPECT_GT((*first)[0], 0u);
+    run(expect_event(quiet, [](const pai::Event&) { return false; }, 1000ms));
+    auto second = onu->stats(ids);
+    ASSERT_TRUE(second);
+    EXPECT_GT((*second)[0], (*first)[0]);
+    auto port = p.stats(std::vector<pai::StatId>{PAI_PON_PORT_STAT_US_BITS});
+    ASSERT_TRUE(port);
+    EXPECT_GE((*port)[0], (*second)[0]);
+}
+
+TEST_F(Core, ValidatesSignalThresholds) {
+    CLAUSES("S-8.19");
+    auto p = pon();
+    EXPECT_EQ(*p.get_as<std::uint32_t>(PAI_PON_PORT_ATTR_SF_THRESHOLD), 5u);
+    EXPECT_EQ(*p.get_as<std::uint32_t>(PAI_PON_PORT_ATTR_SD_THRESHOLD), 9u);
+    EXPECT_FALSE(p.set(PAI_PON_PORT_ATTR_SF_THRESHOLD, std::uint32_t{2}));
+    EXPECT_FALSE(p.set(PAI_PON_PORT_ATTR_SD_THRESHOLD, std::uint32_t{5}));  // must exceed SF
+    EXPECT_TRUE(p.set(PAI_PON_PORT_ATTR_SD_THRESHOLD, std::uint32_t{7}));
+    EXPECT_EQ(*p.get_as<std::uint32_t>(PAI_PON_PORT_ATTR_SD_THRESHOLD), 7u);
+}
+
+// Waits until every (alarm, raised) pair has been reported, in any order.
+pai::Task<bool> expect_alarms(pai::Subscription& sub, std::vector<std::pair<pai::OnuAlarm, bool>> want,
+                              pai::Clock::duration timeout = 10s) {
+    const auto deadline = pai::Clock::now() + timeout;
+    while (!want.empty() && pai::Clock::now() < deadline) {
+        auto ev = co_await sub.next(deadline - pai::Clock::now());
+        if (!ev) break;
+        if (auto* a = ev->as<pai::OnuAlarmChanged>())
+            std::erase(want, std::pair{a->alarm, a->raised});
+    }
+    co_return want.empty();
+}
+
+TEST_F(Alarms, SignalDegradeAndFailFollowBitErrorRate) {
+    CLAUSES("S-7.2 S-8.19 S-9.3");
+    REQUIRE_FIXTURE(PAI_FIXTURE_ONU_SIGNAL_DEGRADE);
+    REQUIRE_FIXTURE(PAI_FIXTURE_ONU_SIGNAL_FAIL);
+    REQUIRE_FIXTURE(PAI_FIXTURE_ONU_SIGNAL_RESTORE);
+    auto p = pon();
+    auto onu = run(activate_one(p, 15));
+    ASSERT_TRUE(onu);
+    auto sub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuAlarmChanged), .object = onu->id()});
+    stimulate(PAI_FIXTURE_ONU_SIGNAL_DEGRADE, p, &*onu);
+    EXPECT_TRUE(run(expect_alarms(sub, {{pai::OnuAlarm::SignalDegrade, true}})));
+    if (auto fec = onu->stats(std::vector<pai::StatId>{PAI_ONU_STAT_FEC_CORRECTED_CODEWORDS}); fec)
+        EXPECT_GT((*fec)[0], 0u);
+    stimulate(PAI_FIXTURE_ONU_SIGNAL_FAIL, p, &*onu);
+    EXPECT_TRUE(run(expect_alarms(sub, {{pai::OnuAlarm::SignalFail, true}})));
+    stimulate(PAI_FIXTURE_ONU_SIGNAL_RESTORE, p, &*onu);
+    EXPECT_TRUE(run(expect_alarms(sub, {{pai::OnuAlarm::SignalFail, false}, {pai::OnuAlarm::SignalDegrade, false}})));
+    EXPECT_EQ(*onu->state(), pai::OnuState::O5);
+}
+
+TEST_F(Alarms, RogueOnuRaisedAndCleared) {
+    CLAUSES("S-8.20 S-9.3");
+    REQUIRE_FIXTURE(PAI_FIXTURE_ONU_ROGUE_START);
+    REQUIRE_FIXTURE(PAI_FIXTURE_ONU_ROGUE_STOP);
+    auto p = pon();
+    auto onu = run(activate_one(p, 16));
+    ASSERT_TRUE(onu);
+    auto sub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuAlarmChanged), .object = onu->id()});
+    stimulate(PAI_FIXTURE_ONU_ROGUE_START, p, &*onu);
+    EXPECT_TRUE(run(expect_alarms(sub, {{pai::OnuAlarm::Rogue, true}})));
+    stimulate(PAI_FIXTURE_ONU_ROGUE_STOP, p, &*onu);
+    EXPECT_TRUE(run(expect_alarms(sub, {{pai::OnuAlarm::Rogue, false}})));
+}
+
+TEST_F(Alarms, DeactivationFailureWhenOnuIgnoresDeactivate) {
+    CLAUSES("S-8.6 S-8.21 S-9.3");
+    REQUIRE_FIXTURE(PAI_FIXTURE_ONU_IGNORE_DEACTIVATE);
+    REQUIRE_FIXTURE(PAI_FIXTURE_ONU_OBEY_DEACTIVATE);
+    auto p = pon();
+    auto onu = run(activate_one(p, 17));
+    ASSERT_TRUE(onu);
+    auto sub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuAlarmChanged), .object = onu->id()});
+    stimulate(PAI_FIXTURE_ONU_IGNORE_DEACTIVATE, p, &*onu);
+    ASSERT_TRUE(onu->deactivate());
+    EXPECT_TRUE(run(expect_alarms(sub, {{pai::OnuAlarm::DeactivationFailure, true}})));
+    stimulate(PAI_FIXTURE_ONU_OBEY_DEACTIVATE, p, &*onu);
+    EXPECT_TRUE(run(expect_alarms(sub, {{pai::OnuAlarm::DeactivationFailure, false}})));
+}
+
 TEST_F(Alarms, FeederCutWithoutProtectionLosesOnus) {
     CLAUSES("S-8.1 S-9.3");
     REQUIRE_FIXTURE(PAI_FIXTURE_FEEDER_CUT);
