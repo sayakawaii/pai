@@ -21,5 +21,15 @@ target_include_directories(pai_drv_vpai PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(pai_drv_vpai PRIVATE pai::drv_abi PkgConfig::RDKAFKA nlohmann_json::nlohmann_json Threads::Threads)
 target_compile_options(pai_drv_vpai PRIVATE -Wall -Wextra)
 
-install(TARGETS pai_drv_vpai LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/pai)
+# Conformance fixture (include/pai/test/pai_fixture.h) driving vpai's test hooks.
+add_library(pai_fixture_vpai SHARED fixture.cpp)
+set_target_properties(pai_fixture_vpai PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED ON
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON)
+target_link_libraries(pai_fixture_vpai PRIVATE pai::drv_abi)
+target_compile_options(pai_fixture_vpai PRIVATE -Wall -Wextra)
+
+install(TARGETS pai_drv_vpai pai_fixture_vpai LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/pai)
 install(FILES vpai_ext.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/pai/drv)

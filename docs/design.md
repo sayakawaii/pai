@@ -367,6 +367,6 @@ The full object correspondence and a worked example are in
 | Level | What | Where |
 | --- | --- | --- |
 | Unit | serial numbers, metadata tables, run loop, core validation against a mock driver, C99 header compile | `tests/unit` |
-| Conformance | activation, provisioning, ID ranges, dependencies, OMCI passthrough, LOS, dying gasp, authentication, admin down, feeder cut, Type-B switchover and commands, flow rules and conflicts, warm restart (including flows); runs against any driver (`PAI_CONFORMANCE_DRIVER`) | `tests/conformance` |
+| Conformance | tiered (core, alarms, flow, protection, warm-restart): activation, provisioning, ID ranges, dependencies, OMCI passthrough, authentication, admin down, LOS, dying gasp, feeder cut, Type-B switchover and commands, flow rules and conflicts, warm restart (including flows); runs against any driver, with physical stimuli from a test fixture ([conformance](conformance.md)) | `tests/conformance` |
 | Tool | `paictl bringup` over vpai's loopback transport with 64 ONUs; Type-B switchover and revert plus a warm restart of 32 provisioned ONUs; two OLTs on one run loop | `tests/CMakeLists.txt` |
 | End-to-end | `paictl bringup` over Kafka against gopon's ont-simulator with 1024 ONUs, plus LOS, dying gasp, a Type-B switchover of 64 ONUs and a warm restart under the live PON; `OLTS=2` repeats all of it on two OLTs at once | `tests/e2e/run.sh` |

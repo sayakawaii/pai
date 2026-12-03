@@ -1,0 +1,94 @@
+# Driver conformance
+
+`pai-conformance` checks a driver against the behaviour PAI defines. It is a
+GoogleTest program built from `tests/conformance` and installed to `bin/`. It
+groups its tests into tiers, and a driver claims a tier for an API version
+when every test in that tier passes.
+
+## Tiers
+
+| Tier | Suites | What it covers | Needs |
+| --- | --- | --- | --- |
+| core | `Core`, `MultiOlt` | identity and capability queries, discovery and activation to O5, T-CONT / GEM provisioning, ONU-ID / serial number rules, removal order, OMCI passthrough (MIB upload), serial-number and password authentication, deactivation, several instances on one run loop | nothing beyond the driver |
+| alarms | `Alarms` | LOS raised and cleared, dying gasp on power loss, re-activation on power return, LOS for every ONU on a feeder cut | a fixture |
+| flow | `Flows` | flow creation and read-back, rule validation, classifier conflicts per scope, GEM port dependencies, SAI bridge port binding | `PAI_OBJECT_TYPE_FLOW` |
+| protection | `Protection` | Type-B switchover on signal fail, revertive WTR, operator commands (forced switch, clear, lockout) | `PAI_OBJECT_TYPE_PROTECTION_GROUP`; a fixture for the signal-fail test |
+| warm-restart | `WarmRestart` | cold start without saved state, ONUs kept in O5 with the same IDs, reconciliation of T-CONTs, GEM ports, flows and bridge ports | `shutdown_warm`, `reconcile_end` |
+
+Each tier gets one verdict:
+
+- **PASS**: every test ran and passed.
+- **PARTIAL**: nothing failed, but some tests were skipped (an optional
+  object type is missing, or the fixture cannot perform an action).
+- **NOT TESTED**: every test was skipped.
+- **FAIL**: at least one test failed.
+
+Only PASS counts as a claim.
+
+## Running it
+
+```sh
+PAI_CONFORMANCE_DRIVER=mychip \
+PAI_CONFORMANCE_CONFIG="device=/dev/mychip0" \
+PAI_CONFORMANCE_FIXTURE=/opt/lab/libpai_fixture_mylab.so \
+PAI_CONFORMANCE_REPORT=report.json \
+  pai-conformance
+```
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `PAI_CONFORMANCE_DRIVER` | driver name (looked up like `Context::open`) or path | `vpai` |
+| `PAI_CONFORMANCE_CONFIG` | driver configuration, `k=v,k=v` | vpai in-process loopback |
+| `PAI_CONFORMANCE_TECH` | `gpon`, `xgpon`, `xgspon`, `ngpon2` or `50gpon` | `xgspon` |
+| `PAI_CONFORMANCE_FIXTURE` | fixture library path, or `none` | `libpai_fixture_<driver>.so` next to the driver, on `PAI_DRIVER_PATH`, or in `<libdir>/pai` |
+| `PAI_CONFORMANCE_FIXTURE_CONFIG` | fixture configuration, `k=v,k=v` | empty |
+| `PAI_CONFORMANCE_REPORT` | write the JSON report to this file | none |
+
+The test bed needs:
+
+- PON ports 0 and 1 of the chip connected to the same 2:N splitter (Type-B
+  protection), with at least four ONUs behind it.
+- ONUs that announce themselves without pre-provisioning, and whose password
+  (for the password test) is their serial number as text.
+- No other application driving the chip.
+
+`MultiOlt` opens three instances with the default configuration and is
+skipped when `PAI_CONFORMANCE_CONFIG` is set.
+
+## Fixtures
+
+Some tests need something to happen on the fibre: an ONU losing signal or
+power, or a feeder being cut. No PAI function does that, so the runner asks a
+fixture, a shared library implementing `include/pai/test/pai_fixture.h`:
+
+| Action | Effect expected by the tests |
+| --- | --- |
+| `PAI_FIXTURE_ONU_LOS` | the ONU loses downstream signal briefly and recovers |
+| `PAI_FIXTURE_ONU_POWER_OFF` / `_ON` | the ONU sends dying gasp and goes silent / comes back |
+| `PAI_FIXTURE_FEEDER_CUT` / `_RESTORE` | the feeder of one PON port is cut / restored |
+
+Each action names its target by PON port index and object, and for ONU
+actions by ONU-ID and serial number. A lab fixture typically maps the serial
+number to a power relay and the PON index to an optical switch. A fixture for
+a simulated chip can use the host callbacks to set the driver's own vendor
+attributes; `drivers/vpai/fixture.cpp` does that with vpai's test hooks. A
+fixture reports the actions it supports, and the runner skips the tests that
+need the others. `close` undoes whatever is still in effect.
+
+## Report
+
+The summary is printed at the end of every run:
+
+```text
+PAI conformance: PAI vpai virtual OLT (driver vpai 0.2.0)
+  core          PASS       9 passed, 0 failed, 0 skipped
+  alarms        PASS       3 passed, 0 failed, 0 skipped
+  flow          PASS       4 passed, 0 failed, 0 skipped
+  protection    PASS       2 passed, 0 failed, 0 skipped
+  warm-restart  PASS       3 passed, 0 failed, 0 skipped
+```
+
+With `PAI_CONFORMANCE_REPORT`, the same summary is written as JSON, with the
+API version, the driver identity (`PAI_OLT_ATTR_VENDOR`, `_MODEL`,
+`_DRIVER_VERSION`), the fixture, and every test's status plus the reason for
+each skip or failure. Submit the JSON report with a conformance claim.

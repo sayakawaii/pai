@@ -1,6 +1,7 @@
-// Driver conformance suite. Runs against vpai's in-process loopback by default;
-// set PAI_CONFORMANCE_DRIVER (and PAI_CONFORMANCE_CONFIG="k=v,k=v") to point it
-// at another driver whose PON 0 has at least four ONUs connected.
+// Driver conformance suite; see docs/conformance.md. Runs against vpai's
+// in-process loopback by default. PAI_CONFORMANCE_DRIVER (and
+// PAI_CONFORMANCE_CONFIG="k=v,k=v") point it at another driver whose PON
+// ports 0 and 1 reach the same splitter with at least four ONUs behind it.
 #include <coroutine>
 #include <expected>
 #include <variant>
@@ -8,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <format>
 #include <map>
 #include <optional>
@@ -15,12 +17,15 @@
 #include <string>
 #include <vector>
 
+#include <dlfcn.h>
 #include <unistd.h>
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
-#include <vpai_ext.h>
+#include <pai/test/pai_fixture.h>
+
+#include "report.h"
 
 import pai;
 
@@ -29,19 +34,23 @@ using json = nlohmann::json;
 
 namespace {
 
-pai::Config config() {
-    if (const char* env = std::getenv("PAI_CONFORMANCE_CONFIG")) {
-        pai::Config c;
-        std::string s = env;
-        for (std::size_t pos = 0; pos <= s.size();) {
-            auto end = s.find(',', pos);
-            if (end == std::string::npos) end = s.size();
-            auto kv = s.substr(pos, end - pos);
-            if (auto eq = kv.find('='); eq != std::string::npos) c.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
-            pos = end + 1;
-        }
-        return c;
+pai::Config parse_kv(const char* env) {
+    pai::Config c;
+    std::string s = env ? env : "";
+    for (std::size_t pos = 0; pos < s.size();) {
+        auto end = s.find(',', pos);
+        if (end == std::string::npos) end = s.size();
+        auto kv = s.substr(pos, end - pos);
+        if (auto eq = kv.find('='); eq != std::string::npos) c.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+        pos = end + 1;
     }
+    return c;
+}
+
+bool custom_config() { return std::getenv("PAI_CONFORMANCE_CONFIG") != nullptr; }
+
+pai::Config config() {
+    if (custom_config()) return parse_kv(std::getenv("PAI_CONFORMANCE_CONFIG"));
     return {{"transport", "loopback"},  {"loopback.onus", "4"},      {"loopback.sn_interval_ms", "50"},
             {"beacon_ms", "200"},       {"dba_cycle_ms", "100"},     {"discovery_holdoff_ms", "500"},
             {"step_timeout_ms", "300"}, {"loopback.stagger_ms", "1"}};
@@ -49,7 +58,54 @@ pai::Config config() {
 
 std::string driver() {
     const char* env = std::getenv("PAI_CONFORMANCE_DRIVER");
-    return env ? env : PAI_CONFORMANCE_DEFAULT_DRIVER;
+    return env ? env : "vpai";
+}
+
+pai::Tech tech() {
+    const std::string t = std::getenv("PAI_CONFORMANCE_TECH") ? std::getenv("PAI_CONFORMANCE_TECH") : "xgspon";
+    if (t == "gpon") return pai::Tech::Gpon;
+    if (t == "xgpon") return pai::Tech::XgPon;
+    if (t == "ngpon2") return pai::Tech::NgPon2;
+    if (t == "50gpon") return pai::Tech::Pon50G;
+    return pai::Tech::XgsPon;
+}
+
+// The fixture library: PAI_CONFORMANCE_FIXTURE (a path, or "none"), else
+// libpai_fixture_<driver name>.so next to the driver, on PAI_DRIVER_PATH or in
+// the installed driver directory.
+const pai_fixture_api_t* fixture_api(std::string_view driver_name) {
+    static std::map<std::string, const pai_fixture_api_t*, std::less<>> cache;
+    if (auto it = cache.find(driver_name); it != cache.end()) return it->second;
+    std::vector<std::string> candidates;
+    const std::string file = std::format("libpai_fixture_{}.so", driver_name);
+    if (const char* env = std::getenv("PAI_CONFORMANCE_FIXTURE")) {
+        if (std::string_view(env) != "none") candidates.emplace_back(env);
+    } else {
+        if (const auto d = driver(); d.find('/') != std::string::npos)
+            candidates.push_back((std::filesystem::path(d).parent_path() / file).string());
+        if (const char* env = std::getenv("PAI_DRIVER_PATH")) {
+            std::string_view paths(env);
+            for (std::size_t pos = 0; pos <= paths.size();) {
+                auto end = std::min(paths.find(':', pos), paths.size());
+                if (end > pos) candidates.push_back((std::filesystem::path(paths.substr(pos, end - pos)) / file).string());
+                pos = end + 1;
+            }
+        }
+        candidates.push_back((std::filesystem::path(PAI_CONFORMANCE_DRIVER_DIR) / file).string());
+    }
+    const pai_fixture_api_t* api = nullptr;
+    for (const auto& path : candidates) {
+        void* dl = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!dl) continue;
+        auto get = reinterpret_cast<const pai_fixture_api_t* (*)()>(dlsym(dl, "pai_fixture_get_api"));
+        if (get && (api = get()) && api->version == PAI_FIXTURE_VERSION) {
+            conformance::driver_info().fixture = path;
+            break;
+        }
+        api = nullptr;
+    }
+    cache.emplace(std::string(driver_name), api);
+    return api;
 }
 
 class Conformance : public ::testing::Test {
@@ -58,9 +114,71 @@ protected:
         auto c = pai::Context::open(driver(), config());
         ASSERT_TRUE(c) << c.error().describe();
         ctx_ = std::move(*c);
+        record_driver();
         auto prof = ctx_->create_dba_profile({.assured_bps = 1'000'000, .max_bps = 10'000'000});
         ASSERT_TRUE(prof) << prof.error().describe();
         profile_ = *prof;
+    }
+
+    void TearDown() override { close_fixture(); }
+
+    void record_driver() {
+        auto& info = conformance::driver_info();
+        if (!info.driver.empty()) return;
+        const auto text = [&](pai::AttrId a) {
+            auto v = ctx_->olt_attr(a);
+            auto* s = v ? std::get_if<std::string>(&*v) : nullptr;
+            return s ? *s : std::string();
+        };
+        info.driver = std::string(ctx_->driver_name());
+        info.vendor = text(PAI_OLT_ATTR_VENDOR);
+        info.model = text(PAI_OLT_ATTR_MODEL);
+        info.version = text(PAI_OLT_ATTR_DRIVER_VERSION);
+    }
+
+    // True if the fixture can perform `action`; opens it on first use.
+    bool fixture(pai_fixture_action_t action) {
+        if (!fx_) {
+            fx_api_ = fixture_api(ctx_->driver_name());
+            if (!fx_api_) return false;
+            host_ = {.user = this,
+                     .olt = ctx_->olt().raw,
+                     .set_bool = [](void* u, pai_object_id_t oid, pai_attr_id_t attr, bool v) {
+                         return static_cast<Conformance*>(u)->host_set(oid, attr, v);
+                     },
+                     .set_u8list = [](void* u, pai_object_id_t oid, pai_attr_id_t attr, const uint8_t* d,
+                                      uint32_t n) {
+                         return static_cast<Conformance*>(u)->host_set(oid, attr, std::vector<std::uint8_t>(d, d + n));
+                     }};
+            std::vector<pai_kv_t> kv;
+            const auto cfg = parse_kv(std::getenv("PAI_CONFORMANCE_FIXTURE_CONFIG"));
+            for (const auto& [k, v] : cfg) kv.push_back({k.c_str(), v.c_str()});
+            if (fx_api_->open(&host_, static_cast<std::uint32_t>(kv.size()), kv.data(), &fx_) != PAI_STATUS_SUCCESS)
+                fx_ = nullptr;
+            if (!fx_) return false;
+        }
+        return fx_api_->supports(fx_, action);
+    }
+
+    void stimulate(pai_fixture_action_t action, const pai::PonPort& p, const pai::Onu* onu = nullptr) {
+        pai_fixture_target_t t{.pon_index = *p.index(), .pon_port = p.id().raw, .onu_id = 0, .serial = {}};
+        if (onu) {
+            t.onu_id = *onu->onu_id();
+            t.serial = onu->serial_number()->to_c();
+        }
+        ASSERT_EQ(fx_api_->apply(fx_, action, &t), PAI_STATUS_SUCCESS);
+    }
+
+    void close_fixture() {
+        if (fx_) fx_api_->close(fx_);
+        fx_ = nullptr;
+    }
+
+    pai_status_t host_set(pai_object_id_t oid, pai_attr_id_t attr, pai::Value v) {
+        if (!ctx_) return PAI_STATUS_UNINITIALIZED;
+        const pai::ObjectId id{oid};
+        auto r = ctx_->set(id, ctx_->type_of(id), attr, v);
+        return r ? PAI_STATUS_SUCCESS : static_cast<pai_status_t>(r.error().status);
     }
 
     template <class T>
@@ -70,7 +188,7 @@ protected:
 
     pai::PonPort pon(pai::AuthMode auth = pai::AuthMode::SerialNumber) {
         auto p = ctx_->create_pon_port({.index = 0,
-                                        .tech = pai::Tech::XgsPon,
+                                        .tech = tech(),
                                         .admin_up = true,
                                         .auth = auth,
                                         .keepalive_ms = 200,
@@ -104,7 +222,18 @@ protected:
 
     std::unique_ptr<pai::Context> ctx_;
     pai::DbaProfile profile_;
+    const pai_fixture_api_t* fx_api_ = nullptr;
+    pai_fixture_ctx_t* fx_ = nullptr;
+    pai_fixture_host_t host_{};
 };
+
+// Tiers (see report.cpp): Core, Alarms, Flows, Protection, WarmRestart.
+using Core = Conformance;
+
+#define REQUIRE_FIXTURE(action) \
+    if (!fixture(action)) GTEST_SKIP() << "fixture cannot perform " #action
+
+class Alarms : public Conformance {};
 
 pai::Task<bool> expect_event(pai::Subscription& sub, auto pred, pai::Clock::duration timeout = 10s) {
     const auto deadline = pai::Clock::now() + timeout;
@@ -116,7 +245,7 @@ pai::Task<bool> expect_event(pai::Subscription& sub, auto pred, pai::Clock::dura
     co_return false;
 }
 
-TEST_F(Conformance, ReportsIdentityAndCapabilities) {
+TEST_F(Core, ReportsIdentityAndCapabilities) {
     auto vendor = ctx_->olt_attr(PAI_OLT_ATTR_VENDOR);
     ASSERT_TRUE(vendor);
     EXPECT_FALSE(std::get<std::string>(*vendor).empty());
@@ -130,7 +259,7 @@ TEST_F(Conformance, ReportsIdentityAndCapabilities) {
     EXPECT_TRUE(cap->has_range);
 }
 
-TEST_F(Conformance, DiscoversActivatesAndProvisions) {
+TEST_F(Core, DiscoversActivatesAndProvisions) {
     auto p = pon();
     auto onu = run(activate_one(p, 1));
     ASSERT_TRUE(onu);
@@ -153,7 +282,7 @@ TEST_F(Conformance, DiscoversActivatesAndProvisions) {
     EXPECT_GT((*pon_stats)[1], 0u);
 }
 
-TEST_F(Conformance, EnforcesIdRangesAndUniqueness) {
+TEST_F(Core, EnforcesIdRangesAndUniqueness) {
     auto p = pon();
     auto sn = *pai::SerialNumber::parse("TEST00000001");
     auto out_of_range = p.create_onu({.serial = sn, .onu_id = 1021});
@@ -168,7 +297,7 @@ TEST_F(Conformance, EnforcesIdRangesAndUniqueness) {
     EXPECT_EQ(dup_sn.error().status, pai::Status::ItemAlreadyExists);
 }
 
-TEST_F(Conformance, RemoveRespectsDependencies) {
+TEST_F(Core, RemoveRespectsDependencies) {
     auto p = pon();
     auto onu = p.create_onu({.serial = *pai::SerialNumber::parse("TEST00000003"), .onu_id = 7});
     ASSERT_TRUE(onu);
@@ -183,7 +312,7 @@ TEST_F(Conformance, RemoveRespectsDependencies) {
     EXPECT_EQ(ctx_->type_of(onu->id()), pai::ObjectType::Null);
 }
 
-TEST_F(Conformance, OmciPassthroughMibUpload) {
+TEST_F(Core, OmciPassthroughMibUpload) {
     auto p = pon();
     auto onu = run(activate_one(p, 2));
     ASSERT_TRUE(onu);
@@ -215,15 +344,13 @@ TEST_F(Conformance, OmciPassthroughMibUpload) {
     EXPECT_GE((*st)[1], 3u);
 }
 
-TEST_F(Conformance, LosRaisedAndClearedOnRecovery) {
+TEST_F(Alarms, LosRaisedAndClearedOnRecovery) {
+    REQUIRE_FIXTURE(PAI_FIXTURE_ONU_LOS);
     auto p = pon();
     auto onu = run(activate_one(p, 3));
     ASSERT_TRUE(onu);
     auto sub = ctx_->subscribe({.object = onu->id()});
-    const json cmd = {{"kind", "inject_los"}, {"pon", 0}, {"onu", 3}};
-    const auto s = cmd.dump();
-    ASSERT_TRUE(ctx_->set(ctx_->olt(), pai::ObjectType::Olt, VPAI_OLT_ATTR_INJECT_COMMAND,
-                          std::vector<std::uint8_t>(s.begin(), s.end())));
+    stimulate(PAI_FIXTURE_ONU_LOS, p, &*onu);
     EXPECT_TRUE(run(expect_event(sub, [](const pai::Event& e) {
         auto* a = e.as<pai::OnuAlarmChanged>();
         return a && a->alarm == pai::OnuAlarm::Los && a->raised;
@@ -235,26 +362,32 @@ TEST_F(Conformance, LosRaisedAndClearedOnRecovery) {
     EXPECT_EQ(*onu->state(), pai::OnuState::O5);
 }
 
-TEST_F(Conformance, DyingGaspOnPowerOff) {
+TEST_F(Alarms, DyingGaspOnPowerOffAndRecoveryOnPowerOn) {
+    REQUIRE_FIXTURE(PAI_FIXTURE_ONU_POWER_OFF);
     auto p = pon();
     auto onu = run(activate_one(p, 4));
     ASSERT_TRUE(onu);
-    auto sub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuAlarmChanged), .object = onu->id()});
-    const json cmd = {{"kind", "onu_power_off"}, {"pon", 0}, {"onu", 4}};
-    const auto s = cmd.dump();
-    ASSERT_TRUE(ctx_->set(ctx_->olt(), pai::ObjectType::Olt, VPAI_OLT_ATTR_INJECT_COMMAND,
-                          std::vector<std::uint8_t>(s.begin(), s.end())));
+    auto sub = ctx_->subscribe({.kinds = pai::EventFilter::mask({pai::EventKind::OnuAlarmChanged,
+                                                                 pai::EventKind::OnuStateChanged}),
+                                .object = onu->id()});
+    stimulate(PAI_FIXTURE_ONU_POWER_OFF, p, &*onu);
     EXPECT_TRUE(run(expect_event(sub, [](const pai::Event& e) {
         auto* a = e.as<pai::OnuAlarmChanged>();
-        return a->alarm == pai::OnuAlarm::DyingGasp && a->raised;
+        return a && a->alarm == pai::OnuAlarm::DyingGasp && a->raised;
     })));
     EXPECT_TRUE(run(expect_event(sub, [](const pai::Event& e) {
         auto* a = e.as<pai::OnuAlarmChanged>();
-        return a->alarm == pai::OnuAlarm::Los && a->raised;
+        return a && a->alarm == pai::OnuAlarm::Los && a->raised;
     })));
+    if (!fixture(PAI_FIXTURE_ONU_POWER_ON)) return;
+    stimulate(PAI_FIXTURE_ONU_POWER_ON, p, &*onu);
+    EXPECT_TRUE(run(expect_event(sub, [](const pai::Event& e) {
+        auto* s = e.as<pai::OnuStateChanged>();
+        return s && s->to == pai::OnuState::O5;
+    }, 15s))) << "the ONU object is kept and re-activated once the ONU is back";
 }
 
-TEST_F(Conformance, PasswordMismatchFailsActivation) {
+TEST_F(Core, PasswordMismatchFailsActivation) {
     auto p = pon(pai::AuthMode::Password);
     auto sub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuDiscovered)});
     auto sns = run(discover(sub, 1));
@@ -269,7 +402,7 @@ TEST_F(Conformance, PasswordMismatchFailsActivation) {
     EXPECT_FALSE(good) << "serial number must stay registered to the first ONU object";
 }
 
-TEST_F(Conformance, PasswordMatchActivates) {
+TEST_F(Core, PasswordMatchActivates) {
     auto p = pon(pai::AuthMode::Password);
     auto sub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuDiscovered)});
     auto sns = run(discover(sub, 1));
@@ -280,7 +413,7 @@ TEST_F(Conformance, PasswordMatchActivates) {
     EXPECT_TRUE(r) << r.error().describe();
 }
 
-TEST_F(Conformance, AdminDownDeactivates) {
+TEST_F(Core, AdminDownDeactivates) {
     auto p = pon();
     auto onu = run(activate_one(p, 12));
     ASSERT_TRUE(onu);
@@ -288,25 +421,37 @@ TEST_F(Conformance, AdminDownDeactivates) {
     EXPECT_NE(*onu->state(), pai::OnuState::O5);
 }
 
-// Type-B protection. Fibre cuts are injected through vpai's TRUNK_FAIL hook,
-// so these run against vpai only.
+TEST_F(Alarms, FeederCutWithoutProtectionLosesOnus) {
+    REQUIRE_FIXTURE(PAI_FIXTURE_FEEDER_CUT);
+    auto p = pon();
+    auto onu = run(activate_one(p, 13));
+    ASSERT_TRUE(onu);
+    auto sub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuAlarmChanged)});
+    stimulate(PAI_FIXTURE_FEEDER_CUT, p);
+    EXPECT_TRUE(run(expect_event(sub, [](const pai::Event& e) {
+        auto* a = e.as<pai::OnuAlarmChanged>();
+        return a->alarm == pai::OnuAlarm::Los && a->raised;
+    })));
+    EXPECT_EQ(*p.oper_status(), pai::OperStatus::Down);
+}
+
+// Type-B protection: PON ports 0 and 1 reach the same splitter.
 class Protection : public Conformance {
 protected:
     void SetUp() override {
         Conformance::SetUp();
-        if (ctx_->driver_name() != "vpai") GTEST_SKIP() << "needs vpai's trunk-fail hook";
         if (!ctx_->supports(pai::ObjectType::ProtectionGroup)) GTEST_SKIP() << "no protection support";
     }
 
     pai::PonPort protect_port() {
         auto p = ctx_->create_pon_port(
-            {.index = 1, .tech = pai::Tech::XgsPon, .admin_up = true, .keepalive_ms = 200, .los_threshold = 2});
+            {.index = 1, .tech = tech(), .admin_up = true, .keepalive_ms = 200, .los_threshold = 2});
         EXPECT_TRUE(p) << p.error().describe();
         return p ? *p : pai::PonPort{};
     }
 
     void cut(const pai::PonPort& p, bool fail) {
-        ASSERT_TRUE(ctx_->set(p.id(), pai::ObjectType::PonPort, VPAI_PON_ATTR_TRUNK_FAIL, fail));
+        stimulate(fail ? PAI_FIXTURE_FEEDER_CUT : PAI_FIXTURE_FEEDER_RESTORE, p);
     }
 
     // Waits for a switchover to `to`, then for every ONU to be back in O5.
@@ -328,21 +473,9 @@ protected:
     }
 };
 
-TEST_F(Conformance, TrunkFailureWithoutProtectionLosesOnus) {
-    if (ctx_->driver_name() != "vpai") GTEST_SKIP() << "needs vpai's trunk-fail hook";
-    auto p = pon();
-    auto onu = run(activate_one(p, 13));
-    ASSERT_TRUE(onu);
-    auto sub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::OnuAlarmChanged)});
-    ASSERT_TRUE(ctx_->set(p.id(), pai::ObjectType::PonPort, VPAI_PON_ATTR_TRUNK_FAIL, true));
-    EXPECT_EQ(*p.oper_status(), pai::OperStatus::Down);
-    EXPECT_TRUE(run(expect_event(sub, [](const pai::Event& e) {
-        auto* a = e.as<pai::OnuAlarmChanged>();
-        return a->alarm == pai::OnuAlarm::Los && a->raised;
-    })));
-}
-
 TEST_F(Protection, SwitchesOnSignalFailAndReverts) {
+    REQUIRE_FIXTURE(PAI_FIXTURE_FEEDER_CUT);
+    REQUIRE_FIXTURE(PAI_FIXTURE_FEEDER_RESTORE);
     auto w = pon();
     auto p = protect_port();
     auto g = ctx_->create_protection_group(
@@ -476,8 +609,6 @@ TEST(MultiOlt, ContextsShareOneRunLoop) {
     for (std::size_t i = 0; i < olts.size(); ++i) EXPECT_EQ(active[i], 4u) << "olt " << i;
 }
 
-// Warm restart needs the emulated fibre to survive the driver, which only the
-// loopback's persist mode provides in-process.
 class Flows : public Conformance {
 protected:
     void SetUp() override {
@@ -626,26 +757,31 @@ TEST_F(Flows, GemPortDependenciesAndBridgePort) {
     EXPECT_TRUE(other.set_sai_bridge_port(kBridgePort));
 }
 
+// The PON has to outlive the driver instance. Hardware does that by itself;
+// vpai's in-process loopback needs its persist mode.
 class WarmRestart : public Conformance {
 protected:
     void SetUp() override {
-        if (std::getenv("PAI_CONFORMANCE_CONFIG")) GTEST_SKIP() << "needs the loopback transport";
         const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
         olt_id_ = std::string("warm-") + info->name() + "-" + std::to_string(::getpid());
         state_path_ = "/tmp/pai-conformance-" + olt_id_ + ".json";
         std::remove(state_path_.c_str());
         ctx_ = open(false);
         ASSERT_TRUE(ctx_);
+        record_driver();
         if (!ctx_->supports_warm_restart()) GTEST_SKIP() << "driver has no warm restart";
     }
     void TearDown() override {
+        Conformance::TearDown();
         if (!state_path_.empty()) std::remove(state_path_.c_str());
     }
 
     std::unique_ptr<pai::Context> open(bool warm) {
         auto cfg = config();
-        cfg.emplace_back("loopback.persist", "1");
-        cfg.emplace_back("olt_id", olt_id_);
+        if (!custom_config()) {
+            cfg.emplace_back("loopback.persist", "1");
+            cfg.emplace_back("olt_id", olt_id_);
+        }
         cfg.emplace_back(PAI_CONFIG_STATE_PATH, state_path_);
         cfg.emplace_back(PAI_CONFIG_RECONCILE_WINDOW_MS, "0");
         if (warm) cfg.emplace_back(PAI_CONFIG_WARM_BOOT, "1");

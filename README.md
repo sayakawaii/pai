@@ -36,7 +36,7 @@ suite and the Kafka end-to-end test:
 | `tools/paictl/` | command line client |
 | `tests/` | unit, conformance, package, e2e |
 | `examples/` | minimal C99 driver and application, built against an install |
-| `docs/` | [design](docs/design.md), [object model](docs/object-model.md), [standards mapping](docs/standards-mapping.md), [SAI mapping](docs/sai-mapping.md), [ABI policy](docs/abi-policy.md), [ADRs](docs/adr) |
+| `docs/` | [design](docs/design.md), [object model](docs/object-model.md), [standards mapping](docs/standards-mapping.md), [SAI mapping](docs/sai-mapping.md), [ABI policy](docs/abi-policy.md), [conformance](docs/conformance.md), [ADRs](docs/adr) |
 
 ## Build
 
@@ -144,8 +144,13 @@ Run the conformance suite against it:
 
 ```sh
 PAI_CONFORMANCE_DRIVER=/path/libpai_drv_mychip.so PAI_CONFORMANCE_CONFIG="k=v,k=v" \
-  build/dev/tests/pai_conformance
+  PAI_CONFORMANCE_REPORT=report.json pai-conformance
 ```
+
+It reports a verdict per tier (core, alarms, flow, protection,
+warm-restart). Tests that need a physical stimulus (an ONU losing power, a
+feeder cut) go through a test fixture library you provide for your lab; see
+[conformance](docs/conformance.md).
 
 ## License
 

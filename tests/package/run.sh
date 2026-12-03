@@ -29,4 +29,12 @@ echo "$out"
 grep -qx 'vendor: Example' <<<"$out"
 grep -qx 'model: pci-0000:01:00.0' <<<"$out"
 "$WORK/app/pai-example-app" "$WORK/libpai_drv_skeleton_pc.so" | grep -qx 'vendor: Example'
+
+# The installed conformance runner finds the installed vpai and its fixture.
+if [[ -x "$PREFIX/bin/pai-conformance" ]]; then
+  PAI_DRIVER_PATH="$PREFIX/lib/pai" PAI_CONFORMANCE_REPORT="$WORK/report.json" "$PREFIX/bin/pai-conformance" \
+    --gtest_filter='Core.ReportsIdentityAndCapabilities:Alarms.LosRaisedAndClearedOnRecovery' >/dev/null
+  grep -q '"fixture": ".*libpai_fixture_vpai.so"' "$WORK/report.json"
+  grep -q '"verdict": "PASS"' "$WORK/report.json"
+fi
 echo "package check passed"

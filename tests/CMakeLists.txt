@@ -24,16 +24,18 @@ target_link_libraries(pai_unit_tests PRIVATE pai::core GTest::gtest_main)
 gtest_discover_tests(pai_unit_tests PROPERTIES LABELS unit)
 
 if(PAI_BUILD_VPAI)
-  add_executable(pai_conformance conformance/conformance_test.cpp)
+  add_executable(pai_conformance conformance/conformance_test.cpp conformance/report.cpp)
+  set_target_properties(pai_conformance PROPERTIES OUTPUT_NAME pai-conformance)
   target_compile_features(pai_conformance PRIVATE cxx_std_26)
-  target_include_directories(pai_conformance PRIVATE ${PROJECT_SOURCE_DIR}/drivers/vpai)
   find_package(nlohmann_json 3.10 REQUIRED)
-  target_link_libraries(pai_conformance PRIVATE pai::core nlohmann_json::nlohmann_json GTest::gtest_main)
-  add_dependencies(pai_conformance pai_drv_vpai)
+  target_link_libraries(pai_conformance PRIVATE pai::core nlohmann_json::nlohmann_json GTest::gtest)
+  add_dependencies(pai_conformance pai_drv_vpai pai_fixture_vpai)
   # PAI_CONFORMANCE_DRIVER selects the driver under test; vpai loopback by default.
   target_compile_definitions(pai_conformance PRIVATE
-    PAI_CONFORMANCE_DEFAULT_DRIVER="$<TARGET_FILE:pai_drv_vpai>")
-  gtest_discover_tests(pai_conformance PROPERTIES LABELS conformance TIMEOUT 120)
+    PAI_CONFORMANCE_DRIVER_DIR="${CMAKE_INSTALL_FULL_LIBDIR}/pai")
+  gtest_discover_tests(pai_conformance PROPERTIES LABELS conformance TIMEOUT 120
+    ENVIRONMENT "PAI_DRIVER_PATH=$<TARGET_FILE_DIR:pai_drv_vpai>")
+  install(TARGETS pai_conformance RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
 if(PAI_BUILD_TOOLS AND PAI_BUILD_VPAI)
