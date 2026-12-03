@@ -21,6 +21,7 @@
 #include <pai/drv/pai_drv.h>
 
 #include "codec.h"
+#include "omci_codec.h"
 #include "transport.h"
 
 namespace vpai {
@@ -57,6 +58,16 @@ struct PonObj {
     std::array<std::uint64_t, 6> stats{};
 };
 
+// A binary MIB upload in progress: the driver fetches the ONU's MIB in the
+// simulator's form and serves the application's upload-next requests from it.
+struct OmciUpload {
+    bool fetching = false;
+    std::uint16_t tci = 0;  // the application's MIB upload request
+    std::size_t expected = 0;
+    json instances = json::array();
+    std::vector<omci::Contents> chunks;
+};
+
 struct OnuObj {
     pai_object_id_t oid = 0;
     pai_object_id_t pon = 0;     // wire port (the working port under a group)
@@ -82,6 +93,7 @@ struct OnuObj {
     std::uint8_t key_seq = 0;
     std::vector<pai_object_id_t> tconts;
     std::array<std::uint64_t, 6> stats{};
+    OmciUpload upload;
 };
 
 struct TcontObj {
@@ -177,6 +189,7 @@ struct Settings {
     int discovery_holdoff_ms = 5000;
     std::string state_path;          // warm restart state file
     int reconcile_window_ms = 60000;  // 0 = only an explicit reconcile_end
+    bool omci_binary = false;         // omci.format=g988: G.988 baseline towards the application
 };
 
 class Driver {
@@ -269,6 +282,10 @@ private:
     void on_ack(PonObj& pon, OnuObj& onu, const PloamFrame& f, Clock::time_point now);
     void on_registration(PonObj& pon, OnuObj& onu, const PloamFrame& f, Clock::time_point now);
     void on_omci(const std::string& text, Clock::time_point now);
+    pai_status_t omci_send_binary(PonObj& pon, OnuObj& onu, const std::uint8_t* data, std::uint32_t len);
+    void omci_to_sim(PonObj& pon, OnuObj& onu, json msg);
+    void omci_to_app(PonObj& pon, OnuObj& onu, std::vector<std::uint8_t> frame);
+    void on_upload_part(PonObj& pon, OnuObj& onu, const json& msg);
     void on_sr(const std::string& text, Clock::time_point now);
     void on_command(const std::string& text);
     void timers(Clock::time_point now);

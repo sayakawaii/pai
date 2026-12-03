@@ -9,6 +9,8 @@ add_library(pai_drv_vpai SHARED
   entry.cpp
   kafka_transport.cpp
   loopback.cpp
+  omci_codec.cpp
+  omci_me.cpp
   flow.cpp
   protection.cpp
   warm.cpp)

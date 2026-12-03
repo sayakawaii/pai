@@ -11,6 +11,7 @@
 #   OLTS          1, or 2 to add gopon's ont-simulator-2 (olt-2) and drive
 #                 both chips from one paictl process
 #   BUILD_DIR     pai build tree, repo-relative (default: build/dev)
+#   OMCI_FORMAT   vpai omci.format: g988 or json (default: g988)
 #   KEEP_STACK    leave containers running when set
 #   PAICTL_TESTS  bring-up checks (default: all of them)
 set -euo pipefail
@@ -98,6 +99,7 @@ echo "running paictl bringup on $OLT_IDS: $ONUS ONUs over $PONS PONs each, netwo
 docker run --rm --network "$NETWORK" -v "$REPO:/src" -w /src "$IMAGE" \
   "$BUILD_DIR/tools/paictl/paictl" bringup \
     --driver "$BUILD_DIR/drivers/vpai/libpai_drv_vpai.so" \
-    -c transport=kafka -c brokers=redpanda:9092 -c max_pon_ports=32 --olt-ids "$OLT_IDS" \
+    -c transport=kafka -c brokers=redpanda:9092 -c max_pon_ports=32 -c omci.format="${OMCI_FORMAT:-g988}" \
+    --olt-ids "$OLT_IDS" \
     --pons "$PONS" --onus "$ONUS" --timeout "$TIMEOUT" \
     $PAICTL_TESTS

@@ -22,6 +22,8 @@
 
 #include <vpai_ext.h>
 
+#include "omci_baseline.h"
+
 import pai;
 
 using namespace std::chrono_literals;
@@ -143,7 +145,42 @@ pai::Task<std::optional<json>> omci_request(pai::OmciChannel& ch, json req, Cloc
     co_return std::nullopt;
 }
 
-pai::Task<int> mib_upload(pai::Onu onu) {
+// --- OMCI helpers (G.988 baseline, OmciFormat::G988Binary) ----------------
+
+pai::Task<std::optional<pai_tools::omci::Frame>> omci_request(pai::OmciChannel& ch, std::vector<std::uint8_t> req,
+                                                             Clock::duration timeout) {
+    const auto tci = static_cast<std::uint16_t>(req[0] << 8 | req[1]);
+    if (!ch.send(req)) co_return std::nullopt;
+    const auto deadline = Clock::now() + timeout;
+    while (Clock::now() < deadline) {
+        auto raw = co_await ch.receive(deadline - Clock::now());
+        if (!raw) break;
+        auto rsp = pai_tools::omci::parse(*raw);
+        if (rsp && rsp->ak && rsp->tci == tci) co_return rsp;
+    }
+    co_return std::nullopt;
+}
+
+pai::Task<int> mib_upload_binary(pai::Onu onu) {
+    namespace o = pai_tools::omci;
+    auto ch = onu.open_omci();
+    std::uint16_t tci = 0x8001;
+    auto reset = co_await omci_request(ch, o::request(tci++, o::kMibReset, 2, 0), 5s);
+    if (!reset || reset->contents[0] != 0) co_return -1;
+    auto up = co_await omci_request(ch, o::request(tci++, o::kMibUpload, 2, 0), 5s);
+    if (!up) co_return -1;
+    const int count = up->u16(0);
+    for (int i = 0; i < count; ++i) {
+        auto nx = co_await omci_request(
+            ch, o::request(tci++, o::kMibUploadNext, 2, 0, {static_cast<std::uint8_t>(i >> 8), static_cast<std::uint8_t>(i)}),
+            5s);
+        if (!nx || nx->u16(0) == 0) co_return -1;
+    }
+    co_return count;
+}
+
+pai::Task<int> mib_upload(pai::Onu onu, bool binary) {
+    if (binary) co_return co_await mib_upload_binary(onu);
     auto ch = onu.open_omci();
     int tci = 1;
     auto reset = co_await omci_request(ch, json{{"tci", tci++}, {"op", 0x0F}, {"device_id", 10}, {"class", 2}, {"instance", 0}}, 5s);
@@ -188,6 +225,7 @@ struct Bringup {
     std::map<pai::SerialNumber, std::shared_ptr<OnuRecord>> onus;
     std::map<std::uint32_t, std::uint16_t> next_id;
     std::size_t finished = 0;
+    bool omci_binary = false;
 };
 
 // 1:1 VLANs: the subscriber's C-VID 10 travels as a per-ONU VID on the PON
@@ -248,7 +286,7 @@ pai::Task<void> bring_one(Bringup& b, std::shared_ptr<OnuRecord> r) {
             if (gem && r->error.empty() && !r->provisioned) r->error = "Assign_Alloc-ID not acknowledged";
         }
         if (b.opt.mib_upload && r->error.empty()) {
-            r->mib_entries = co_await mib_upload(r->onu);
+            r->mib_entries = co_await mib_upload(r->onu, b.omci_binary);
             if (r->mib_entries < 0) r->error = "OMCI MIB upload failed";
         }
     }
@@ -383,6 +421,7 @@ pai::Task<json> protection_test(Bringup& b);
 pai::Task<json> run_bringup(std::unique_ptr<pai::Context>& owner, const Options& opt, pai::Config config) {
     auto& ctx = *owner;
     Bringup b{&ctx, opt, std::move(config)};
+    b.omci_binary = ctx.omci_format() == pai::OmciFormat::G988Binary;
     auto prof = ctx.create_dba_profile(kProfile);
     if (!prof) co_return json{{"error", "dba profile: " + prof.error().describe()}, {"passed", false}};
     b.profile = *prof;

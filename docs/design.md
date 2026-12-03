@@ -170,6 +170,28 @@ recreated.
 All alarms clear when the ONU next reaches O5. Real chips detect LOBi and DGi
 in hardware; the contract at the PAI boundary is the same.
 
+## OMCI
+
+The application owns OMCI; the driver only carries messages on the OMCC.
+vpai's `omci.format` selects what crosses the PAI boundary:
+
+| `omci.format` | `OMCI_FORMAT` | Northbound message |
+| --- | --- | --- |
+| `json` (default) | `JSON` | gopon's JSON envelope, passed through unchanged |
+| `g988` | `G988_BINARY` | 44-octet G.988 baseline message ([spec](spec.md) S-10.2) |
+
+In `g988` mode vpai translates at its edge, because the simulator speaks
+JSON on Kafka. A table of the G.988 managed entities the simulator models
+(class, attribute index, size, access) drives the conversion: set, get and
+AVC attribute masks with big-endian values, create with set-by-create
+attributes in index order, and get responses that report attributes beyond
+the 25 content octets as failed (result 9). MIB upload is the exception the
+envelope forces: the simulator returns whole instances, so vpai collects the
+upload once, splits it into G.988 upload-next responses (one instance per
+response, attributes never split) and answers the application's upload-next
+requests from that list. Extended messages fail with `NOT_SUPPORTED`. A
+hardware driver hands the same 44 octets to the chip.
+
 ## DBA
 
 The driver owns the DBA engine. `DbaProfile` carries the TR-385 / G.983.4
@@ -367,7 +389,7 @@ The full object correspondence and a worked example are in
 
 | Level | What | Where |
 | --- | --- | --- |
-| Unit | serial numbers, metadata tables, run loop, core validation against a mock driver, C99 header compile | `tests/unit` |
+| Unit | serial numbers, metadata tables, run loop, core validation against a mock driver, C99 header compile, vpai G.988 OMCI codec | `tests/unit` |
 | Conformance | tiered (core, alarms, flow, protection, warm-restart): activation, provisioning, ID ranges, dependencies, OMCI passthrough, authentication, admin down, LOS, dying gasp, feeder cut, Type-B switchover and commands, flow rules and conflicts, warm restart (including flows); runs against any driver, with physical stimuli from a test fixture ([conformance](conformance.md)) | `tests/conformance` |
-| Tool | `paictl bringup` over vpai's loopback transport with 64 ONUs; Type-B switchover and revert plus a warm restart of 32 provisioned ONUs; two OLTs on one run loop | `tests/CMakeLists.txt` |
-| End-to-end | `paictl bringup` over Kafka against gopon's ont-simulator with 1024 ONUs, plus LOS, dying gasp, a Type-B switchover of 64 ONUs and a warm restart under the live PON; `OLTS=2` repeats all of it on two OLTs at once | `tests/e2e/run.sh` |
+| Tool | `paictl bringup` over vpai's loopback transport with 64 ONUs and G.988 binary OMCI; Type-B switchover and revert plus a warm restart of 32 provisioned ONUs; two OLTs on one run loop | `tests/CMakeLists.txt` |
+| End-to-end | `paictl bringup` over Kafka against gopon's ont-simulator with 1024 ONUs and G.988 binary OMCI (`OMCI_FORMAT=json` for the envelope), plus LOS, dying gasp, a Type-B switchover of 64 ONUs and a warm restart under the live PON; `OLTS=2` repeats all of it on two OLTs at once | `tests/e2e/run.sh` |

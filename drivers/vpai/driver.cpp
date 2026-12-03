@@ -68,6 +68,10 @@ pai_status_t Driver::init(const pai_drv_init_t* init, pai_object_id_t* olt) {
     cfg_.step_retries = num("step_retries", 3);
     cfg_.discovery_holdoff_ms = num("discovery_holdoff_ms", 5000);
     cfg_.reconcile_window_ms = num(PAI_CONFIG_RECONCILE_WINDOW_MS, 60000);
+    if (auto it = opts_.find("omci.format"); it != opts_.end()) {
+        if (it->second != "json" && it->second != "g988") return PAI_STATUS_INVALID_PARAMETER;
+        cfg_.omci_binary = it->second == "g988";
+    }
     cfg_.state_path = opts_.count(PAI_CONFIG_STATE_PATH) ? opts_[PAI_CONFIG_STATE_PATH]
                                                          : "/tmp/vpai-" + cfg_.olt_id + ".state.json";
     notify_fn_ = init->notify;
@@ -655,7 +659,9 @@ pai_status_t Driver::get_one(pai_object_id_t oid, pai_attribute_t& a) {
         case PAI_OLT_ATTR_VENDOR: put_chars(a, "PAI"); return PAI_STATUS_SUCCESS;
         case PAI_OLT_ATTR_MODEL: put_chars(a, "vpai virtual OLT"); return PAI_STATUS_SUCCESS;
         case PAI_OLT_ATTR_MAX_PON_PORTS: v.u32 = cfg_.max_pon_ports; return PAI_STATUS_SUCCESS;
-        case PAI_OLT_ATTR_OMCI_FORMAT: v.u32 = PAI_OMCI_FORMAT_JSON; return PAI_STATUS_SUCCESS;
+        case PAI_OLT_ATTR_OMCI_FORMAT:
+            v.u32 = cfg_.omci_binary ? PAI_OMCI_FORMAT_G988_BINARY : PAI_OMCI_FORMAT_JSON;
+            return PAI_STATUS_SUCCESS;
         case PAI_OLT_ATTR_DRIVER_VERSION: put_chars(a, "0.2.0"); return PAI_STATUS_SUCCESS;
         case PAI_OLT_ATTR_WARM_BOOT: v.booldata = warm_boot_; return PAI_STATUS_SUCCESS;
         case PAI_OLT_ATTR_RECONCILING: v.booldata = reconciling_; return PAI_STATUS_SUCCESS;
@@ -850,25 +856,108 @@ pai_status_t Driver::capability(pai_object_type_t type, pai_attr_id_t attr, pai_
     }
 }
 
+namespace {
+// Marks the requests the driver sends itself to fetch a MIB upload; the
+// simulator echoes trace_id.
+const char* const kUploadTrace = "vpai.mib-upload";
+}  // namespace
+
 pai_status_t Driver::omci_send(pai_object_id_t oid, const std::uint8_t* data, std::uint32_t len) {
     if (!data || !len) return PAI_STATUS_INVALID_PARAMETER;
-    json msg = json::parse(data, data + len, nullptr, false);
-    if (!msg.is_object()) return PAI_STATUS_INVALID_PARAMETER;
-    std::lock_guard lk(mu_);
-    auto it = onus_.find(oid);
-    if (it == onus_.end()) return PAI_STATUS_INVALID_OBJECT_ID;
-    auto& onu = it->second;
-    if (onu.step != Step::Active) return PAI_STATUS_UNINITIALIZED;
-    auto& pon = pons_.at(onu.pon);
+    pai_status_t rc = PAI_STATUS_SUCCESS;
+    {
+        std::lock_guard lk(mu_);
+        auto it = onus_.find(oid);
+        if (it == onus_.end()) return PAI_STATUS_INVALID_OBJECT_ID;
+        auto& onu = it->second;
+        if (onu.step != Step::Active) return PAI_STATUS_UNINITIALIZED;
+        auto& pon = pons_.at(onu.pon);
+        if (cfg_.omci_binary) {
+            rc = omci_send_binary(pon, onu, data, len);
+        } else {
+            json msg = json::parse(data, data + len, nullptr, false);
+            if (!msg.is_object()) return PAI_STATUS_INVALID_PARAMETER;
+            omci_to_sim(pon, onu, std::move(msg));
+        }
+        if (rc == PAI_STATUS_SUCCESS) {
+            ++onu.stats[PAI_ONU_STAT_OMCI_TX];
+            ++pon.stats[PAI_PON_PORT_STAT_OMCI_TX];
+        }
+    }
+    flush();
+    return rc;
+}
+
+void Driver::omci_to_sim(PonObj& pon, OnuObj& onu, json msg) {
     msg["olt"] = cfg_.olt_id;
     msg["pon"] = pon.index;
     msg["onu"] = onu.id;
     if (!msg.contains("ts")) msg["ts"] = now_rfc3339();
     tr_->send(topic::kOmciDs, cfg_.olt_id + "/" + std::to_string(pon.index) + "/" + std::to_string(onu.id),
               msg.dump());
-    ++onu.stats[PAI_ONU_STAT_OMCI_TX];
-    ++pon.stats[PAI_PON_PORT_STAT_OMCI_TX];
+}
+
+void Driver::omci_to_app(PonObj& pon, OnuObj& onu, std::vector<std::uint8_t> frame) {
+    ++onu.stats[PAI_ONU_STAT_OMCI_RX];
+    ++pon.stats[PAI_PON_PORT_STAT_OMCI_RX];
+    pai_notification_t n{};
+    n.type = PAI_NOTIFICATION_OMCI_RX;
+    n.pon_port = pon.oid;
+    n.object = onu.oid;
+    notify(n, std::string(frame.begin(), frame.end()));
+}
+
+pai_status_t Driver::omci_send_binary(PonObj& pon, OnuObj& onu, const std::uint8_t* data, std::uint32_t len) {
+    omci::DecodeError err{};
+    auto req = omci::decode_request(data, len, &err);
+    if (!req) return err == omci::DecodeError::Device ? PAI_STATUS_NOT_SUPPORTED : PAI_STATUS_INVALID_PARAMETER;
+    auto& up = onu.upload;
+    switch (req->op) {
+    case omci::kMibUpload:
+        up = OmciUpload{};
+        up.fetching = true;
+        up.tci = req->tci;
+        req->envelope["trace_id"] = kUploadTrace;
+        break;
+    case omci::kMibUploadNext: {
+        // Served from the fetched MIB; out of range (or before the upload
+        // response) yields an empty entry.
+        omci::Contents c{};
+        if (!up.fetching && req->seq < up.chunks.size()) c = up.chunks[req->seq];
+        omci_to_app(pon, onu, omci::response(req->tci, omci::kMibUploadNext, req->cls, req->instance, c));
+        return PAI_STATUS_SUCCESS;
+    }
+    default:
+        break;
+    }
+    omci_to_sim(pon, onu, std::move(req->envelope));
     return PAI_STATUS_SUCCESS;
+}
+
+void Driver::on_upload_part(PonObj& pon, OnuObj& onu, const json& msg) {
+    auto& up = onu.upload;
+    if (!up.fetching) return;
+    const auto finish = [&] {
+        up.fetching = false;
+        up.chunks = omci::upload_chunks(up.instances);
+        omci::Contents c{};
+        c[0] = static_cast<std::uint8_t>(up.chunks.size() >> 8);
+        c[1] = static_cast<std::uint8_t>(up.chunks.size());
+        omci_to_app(pon, onu, omci::response(up.tci, omci::kMibUpload, 2, 0, c));
+    };
+    if (msg.value("op", 0) == omci::kMibUpload) {
+        up.expected = msg.value("extra", json::object()).value("upload_count", 0u);
+        if (msg.value("result", 0) != 0 || up.expected == 0) return finish();
+        for (std::size_t i = 0; i < up.expected; ++i)
+            omci_to_sim(pon, onu,
+                        json{{"tci", 0}, {"op", omci::kMibUploadNext}, {"device_id", omci::kBaselineDevice},
+                             {"class", 2}, {"instance", 0}, {"trace_id", kUploadTrace}});
+        return;
+    }
+    if (msg.value("op", 0) != omci::kMibUploadNext) return;
+    if (msg.value("result", 0) == 0) up.instances.push_back(msg);
+    else up.expected = up.instances.size();  // the ONU ran out early
+    if (up.instances.size() >= up.expected) finish();
 }
 
 // ---------------------------------------------------------------------------
@@ -1264,13 +1353,9 @@ void Driver::on_omci(const std::string& text, Clock::time_point now) {
     auto* onu = onu_on(*pon, r->onu);
     if (!onu || onu->step != Step::Active) return;
     onu->last_rx = now;
-    ++onu->stats[PAI_ONU_STAT_OMCI_RX];
-    ++pon->stats[PAI_PON_PORT_STAT_OMCI_RX];
-    pai_notification_t n{};
-    n.type = PAI_NOTIFICATION_OMCI_RX;
-    n.pon_port = pon->oid;
-    n.object = onu->oid;
-    notify(n, text);
+    if (!cfg_.omci_binary) return omci_to_app(*pon, *onu, std::vector<std::uint8_t>(text.begin(), text.end()));
+    if (msg.value("trace_id", "") == kUploadTrace) return on_upload_part(*pon, *onu, msg);
+    omci_to_app(*pon, *onu, omci::encode_upstream(msg));
 }
 
 void Driver::on_sr(const std::string& text, Clock::time_point now) {

@@ -351,10 +351,18 @@ both non-NULL. It MUST provide either both or neither.
   NOT interpret, reorder, retry or answer OMCI itself, and MUST deliver every
   OMCI message received from the ONU as `OMCI_RX`. The OMCI transaction layer
   (TCI, retries, MIB upload) is the application's.
-- **S-10.2** A driver for real hardware MUST use `PAI_OMCI_FORMAT_G988_BINARY`:
-  the G.988 baseline or extended message, from the transaction correlation
-  identifier through the end of the message contents, without the MIC (the
-  driver adds and checks it). `PAI_OMCI_FORMAT_JSON` is for simulators.
+- **S-10.2** A driver for real hardware MUST use `PAI_OMCI_FORMAT_G988_BINARY`.
+  A baseline message (device identifier `0x0A`) is the 48-octet G.988 message
+  without the MIC: transaction correlation identifier (2), message type (1),
+  device identifier (1), managed entity identifier (4), message contents (32)
+  and the trailer octets CPCS-UU, CPI and SDU length (`0x0028`), 44 octets in
+  all. The driver adds and checks the MIC. Messages received from the ONU MUST
+  be delivered in this 44-octet form; `omci_send` MUST accept it and SHOULD
+  also accept 40 octets (no trailer) and 48 octets (MIC ignored). An extended
+  message (device identifier `0x0B`) runs from the transaction correlation
+  identifier through the end of its contents; a driver that does not support
+  the extended message set MUST fail it with `PAI_STATUS_NOT_SUPPORTED`.
+  `PAI_OMCI_FORMAT_JSON` is for simulators.
 
 ## 11. Status codes
 

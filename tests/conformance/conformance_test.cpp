@@ -25,6 +25,7 @@
 
 #include <pai/test/pai_fixture.h>
 
+#include "omci_baseline.h"
 #include "report.h"
 
 import pai;
@@ -53,7 +54,7 @@ pai::Config config() {
     if (custom_config()) return parse_kv(std::getenv("PAI_CONFORMANCE_CONFIG"));
     return {{"transport", "loopback"},  {"loopback.onus", "4"},      {"loopback.sn_interval_ms", "50"},
             {"beacon_ms", "200"},       {"dba_cycle_ms", "100"},     {"discovery_holdoff_ms", "500"},
-            {"step_timeout_ms", "300"}, {"loopback.stagger_ms", "1"}};
+            {"step_timeout_ms", "300"}, {"loopback.stagger_ms", "1"},   {"omci.format", "g988"}};
 }
 
 std::string driver() {
@@ -319,33 +320,67 @@ TEST_F(Core, RemoveRespectsDependencies) {
     EXPECT_EQ(ctx_->type_of(onu->id()), pai::ObjectType::Null);
 }
 
+// MIB upload in vpai's JSON envelope (OmciFormat::Json).
+pai::Task<int> json_mib_upload(pai::OmciChannel& ch) {
+    auto req = [&](json j) -> pai::Task<std::optional<json>> {
+        const auto s = j.dump();
+        if (!ch.send(std::vector<std::uint8_t>(s.begin(), s.end()))) co_return std::nullopt;
+        for (;;) {
+            auto raw = co_await ch.receive(5s);
+            if (!raw) co_return std::nullopt;
+            auto rsp = json::parse(raw->begin(), raw->end(), nullptr, false);
+            if (rsp.value("tci", -1) == j["tci"]) co_return rsp;
+        }
+    };
+    auto reset = co_await req({{"tci", 1}, {"op", 0x0F}, {"class", 2}, {"instance", 0}});
+    if (!reset) co_return -1;
+    auto up = co_await req({{"tci", 2}, {"op", 0x0D}, {"class", 2}, {"instance", 0}});
+    if (!up) co_return -2;
+    const int count = (*up)["extra"].value("upload_count", 0);
+    for (int i = 0; i < count; ++i)
+        if (!co_await req({{"tci", 3 + i}, {"op", 0x0E}, {"class", 2}, {"instance", 0}})) co_return -3;
+    co_return count;
+}
+
 TEST_F(Core, OmciPassthroughMibUpload) {
-    CLAUSES("S-10.1");
+    CLAUSES("S-10.1 S-10.2");
     auto p = pon();
     auto onu = run(activate_one(p, 2));
     ASSERT_TRUE(onu);
     auto ch = onu->open_omci();
-    auto body = [](pai::OmciChannel& ch) -> pai::Task<int> {
-        auto req = [&](json j) -> pai::Task<std::optional<json>> {
-            const auto s = j.dump();
-            if (!ch.send(std::vector<std::uint8_t>(s.begin(), s.end()))) co_return std::nullopt;
+    if (ctx_->omci_format() == pai::OmciFormat::G988Binary) {
+        namespace o = pai_tools::omci;
+        auto req = [&](std::vector<std::uint8_t> f) -> pai::Task<std::optional<o::Frame>> {
+            const std::uint16_t tci = static_cast<std::uint16_t>(f[0] << 8 | f[1]);
+            if (!ch.send(f)) co_return std::nullopt;
             for (;;) {
                 auto raw = co_await ch.receive(5s);
                 if (!raw) co_return std::nullopt;
-                auto rsp = json::parse(raw->begin(), raw->end(), nullptr, false);
-                if (rsp.value("tci", -1) == j["tci"]) co_return rsp;
+                if (auto r = o::parse(*raw); r && r->ak && r->tci == tci) co_return r;
             }
         };
-        auto reset = co_await req({{"tci", 1}, {"op", 0x0F}, {"class", 2}, {"instance", 0}});
-        if (!reset) co_return -1;
-        auto up = co_await req({{"tci", 2}, {"op", 0x0D}, {"class", 2}, {"instance", 0}});
-        if (!up) co_return -2;
-        const int count = (*up)["extra"].value("upload_count", 0);
-        for (int i = 0; i < count; ++i)
-            if (!co_await req({{"tci", 3 + i}, {"op", 0x0E}, {"class", 2}, {"instance", 0}})) co_return -3;
-        co_return count;
-    };
-    EXPECT_GT(run(body(ch)), 0);
+        auto body = [&]() -> pai::Task<std::string> {
+            auto reset = co_await req(o::request(1, o::kMibReset, 2, 0));
+            if (!reset || reset->contents[0] != 0) co_return "MIB reset";
+            auto up = co_await req(o::request(2, o::kMibUpload, 2, 0));
+            if (!up || up->u16(0) == 0) co_return "MIB upload";
+            bool ont_g = false;
+            for (std::uint16_t i = 0; i < up->u16(0); ++i) {
+                auto nx = co_await req(o::request(static_cast<std::uint16_t>(3 + i), o::kMibUploadNext, 2, 0,
+                                                  {static_cast<std::uint8_t>(i >> 8), static_cast<std::uint8_t>(i)}));
+                if (!nx) co_return std::format("MIB upload next {}", i);
+                ont_g |= nx->u16(0) == 256;
+            }
+            if (!ont_g) co_return "no ONU-G (class 256) in the MIB upload";
+            // ONU-G vendor ID (attribute 1).
+            auto get = co_await req(o::request(0x7000, o::kGet, 256, 0, {0x80, 0x00}));
+            if (!get || get->contents[0] != 0 || get->u16(1) != 0x8000) co_return "Get ONU-G vendor ID";
+            co_return "";
+        };
+        EXPECT_EQ(run(body()), "");
+    } else {
+        EXPECT_GT(run(json_mib_upload(ch)), 0);
+    }
     auto st = onu->stats(std::vector<pai::StatId>{PAI_ONU_STAT_OMCI_TX, PAI_ONU_STAT_OMCI_RX});
     ASSERT_TRUE(st);
     EXPECT_GE((*st)[0], 3u);

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "codec.h"
+#include "omci_codec.h"
 #include "transport.h"
 
 namespace vpai {
@@ -40,8 +41,41 @@ struct LoopOnu {
     Clock::time_point start_at{};
     bool started = false;
     std::set<std::uint16_t> allocs;
+    std::map<std::pair<std::uint16_t, std::uint16_t>, json> mib;  // (class, instance) -> attributes
+    std::vector<std::pair<std::uint16_t, std::uint16_t>> upload;
     std::size_t upload_cursor = 0;
 };
+
+// The MEs an ONU creates by itself (G.988 clause 9.1), with values the MIB
+// upload carries.
+void mib_reset(LoopOnu& u) {
+    char hex[17];
+    std::snprintf(hex, sizeof hex, "%02x%02x%02x%02x%02x%02x%02x%02x", u.sn[0], u.sn[1], u.sn[2], u.sn[3], u.sn[4],
+                  u.sn[5], u.sn[6], u.sn[7]);
+    u.mib.clear();
+    u.mib[{2, 0}] = {{"mib_data_sync", 0}};
+    u.mib[{7, 0}] = {{"version", "vpai-loop-1.0"}, {"is_committed", 1}, {"is_active", 1}, {"is_valid", 1}};
+    u.mib[{7, 1}] = {{"version", "vpai-loop-0.9"}, {"is_committed", 0}, {"is_active", 0}, {"is_valid", 1}};
+    u.mib[{256, 0}] = {{"vendor_id", std::string(u.sn.begin(), u.sn.begin() + 4)},
+                       {"version", "vpai-loop"},
+                       {"serial_number", hex},
+                       {"traffic_management_option", 1},
+                       {"battery_backup", 0},
+                       {"administrative_state", 0},
+                       {"operational_state", 0},
+                       {"onu_survival_time", 0},
+                       {"logical_onu_id", ""}};
+    u.mib[{257, 0}] = {{"equipment_id", "vpai-loopback"},
+                       {"optical_network_unit_management_and_control_channel_omcc_version", 0xA3},
+                       {"security_capability", 1},
+                       {"total_priority_queue_number", 8},
+                       {"total_traffic_scheduler_number", 4},
+                       {"total_gem_port_number", 64}};
+    u.mib[{263, 0x8001}] = {{"sr_indication", 1},
+                            {"total_tcont_number", 8},
+                            {"gem_block_length", 48},
+                            {"optical_signal_level", 0xE0C0}};
+}
 
 class LoopbackTransport final : public Transport {
 public:
@@ -253,6 +287,8 @@ private:
         }
     }
 
+    // Answers like gopon's ont-simulator: the request echoed with ak set,
+    // result omitted on success.
     void on_omci(const std::string& text) {
         json req = json::parse(text, nullptr, false);
         auto r = routing_of(req);
@@ -261,26 +297,78 @@ private:
         if (!u || u->state != 5) return;
         json resp = req;
         resp["ak"] = true;
-        resp.erase("result");  // like gopon: success (0) is omitted from the JSON
+        resp.erase("result");
         resp["ts"] = now_rfc3339();
-        static const int kMib[][2] = {{256, 0}, {263, 0x8001}, {7, 0}, {7, 1}};
+        if (u->mib.empty()) mib_reset(*u);
+        const std::pair<std::uint16_t, std::uint16_t> key{req.value("class", 0), req.value("instance", 0)};
+        const auto* me = omci::find_me(key.first);
+        const json attrs = req.value("attrs", json::object());
+        int result = 0;
         switch (req.value("op", 0)) {
-        case 0x0D:  // MIB upload
-            u->upload_cursor = 0;
-            resp["extra"] = {{"upload_count", 4}};
+        case omci::kMibReset:
+            mib_reset(*u);
             break;
-        case 0x0E:  // MIB upload next
-            if (u->upload_cursor < 4) {
-                resp["class"] = kMib[u->upload_cursor][0];
-                resp["instance"] = kMib[u->upload_cursor][1];
-                ++u->upload_cursor;
+        case omci::kMibUpload:
+            u->upload.clear();
+            for (const auto& [k, _] : u->mib) u->upload.push_back(k);
+            u->upload_cursor = 0;
+            resp["extra"] = {{"upload_count", u->upload.size()}};
+            break;
+        case omci::kMibUploadNext:
+            if (u->upload_cursor < u->upload.size()) {
+                const auto k = u->upload[u->upload_cursor++];
+                resp["class"] = k.first;
+                resp["instance"] = k.second;
+                resp["attrs"] = u->mib.count(k) ? u->mib[k] : json::object();
             } else {
-                resp["result"] = 1;
+                result = omci::kProcessingError;
             }
             break;
+        case omci::kCreate:
+            if (!me) result = omci::kUnknownEntity;
+            else if (u->mib.count(key)) result = 0x07;  // instance exists
+            else u->mib[key] = attrs;
+            break;
+        case omci::kDelete:
+            resp.erase("attrs");
+            if (!u->mib.erase(key)) result = omci::kUnknownInstance;
+            break;
+        case omci::kSet:
+            if (!me) result = omci::kUnknownEntity;
+            else if (!u->mib.count(key)) result = omci::kUnknownInstance;
+            else
+                for (const auto& [name, v] : attrs.items()) {
+                    const auto* a = me->attr(name);
+                    if (!a) result = omci::kParameterError;
+                    else if (!(a->flags & omci::kW)) result = omci::kAttributesFailed;
+                    else u->mib[key][name] = v;
+                }
+            break;
+        case omci::kGet: {
+            if (!me) {
+                result = omci::kUnknownEntity;
+                break;
+            }
+            auto it = u->mib.find(key);
+            if (it == u->mib.end()) {
+                result = omci::kUnknownInstance;
+                break;
+            }
+            json out = json::object();
+            const std::uint16_t mask = req.value("attr_mask", 0);
+            for (std::uint8_t idx = 1; idx <= 16; ++idx) {
+                if (!(mask & (1u << (16 - idx)))) continue;
+                const auto* a = me->attr(idx);
+                if (!a) result = omci::kParameterError;
+                else out[a->name] = it->second.value(a->name, json());
+            }
+            resp["attrs"] = out;
+            break;
+        }
         default:
             break;
         }
+        if (result) resp["result"] = result;
         inbox_.push_back({topic::kOmciUs, "", resp.dump()});
     }
 

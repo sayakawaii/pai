@@ -24,9 +24,18 @@ target_link_libraries(pai_unit_tests PRIVATE pai::core GTest::gtest_main)
 gtest_discover_tests(pai_unit_tests PROPERTIES LABELS unit)
 
 if(PAI_BUILD_VPAI)
+  find_package(nlohmann_json 3.10 REQUIRED)
+  add_executable(vpai_unit_tests unit/vpai_omci_codec_test.cpp
+    ${PROJECT_SOURCE_DIR}/drivers/vpai/omci_codec.cpp ${PROJECT_SOURCE_DIR}/drivers/vpai/omci_me.cpp)
+  set_target_properties(vpai_unit_tests PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+  target_include_directories(vpai_unit_tests PRIVATE ${PROJECT_SOURCE_DIR}/drivers/vpai)
+  target_link_libraries(vpai_unit_tests PRIVATE nlohmann_json::nlohmann_json GTest::gtest_main)
+  gtest_discover_tests(vpai_unit_tests PROPERTIES LABELS unit)
+
   add_executable(pai_conformance conformance/conformance_test.cpp conformance/report.cpp)
   set_target_properties(pai_conformance PROPERTIES OUTPUT_NAME pai-conformance)
   target_compile_features(pai_conformance PRIVATE cxx_std_26)
+  target_include_directories(pai_conformance PRIVATE ${PROJECT_SOURCE_DIR}/tools/common)
   find_package(nlohmann_json 3.10 REQUIRED)
   target_link_libraries(pai_conformance PRIVATE pai::core nlohmann_json::nlohmann_json GTest::gtest)
   add_dependencies(pai_conformance pai_drv_vpai pai_fixture_vpai)
@@ -40,7 +49,7 @@ endif()
 
 if(PAI_BUILD_TOOLS AND PAI_BUILD_VPAI)
   add_test(NAME paictl_loopback_bringup
-    COMMAND paictl bringup --driver $<TARGET_FILE:pai_drv_vpai> -c transport=loopback -c loopback.onus=64
+    COMMAND paictl bringup --driver $<TARGET_FILE:pai_drv_vpai> -c transport=loopback -c omci.format=g988 -c loopback.onus=64
             -c loopback.pons=2 --pons 2 --onus 64 --timeout 60 --mib-upload --fault-test)
   set_tests_properties(paictl_loopback_bringup PROPERTIES LABELS tool TIMEOUT 120)
   add_test(NAME paictl_loopback_warm_restart

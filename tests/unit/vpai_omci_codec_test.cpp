@@ -1,0 +1,134 @@
+// vpai's G.988 baseline OMCI codec (drivers/vpai/omci_codec.h).
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <vector>
+
+#include "omci_codec.h"
+
+using namespace vpai::omci;
+
+namespace {
+
+std::vector<std::uint8_t> frame(std::uint16_t tci, std::uint8_t mt, std::uint16_t cls, std::uint16_t inst,
+                                std::vector<std::uint8_t> contents, std::size_t len = kWireLen) {
+    std::vector<std::uint8_t> f(len, 0);
+    f[0] = tci >> 8;
+    f[1] = tci & 0xFF;
+    f[2] = mt;
+    f[3] = kBaselineDevice;
+    f[4] = cls >> 8;
+    f[5] = cls & 0xFF;
+    f[6] = inst >> 8;
+    f[7] = inst & 0xFF;
+    std::copy(contents.begin(), contents.end(), f.begin() + kHeaderLen);
+    return f;
+}
+
+TEST(VpaiOmciCodec, DecodesSetWithMaskOrderedValues) {
+    // ONT-G (256): battery_backup (6) = 1, administrative_state (7) = 1.
+    auto f = frame(0x8001, 0x40 | kSet, 256, 0, {0x06, 0x00, 0x01, 0x01});
+    auto r = decode_request(f.data(), f.size());
+    ASSERT_TRUE(r);
+    EXPECT_EQ(r->tci, 0x8001);
+    EXPECT_EQ(r->op, kSet);
+    EXPECT_EQ(r->envelope["attr_mask"], 0x0600);
+    EXPECT_EQ(r->envelope["attrs"]["battery_backup"], 1);
+    EXPECT_EQ(r->envelope["attrs"]["administrative_state"], 1);
+}
+
+TEST(VpaiOmciCodec, DecodesCreateFromSetByCreateAttributes) {
+    // T-CONT has no set-by-create attributes; GEM port network CTP (268) does.
+    const MeDef* me = find_me(268);
+    ASSERT_TRUE(me);
+    std::vector<std::uint8_t> c;
+    std::size_t expected = 0;
+    for (const auto& a : me->attrs)
+        if (a.flags & kSbc) {
+            for (int i = 0; i < a.length; ++i) c.push_back(static_cast<std::uint8_t>(i == a.length - 1 ? a.index : 0));
+            ++expected;
+        }
+    auto f = frame(1, 0x40 | kCreate, 268, 0x0400, c);
+    auto r = decode_request(f.data(), f.size());
+    ASSERT_TRUE(r);
+    ASSERT_EQ(r->envelope["attrs"].size(), expected);
+    for (const auto& a : me->attrs)
+        if ((a.flags & kSbc) && a.kind == Kind::Uint) EXPECT_EQ(r->envelope["attrs"][a.name], a.index) << a.name;
+}
+
+TEST(VpaiOmciCodec, AcceptsTheThreeBaselineLengths) {
+    for (std::size_t len : {kMessageLen, kWireLen, kWireLen + 4}) {
+        auto f = frame(2, 0x40 | kMibReset, 2, 0, {}, len);
+        EXPECT_TRUE(decode_request(f.data(), f.size())) << len;
+    }
+    auto f = frame(2, 0x40 | kMibReset, 2, 0, {}, 41);
+    DecodeError e{};
+    EXPECT_FALSE(decode_request(f.data(), f.size(), &e));
+    EXPECT_EQ(e, DecodeError::Length);
+    f = frame(2, 0x40 | kMibReset, 2, 0, {});
+    f[3] = kExtendedDevice;
+    EXPECT_FALSE(decode_request(f.data(), f.size(), &e));
+    EXPECT_EQ(e, DecodeError::Device);
+}
+
+TEST(VpaiOmciCodec, EncodesGetResponse) {
+    json rsp = {{"tci", 7},
+                {"op", kGet},
+                {"ak", true},
+                {"class", 256},
+                {"instance", 0},
+                {"attr_mask", 0xC000},
+                {"attrs", {{"vendor_id", "LOOP"}, {"version", "v1"}}}};
+    auto f = encode_upstream(rsp);
+    ASSERT_EQ(f.size(), kWireLen);
+    EXPECT_EQ(f[2], 0x20 | kGet);
+    const auto* c = f.data() + kHeaderLen;
+    EXPECT_EQ(c[0], kSuccess);
+    EXPECT_EQ(c[1] << 8 | c[2], 0xC000);
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(c + 3), 4), "LOOP");
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(c + 7), 2), "v1");
+    EXPECT_EQ(c[9], 0);  // version is NUL-padded to 14 octets
+    EXPECT_EQ(f[kMessageLen + 3], 0x28);
+}
+
+TEST(VpaiOmciCodec, GetResponseDropsWhatDoesNotFit) {
+    // vendor_id 4 + version 14 + serial 8 = 26 > 25 octets of a Get response.
+    json rsp = {{"tci", 1}, {"op", kGet}, {"class", 256}, {"instance", 0}, {"attr_mask", 0xE000},
+                {"attrs", {{"vendor_id", "LOOP"}, {"version", "v"}, {"serial_number", "4c4f4f5000000001"}}}};
+    auto f = encode_upstream(rsp);
+    const auto* c = f.data() + kHeaderLen;
+    EXPECT_EQ(c[0], kAttributesFailed);
+    EXPECT_EQ(c[1] << 8 | c[2], 0xC000);
+    EXPECT_EQ(c[30] << 8 | c[31], 0x2000);
+}
+
+TEST(VpaiOmciCodec, UploadSplitsInstancesNotAttributes) {
+    json inst = {{"class", 256},
+                 {"instance", 0},
+                 {"attrs",
+                  {{"vendor_id", "LOOP"},
+                   {"version", "x"},
+                   {"serial_number", "4c4f4f5000000001"},
+                   {"battery_backup", 0},
+                   {"logical_onu_id", "id"}}}};
+    auto chunks = upload_chunks(json::array({inst, {{"class", 2}, {"instance", 0}}}));
+    ASSERT_EQ(chunks.size(), 3u);
+    const auto mask = [](const Contents& c) { return c[4] << 8 | c[5]; };
+    EXPECT_EQ(mask(chunks[0]), 0xE000);  // 26 octets exactly
+    EXPECT_EQ(mask(chunks[1]), 0x0400 | 0x0040);  // battery_backup (1) + logical_onu_id (24)
+    EXPECT_EQ(chunks[2][0] << 8 | chunks[2][1], 2);
+    EXPECT_EQ(mask(chunks[2]), 0);
+    EXPECT_EQ(chunks[0][6 + 18], 0x4c);  // serial number after vendor and version
+}
+
+TEST(VpaiOmciCodec, EncodesAutonomousAvc) {
+    json avc = {{"op", kAvc}, {"class", 7}, {"instance", 1}, {"attrs", {{"is_active", 1}}}};
+    auto f = encode_upstream(avc);
+    EXPECT_EQ(f[0] << 8 | f[1], 0);
+    EXPECT_EQ(f[2], kAvc);
+    const auto* c = f.data() + kHeaderLen;
+    EXPECT_EQ(c[0] << 8 | c[1], 0x2000);
+    EXPECT_EQ(c[2], 1);
+}
+
+}  // namespace
