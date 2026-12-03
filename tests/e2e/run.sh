@@ -89,6 +89,15 @@ compose up -d --no-build --wait redpanda
 # deactivate every ONU) and stall discovery.
 compose stop "${SIMS[@]}" >/dev/null 2>&1 || true
 for id in ${OLT_IDS//,/ }; do
+  # A simulator killed on stop stays a group member until its session times
+  # out; a new one joining before that sits in a rebalance and stops
+  # consuming in the middle of the bring-up.
+  for ((i = 0; i < 90; i++)); do
+    state="$(docker exec gopon-redpanda rpk group describe "ont-sim-$id" 2>/dev/null | awk '$1 == "STATE" {print $2}')"
+    [[ -z "$state" || "$state" == Empty || "$state" == Dead ]] && break
+    ((i == 0)) && echo "waiting for consumer group ont-sim-$id to drain ($state)"
+    sleep 1
+  done
   docker exec gopon-redpanda rpk group seek "ont-sim-$id" --to end >/dev/null 2>&1 || true
 done
 compose up -d --no-build --force-recreate "${SIMS[@]}"
