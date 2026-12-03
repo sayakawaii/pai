@@ -83,7 +83,9 @@ for id in "${olt_ids[@]}"; do
 done
 sleep 5
 for id in "${olt_ids[@]}"; do
-  v device delete "$id" >/dev/null
+  # With active ONUs the core waits on the logical device's event queue,
+  # which nothing drains without an SDN controller, before it finishes.
+  v -t 120s device delete "$id" >/dev/null
 done
 until [[ "$(v device list -q | wc -l)" == 0 ]]; do
   ((SECONDS < deadline)) || fail "devices left after delete"

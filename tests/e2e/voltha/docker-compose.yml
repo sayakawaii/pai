@@ -41,6 +41,17 @@ services:
     depends_on: [etcd]
     networks: [gopon]
 
+  # Stands in for the SDN controller's port-status stream. The core queues
+  # logical port events (100 deep) until someone reads them and blocks once
+  # the queue is full, which a few dozen ONUs coming up and going away does.
+  change-events:
+    image: fullstorydev/grpcurl:v1.9.3
+    container_name: pai-voltha-events
+    command: [-plaintext, -max-time, "0", "rw-core:55555", voltha.VolthaService/ReceiveChangeEvents]
+    restart: on-failure
+    depends_on: [rw-core]
+    networks: [gopon]
+
   openolt-adapter:
     image: voltha/voltha-openolt-adapter:${VOLTHA_OPENOLT_TAG:-master}
     container_name: pai-voltha-openolt

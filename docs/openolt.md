@@ -144,17 +144,26 @@ device per OLT, the PON and NNI ports and the ONUs per OLT, then disable
 and delete everything.
 
 ```sh
-CLIENT=voltha OLTS=2 ONUS=128 PONS=4 VOLTCTL=voltctl GOPON_DIR=../gopon \
-  ONU_DONE="ACTIVATING REACHABLE discovery-mibsync-complete" tests/e2e/run.sh
+CLIENT=voltha OLTS=2 ONUS=128 PONS=4 VOLTCTL=voltctl GOPON_DIR=../gopon tests/e2e/run.sh
 ```
 
-The openonu adapter only serves vendor IDs it is told to
-(`-allowed_onu_vendors`; the compose file lists the e2e fleet's). Two OLTs
-with 256 ONUs reach MIB sync in about 35 s. By default `check.sh` waits for
-`ACTIVE REACHABLE initial-mib-downloaded`, which needs the ONU to accept
-the initial MIB download; its first message sets ONU2-G (G.988 9.1.2)
-current connectivity mode, an attribute gopon's ont-simulator does not
-model, so against it ONUs stop after MIB sync with a parameter error.
+Each ONU must reach `ACTIVE REACHABLE initial-mib-downloaded` (`ONU_DONE`
+picks another state). Two OLTs with 256 ONUs get there in about 45 s and
+the whole run takes about 75 s. Notes on the stack:
+
+- The openonu adapter only serves vendor IDs it is told to
+  (`-allowed_onu_vendors`; the compose file lists the e2e fleet's).
+- Its initial MIB download starts by setting ONU2-G (G.988 9.1.2) current
+  connectivity mode, so the ONU must model ONU2-G attributes 11-14.
+- rw-core queues logical port events for the SDN controller and blocks
+  once 100 are pending. Without ONOS a grpcurl container
+  (`change-events`) reads `ReceiveChangeEvents` in its place; without it,
+  deleting a few dozen active ONUs hangs the core.
+- The openonu adapter starts a MIB audit timer (`-mib_audit_interval`,
+  300 s) when an ONU syncs and dereferences the ONU's state when it fires,
+  even if the ONU was deleted meanwhile; a stack kept up (`KEEP_STACK`)
+  that long after a delete loses the adapter to a nil pointer panic.
+
 Subscriber flows come from an SDN controller (ONOS) and are not part of
 this test; `pai-openolt-e2e` covers them.
 
