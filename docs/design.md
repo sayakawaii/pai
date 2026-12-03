@@ -403,6 +403,18 @@ request/response matching). A C application drives the same state machine
 by setting `admin_state` / `channel_termination` and waiting for the
 notifications; the conformance specification defines both.
 
+## OpenOLT agent
+
+`adapters/openolt` puts PAI under VOLTHA: `pai-openolt-agent` implements the
+OpenOLT gRPC service (the API VOLTHA's openolt adapter speaks to a BAL-based
+agent) with the C API as its only dependency on PAI. Tech profile objects
+become DBA profiles, T-CONTs and GEM ports; OpenOLT flows become PAI flows;
+PAI notifications become indications. What OpenOLT expects from the OLT's
+switch side (packet in/out, NNI, trap-to-host flows) is acknowledged or
+reported unimplemented, keeping the PAI / SAI split. The full mapping is in
+[openolt.md](openolt.md). It is built when gRPC C++ is found
+(`PAI_BUILD_OPENOLT`).
+
 ## Multiple OLT chips
 
 One `Context` per chip instance. The driver configuration selects the

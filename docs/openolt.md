@@ -1,0 +1,114 @@
+# OpenOLT agent
+
+`pai-openolt-agent` serves the OpenOLT gRPC API
+([voltha-protos](https://github.com/opencord/voltha-protos) `openolt.proto`)
+on top of any PAI driver, so VOLTHA's openolt adapter can manage a PAI chip
+the way it manages a Broadcom BAL OLT. It talks to PAI only through the C
+API (`pai.h`); it is an ordinary PAI application.
+
+```sh
+pai-openolt-agent --listen 0.0.0.0:9191 --driver vpai \
+  --config transport=kafka,olt_id=olt-1,omci.format=g988 --tech xgspon
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--listen` | `0.0.0.0:9191` | gRPC address (9191 is OpenOLT's usual port) |
+| `--driver` | `vpai` | PAI driver name or `.so` path |
+| `--config K=V[,K=V]` | | driver configuration, repeatable |
+| `--pon-ports N` | all | PON ports to create, index 0..N-1 |
+| `--tech` | `xgspon` | `gpon`, `xgpon`, `xgspon`, `ngpon2`, `50gpon` |
+| `--nni-ports N` | 1 | NNI ports reported (forwarding is SAI's) |
+| `--device-id` | vendor-model | `DeviceInfo.device_id` |
+
+The driver must carry G.988 binary OMCI (`PAI_OLT_ATTR_OMCI_FORMAT`); the
+agent refuses to start otherwise, since OpenOLT passes OMCI through
+untouched.
+
+## Lifecycle
+
+- At start the agent opens the driver and creates the PON ports admin-down.
+- The first `EnableIndication` brings them up. Every `EnableIndication`
+  stream starts with `OltIndication`, one `IntfOperIndication` per NNI and
+  per PON port, then the queued indications. A newer stream replaces the
+  older one; indications raised while no stream is open are kept (up to
+  65536, oldest dropped).
+- `DisableOlt` / `ReenableOlt` set every PON port's admin state and send
+  `OltIndication` down / up.
+
+## RPCs
+
+| RPC | PAI |
+| --- | --- |
+| `GetDeviceInfo` | OLT vendor, model, driver version; one resource range for all PON ports from the PON port ID ranges (`MIN/MAX_ONU_ID`, `_ALLOC_ID`, `_GEM_ID`) |
+| `HeartbeatCheck` | constant signature per agent run (changes on restart) |
+| `EnablePonIf` / `DisablePonIf` | PON port `ADMIN_STATE` |
+| `GetPonInterfaceInfo` | `ADMIN_STATE`, `OPER_STATUS` |
+| `ActivateOnu` | create ONU (SN, ONU-ID, admin up); an existing ONU is set admin up |
+| `DeactivateOnu` | ONU `ADMIN_STATE` false |
+| `DeleteOnu` | remove its flows, GEM ports, T-CONTs, DBA profiles, then the ONU |
+| `GetOnuInfo` | ONU `STATE` (O5 = ACTIVE) and admin state |
+| `GetOnuStatistics` | ONU PHY counters: BIP-8, FEC codewords / corrections, OMCI and PLOAM received |
+| `OmciMsgOut` | `pai_omci_send`; hex text (as VOLTHA's adapter sends it) is decoded, binary taken as is |
+| `CreateTrafficSchedulers` | per upstream scheduler: a DBA profile (GIR = fixed, CIR = assured, PIR = max, kbit/s; additional BW NA = non-assured, BestEffort / Auto = best effort) and a T-CONT with the Alloc-ID. Downstream schedulers are the switch's and are accepted without action |
+| `RemoveTrafficSchedulers` | remove T-CONT and profile (FAILED_PRECONDITION while GEM ports remain) |
+| `CreateTrafficQueues` | per GEM port ID: a bidirectional GEM port under the tech profile instance's T-CONT, `aes_encryption` = `ENCRYPTED` |
+| `RemoveTrafficQueues` | remove the GEM port once both directions are gone (FAILED_PRECONDITION while flows remain) |
+| `GetGemPortStatistics` | GEM port counters |
+| `FlowAdd` / `FlowRemove` | PAI flows on the GEM port, below |
+
+Not implemented (gRPC UNIMPLEMENTED): packet-out (`OnuPacketOut`,
+`UplinkPacketOut`), multicast groups, `Reboot`, `CollectStatistics`, NNI
+statistics, `GetExtValue` and the other optional calls. Packet I/O and the
+NNI belong to the switch side (SAI), which PAI does not cover.
+
+## Indications
+
+| PAI notification | OpenOLT indication |
+| --- | --- |
+| `ONU_DISCOVERED` | `OnuDiscIndication` |
+| `ONU_STATE_CHANGE` into / out of O5 | `OnuIndication` oper up / down |
+| `ONU_ACTIVATION_FAILED` | `OnuIndication` down with `fail_reason` (timeout = ranging, auth = password) and `OnuActivationFailureIndication` |
+| `OMCI_RX` | `OmciIndication` |
+| `PON_STATE_CHANGE` | `IntfOperIndication` type `pon` |
+| `ONU_ALARM` LOS | `OnuAlarmIndication.los_status` |
+| `ONU_ALARM` DYING_GASP | `DyingGaspIndication` |
+| `ONU_ALARM` ROGUE | `OnuTransmissionInterferenceWarning` (TIWi) |
+| `ONU_ALARM` SUF | `OnuStartupFailureIndication` |
+| `ONU_ALARM` DF | `OnuDeactivationFailureIndication` |
+| `ONU_ALARM` AUTH_FAIL | `OnuActivationFailureIndication` (password) |
+| `ONU_ALARM` SD / SF | `OnuSignalDegradeIndication` / `OnuSignalsFailureIndication`, with the port's threshold exponent |
+
+Key rotation, T-CONT state, protection switch and NG-PON2 tuning
+notifications have no OpenOLT counterpart and are not forwarded.
+
+## Flows
+
+OpenOLT flows are keyed by `(flow_id, flow_type)`. Only `upstream` and
+`downstream` are supported. A flow that traps to the host (EAPOL, DHCP,
+...) or has no GEM port is an NNI / CPU function: it is recorded and
+acknowledged with nothing programmed on the PON. For the rest:
+
+| OpenOLT | PAI flow attribute |
+| --- | --- |
+| `flow_type` | `DIRECTION` |
+| `classifier.pkt_tag_type` `untagged` | `MATCH_OUTER_VID` = `PAI_VLAN_UNTAGGED` |
+| `classifier.o_vid` (single / double tag) | `MATCH_OUTER_VID` |
+| `classifier.i_vid` (double tag) | `MATCH_INNER_VID` |
+| `classifier.o_pbits` 1..7 | `MATCH_OUTER_PCP` |
+| `classifier.eth_type` | `MATCH_ETHERTYPE` |
+| `action.cmd.translate_outer_tag` (or add + remove) | `VLAN_ACTION` TRANSLATE, `ACTION_VID` = `action.o_vid` |
+| `action.cmd.add_outer_tag` | PUSH, `ACTION_VID`, `ACTION_PCP` = `action.o_pbits` |
+| `action.cmd.remove_outer_tag` | POP |
+| `priority` | `PRIORITY` |
+| `replicate_flow` + `pbit_to_gemport` | one PAI flow per p-bit, on that p-bit's GEM port, matching that PCP |
+
+Inner tag operations are rejected (UNIMPLEMENTED): double tagging beyond
+one outer tag operation is the switch's, as in [the SAI mapping](sai-mapping.md).
+
+## Testing
+
+`tests/openolt/agent_test.cpp` runs the agent in-process on vpai's loopback
+and drives it over gRPC the way the adapter does: indications, discovery,
+activation, OMCI round trip, tech profile, flows, teardown and error codes.
+The protos are vendored unmodified under `third_party/voltha-protos`.

@@ -8,6 +8,7 @@ project(pai
 option(PAI_BUILD_VPAI "Build the vpai virtual chip driver" ON)
 option(PAI_BUILD_TOOLS "Build paictl" ON)
 option(PAI_BUILD_TESTS "Build unit and conformance tests" ON)
+option(PAI_BUILD_OPENOLT "Build the OpenOLT gRPC agent when gRPC C++ is available" ON)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -68,6 +69,20 @@ endif()
 
 if(PAI_BUILD_TOOLS)
   add_subdirectory(tools/paictl)
+endif()
+
+set(PAI_HAVE_OPENOLT OFF)
+if(PAI_BUILD_OPENOLT)
+  find_package(PkgConfig)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(PAI_GRPC QUIET grpc++ protobuf)
+  endif()
+  if(PAI_GRPC_FOUND)
+    add_subdirectory(adapters/openolt)
+    set(PAI_HAVE_OPENOLT ON)
+  else()
+    message(STATUS "gRPC C++ not found: not building the OpenOLT agent")
+  endif()
 endif()
 
 if(PAI_BUILD_TESTS)

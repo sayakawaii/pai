@@ -33,6 +33,9 @@ suite (the Kafka end-to-end test adds what the simulator models):
   BER thresholds, rogue ONU and deactivation failure detection.
 - NG-PON2 TWDM (0.3): channel groups of channel terminations on one ODN,
   ONU tuning between them with rollback, IDs unique per group.
+- C API (0.3): `pai.h` / `libpai_c` for C, Go (cgo) and Python (ctypes).
+- OpenOLT agent (0.3): `pai-openolt-agent` serves VOLTHA's OpenOLT gRPC
+  API on any PAI driver ([mapping](docs/openolt.md)).
 
 ## Layout
 
@@ -44,14 +47,18 @@ suite (the Kafka end-to-end test adds what the simulator models):
 | `src/core/` | metadata, driver loading, validation, event dispatch |
 | `drivers/vpai/` | virtual chip driver (C++17) |
 | `tools/paictl/` | command line client |
+| `adapters/openolt/` | OpenOLT gRPC agent on the C API |
+| `third_party/voltha-protos/` | OpenOLT protos, vendored unmodified (Apache-2.0) |
 | `tests/` | unit, conformance, package, e2e |
 | `examples/` | minimal C99 driver, C++ application, C and Python (ctypes) clients of the C API |
-| `docs/` | [driver spec](docs/spec.md), [design](docs/design.md), [object model](docs/object-model.md), [standards mapping](docs/standards-mapping.md), [SAI mapping](docs/sai-mapping.md), [ABI policy](docs/abi-policy.md), [conformance](docs/conformance.md), [ADRs](docs/adr) |
+| `docs/` | [driver spec](docs/spec.md), [design](docs/design.md), [object model](docs/object-model.md), [standards mapping](docs/standards-mapping.md), [SAI mapping](docs/sai-mapping.md), [OpenOLT agent](docs/openolt.md), [ABI policy](docs/abi-policy.md), [conformance](docs/conformance.md), [ADRs](docs/adr) |
 
 ## Build
 
 The host compiler must support C++26 modules (GCC 15, CMake 3.30+, Ninja).
-The dev image has everything:
+gRPC C++ is optional (the OpenOLT agent is skipped without it). The dev
+image has everything; behind a slow Debian mirror add
+`--build-arg DEBIAN_MIRROR=http://<mirror>/debian`:
 
 ```sh
 docker build -t pai-dev -f docker/Dockerfile.dev docker

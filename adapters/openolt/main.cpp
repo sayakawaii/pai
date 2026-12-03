@@ -1,0 +1,120 @@
+// pai-openolt-agent: serves the OpenOLT gRPC API on a PAI driver.
+//
+// SPDX-License-Identifier: Apache-2.0
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+
+#include <grpcpp/grpcpp.h>
+
+#include "agent.h"
+
+namespace {
+
+volatile std::sig_atomic_t g_stop = 0;
+
+void on_signal(int) { g_stop = 1; }
+
+void usage(const char* argv0) {
+    std::fprintf(stderr,
+                 "usage: %s [options]\n"
+                 "  --listen ADDR       gRPC address (default 0.0.0.0:9191)\n"
+                 "  --driver NAME|PATH  PAI driver (default vpai)\n"
+                 "  --config K=V[,K=V]  driver configuration, repeatable\n"
+                 "  --pon-ports N       PON ports to serve (default: all the OLT has)\n"
+                 "  --tech T            gpon | xgpon | xgspon | ngpon2 | 50gpon (default xgspon)\n"
+                 "  --nni-ports N       NNI ports to report (default 1)\n"
+                 "  --device-id ID      DeviceInfo.device_id\n",
+                 argv0);
+}
+
+bool parse_tech(const std::string& s, pai_pon_tech_t* out) {
+    static const struct {
+        const char* name;
+        pai_pon_tech_t tech;
+    } names[] = {{"gpon", PAI_PON_TECH_GPON},
+                 {"xgpon", PAI_PON_TECH_XGPON},
+                 {"xgspon", PAI_PON_TECH_XGSPON},
+                 {"ngpon2", PAI_PON_TECH_NGPON2},
+                 {"50gpon", PAI_PON_TECH_50GPON}};
+    for (const auto& n : names) {
+        if (s == n.name) {
+            *out = n.tech;
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    pai::openolt::Options opt;
+    opt.pon_ports = 0;
+    std::string listen = "0.0.0.0:9191";
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        auto value = [&]() -> std::string {
+            if (i + 1 >= argc) {
+                usage(argv[0]);
+                std::exit(2);
+            }
+            return argv[++i];
+        };
+        if (arg == "--listen") {
+            listen = value();
+        } else if (arg == "--driver") {
+            opt.driver = value();
+        } else if (arg == "--config") {
+            std::string list = value();
+            for (std::size_t pos = 0; pos <= list.size();) {
+                auto end = list.find(',', pos);
+                if (end == std::string::npos) end = list.size();
+                auto item = list.substr(pos, end - pos);
+                if (auto eq = item.find('='); eq != std::string::npos)
+                    opt.config.emplace_back(item.substr(0, eq), item.substr(eq + 1));
+                pos = end + 1;
+            }
+        } else if (arg == "--pon-ports") {
+            opt.pon_ports = static_cast<uint32_t>(std::stoul(value()));
+        } else if (arg == "--nni-ports") {
+            opt.nni_ports = static_cast<uint32_t>(std::stoul(value()));
+        } else if (arg == "--tech") {
+            if (!parse_tech(value(), &opt.tech)) {
+                usage(argv[0]);
+                return 2;
+            }
+        } else if (arg == "--device-id") {
+            opt.device_id = value();
+        } else {
+            usage(argv[0]);
+            return arg == "--help" || arg == "-h" ? 0 : 2;
+        }
+    }
+
+    std::string error;
+    auto agent = pai::openolt::Agent::create(opt, &error);
+    if (!agent) {
+        std::fprintf(stderr, "pai-openolt-agent: %s\n", error.c_str());
+        return 1;
+    }
+    grpc::ServerBuilder builder;
+    builder.AddListeningPort(listen, grpc::InsecureServerCredentials());
+    builder.RegisterService(agent.get());
+    auto server = builder.BuildAndStart();
+    if (!server) {
+        std::fprintf(stderr, "pai-openolt-agent: cannot listen on %s\n", listen.c_str());
+        return 1;
+    }
+    std::fprintf(stderr, "pai-openolt-agent: OpenOLT on %s, driver %s\n", listen.c_str(), opt.driver.c_str());
+
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
+    while (!g_stop) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    agent->stop();
+    server->Shutdown();
+    return 0;
+}

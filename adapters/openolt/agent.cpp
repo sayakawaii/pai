@@ -1,0 +1,998 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "agent.h"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <tuple>
+
+namespace pai::openolt {
+namespace {
+
+namespace oo = ::openolt;
+namespace tp = ::tech_profile;
+using grpc::Status;
+using grpc::StatusCode;
+
+constexpr std::size_t kIndicationQueue = 65536;
+
+Status to_status(pai_status_t rc, const std::string& what) {
+    if (rc == PAI_STATUS_SUCCESS) return Status::OK;
+    std::string msg = what + ": " + pai_status_name(rc);
+    if (const char* e = pai_last_error(); e && *e) msg += std::string(" (") + e + ")";
+    StatusCode code = StatusCode::INTERNAL;
+    switch (rc) {
+    case PAI_STATUS_INVALID_PARAMETER:
+    case PAI_STATUS_INVALID_ATTRIBUTE:
+    case PAI_STATUS_INVALID_ATTR_VALUE:
+    case PAI_STATUS_MANDATORY_ATTR_MISSING:
+    case PAI_STATUS_ATTR_NOT_SETTABLE: code = StatusCode::INVALID_ARGUMENT; break;
+    case PAI_STATUS_INVALID_OBJECT_ID:
+    case PAI_STATUS_ITEM_NOT_FOUND: code = StatusCode::NOT_FOUND; break;
+    case PAI_STATUS_ITEM_ALREADY_EXISTS: code = StatusCode::ALREADY_EXISTS; break;
+    case PAI_STATUS_OBJECT_IN_USE: code = StatusCode::FAILED_PRECONDITION; break;
+    case PAI_STATUS_TABLE_FULL:
+    case PAI_STATUS_NO_MEMORY: code = StatusCode::RESOURCE_EXHAUSTED; break;
+    case PAI_STATUS_NOT_SUPPORTED: code = StatusCode::UNIMPLEMENTED; break;
+    case PAI_STATUS_BUSY: code = StatusCode::UNAVAILABLE; break;
+    case PAI_STATUS_TIMEOUT: code = StatusCode::DEADLINE_EXCEEDED; break;
+    default: break;
+    }
+    return Status(code, msg);
+}
+
+Status not_found(const std::string& what) { return Status(StatusCode::NOT_FOUND, what); }
+
+pai_attribute_t attr_u32(pai_attr_id_t id, uint32_t v) {
+    pai_attribute_t a{};
+    a.id = id;
+    a.value.u32 = v;
+    return a;
+}
+pai_attribute_t attr_u16(pai_attr_id_t id, uint16_t v) {
+    pai_attribute_t a{};
+    a.id = id;
+    a.value.u16 = v;
+    return a;
+}
+pai_attribute_t attr_u8(pai_attr_id_t id, uint8_t v) {
+    pai_attribute_t a{};
+    a.id = id;
+    a.value.u8 = v;
+    return a;
+}
+pai_attribute_t attr_u64(pai_attr_id_t id, uint64_t v) {
+    pai_attribute_t a{};
+    a.id = id;
+    a.value.u64 = v;
+    return a;
+}
+pai_attribute_t attr_bool(pai_attr_id_t id, bool v) {
+    pai_attribute_t a{};
+    a.id = id;
+    a.value.booldata = v;
+    return a;
+}
+pai_attribute_t attr_oid(pai_attr_id_t id, pai_object_id_t v) {
+    pai_attribute_t a{};
+    a.id = id;
+    a.value.oid = v;
+    return a;
+}
+
+const char* tech_name(pai_pon_tech_t t) {
+    switch (t) {
+    case PAI_PON_TECH_GPON: return "GPON";
+    case PAI_PON_TECH_XGPON: return "XGPON";
+    case PAI_PON_TECH_XGSPON: return "XGS-PON";
+    case PAI_PON_TECH_NGPON2: return "NGPON2";
+    case PAI_PON_TECH_50GPON: return "50G-PON";
+    default: return "UNKNOWN";
+    }
+}
+
+uint32_t tech_speed_mbps(pai_pon_tech_t t) {
+    switch (t) {
+    case PAI_PON_TECH_GPON: return 2488;
+    case PAI_PON_TECH_50GPON: return 50000;
+    default: return 10000;
+    }
+}
+
+int hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+void set_sn(oo::SerialNumber* out, const pai_serial_number_t& sn) {
+    out->set_vendor_id(std::string(reinterpret_cast<const char*>(sn.vendor_id), 4));
+    out->set_vendor_specific(std::string(reinterpret_cast<const char*>(sn.vssn), 4));
+}
+
+const char* on_off(bool raised) { return raised ? "on" : "off"; }
+
+// Upstream T-CONT of one tech profile instance on one UNI.
+struct TpKey {
+    uint32_t intf, onu, uni, tp;
+    auto operator<=>(const TpKey&) const = default;
+};
+
+struct OnuRec {
+    pai_object_id_t oid = PAI_NULL_OBJECT_ID;
+    pai_serial_number_t sn{};
+    bool admin = true;
+    bool up = false;  // last OnuIndication said oper up
+};
+
+struct TcontRec {
+    pai_object_id_t oid = PAI_NULL_OBJECT_ID;
+    pai_object_id_t profile = PAI_NULL_OBJECT_ID;
+    uint32_t alloc_id = 0;
+};
+
+struct GemRec {
+    pai_object_id_t oid = PAI_NULL_OBJECT_ID;
+    TpKey tp{};
+    bool upstream = false;
+    bool downstream = false;
+};
+
+}  // namespace
+
+std::vector<uint8_t> omci_payload(const std::string& pkt) {
+    bool hex = !pkt.empty() && pkt.size() % 2 == 0;
+    for (char c : pkt) {
+        if (hex_digit(c) < 0) {
+            hex = false;
+            break;
+        }
+    }
+    if (!hex) return {pkt.begin(), pkt.end()};
+    std::vector<uint8_t> out(pkt.size() / 2);
+    for (std::size_t i = 0; i < out.size(); ++i)
+        out[i] = static_cast<uint8_t>(hex_digit(pkt[2 * i]) << 4 | hex_digit(pkt[2 * i + 1]));
+    return out;
+}
+
+struct Agent::Impl {
+    Options opt;
+    pai_handle_t* h = nullptr;
+    pai_object_id_t olt = PAI_NULL_OBJECT_ID;
+    uint32_t heartbeat = 0;
+
+    std::mutex m;  // object maps below
+    std::vector<pai_object_id_t> pons;
+    std::map<pai_object_id_t, uint32_t> pon_index;
+    std::map<std::pair<uint32_t, uint32_t>, OnuRec> onus;
+    std::map<pai_object_id_t, std::pair<uint32_t, uint32_t>> onu_key;
+    std::map<TpKey, TcontRec> tconts;
+    std::map<std::pair<uint32_t, uint32_t>, GemRec> gems;  // (intf, gem id)
+    std::map<std::pair<uint64_t, std::string>, std::vector<pai_object_id_t>> flows;
+    bool enabled = false;  // PON ports brought up by the first EnableIndication
+    bool disabled = false; // DisableOlt in force
+    bool connected = false;
+
+    std::mutex qm;  // indication queue
+    std::condition_variable qcv;
+    std::deque<oo::Indication> queue;
+    uint64_t stream_gen = 0;
+
+    std::atomic<bool> stopping{false};
+    std::thread pump;
+
+    ~Impl() {
+        stop();
+        if (h) pai_close(h);
+    }
+
+    void stop() {
+        if (stopping.exchange(true)) return;
+        qcv.notify_all();
+        if (pump.joinable()) pump.join();
+    }
+
+    void push(oo::Indication ind) {
+        {
+            std::lock_guard lk(qm);
+            if (queue.size() >= kIndicationQueue) queue.pop_front();
+            queue.push_back(std::move(ind));
+        }
+        qcv.notify_all();
+    }
+
+    pai_status_t set_admin_all(bool up) {
+        for (auto pon : pons) {
+            auto a = attr_bool(PAI_PON_PORT_ATTR_ADMIN_STATE, up);
+            if (auto rc = pai_set(h, pon, &a); rc != PAI_STATUS_SUCCESS) return rc;
+        }
+        return PAI_STATUS_SUCCESS;
+    }
+
+    uint32_t pon_attr_u32(pai_object_id_t pon, pai_attr_id_t id) {
+        pai_attribute_t a{};
+        a.id = id;
+        return pai_get(h, pon, 1, &a) == PAI_STATUS_SUCCESS ? a.value.u32 : 0;
+    }
+
+    uint16_t pon_attr_u16(pai_object_id_t pon, pai_attr_id_t id) {
+        pai_attribute_t a{};
+        a.id = id;
+        return pai_get(h, pon, 1, &a) == PAI_STATUS_SUCCESS ? a.value.u16 : 0;
+    }
+
+    // Counters one by one: a driver may lack some (NOT_SUPPORTED), which
+    // OpenOLT reports as 0.
+    pai_status_t stats(pai_object_id_t oid, std::size_t n, const pai_stat_id_t* ids, uint64_t* out) {
+        for (std::size_t i = 0; i < n; ++i) {
+            out[i] = 0;
+            auto rc = pai_stats(h, oid, 1, &ids[i], &out[i]);
+            if (rc != PAI_STATUS_SUCCESS && rc != PAI_STATUS_NOT_SUPPORTED) return rc;
+        }
+        return PAI_STATUS_SUCCESS;
+    }
+
+    pai_object_id_t pon(uint32_t intf) const { return intf < pons.size() ? pons[intf] : PAI_NULL_OBJECT_ID; }
+
+    OnuRec* onu(uint32_t intf, uint32_t id) {
+        auto it = onus.find({intf, id});
+        return it == onus.end() ? nullptr : &it->second;
+    }
+
+    // Removes flows, GEM ports, T-CONTs and DBA profiles of one ONU.
+    pai_status_t remove_children(uint32_t intf, uint32_t onu_id) {
+        for (auto it = gems.begin(); it != gems.end();) {
+            if (it->first.first != intf || it->second.tp.onu != onu_id) {
+                ++it;
+                continue;
+            }
+            for (auto f = flows.begin(); f != flows.end();) {
+                bool mine = false;
+                for (auto oid : f->second) {
+                    pai_attribute_t a{};
+                    a.id = PAI_FLOW_ATTR_GEM_PORT;
+                    if (pai_get(h, oid, 1, &a) == PAI_STATUS_SUCCESS && a.value.oid == it->second.oid) mine = true;
+                }
+                if (mine) {
+                    for (auto oid : f->second) pai_remove(h, oid);
+                    f = flows.erase(f);
+                } else {
+                    ++f;
+                }
+            }
+            if (auto rc = pai_remove(h, it->second.oid); rc != PAI_STATUS_SUCCESS) return rc;
+            it = gems.erase(it);
+        }
+        for (auto it = tconts.begin(); it != tconts.end();) {
+            if (it->first.intf != intf || it->first.onu != onu_id) {
+                ++it;
+                continue;
+            }
+            if (auto rc = pai_remove(h, it->second.oid); rc != PAI_STATUS_SUCCESS) return rc;
+            pai_remove(h, it->second.profile);
+            it = tconts.erase(it);
+        }
+        return PAI_STATUS_SUCCESS;
+    }
+
+    void run_pump() {
+        std::vector<uint8_t> buf(2048);
+        while (!stopping) {
+            pai_notification_t ev{};
+            auto len = static_cast<uint32_t>(buf.size());
+            pai_status_t rc = pai_next_event(h, 200, &ev, buf.data(), &len);
+            if (rc == PAI_STATUS_BUFFER_OVERFLOW) {
+                buf.resize(len);
+                continue;
+            }
+            if (rc != PAI_STATUS_SUCCESS) continue;
+            translate(ev);
+        }
+    }
+
+    void translate(const pai_notification_t& ev) {
+        std::unique_lock lk(m);
+        auto pit = pon_index.find(ev.pon_port);
+        if (pit == pon_index.end()) return;
+        uint32_t intf = pit->second;
+        auto kit = onu_key.find(ev.object);
+        OnuRec* rec = kit == onu_key.end() ? nullptr : onu(kit->second.first, kit->second.second);
+        uint32_t onu_id = rec ? kit->second.second : 0;
+
+        oo::Indication ind;
+        switch (ev.type) {
+        case PAI_NOTIFICATION_ONU_DISCOVERED: {
+            auto* d = ind.mutable_onu_disc_ind();
+            d->set_intf_id(intf);
+            set_sn(d->mutable_serial_number(), ev.data.onu_discovered.sn);
+            break;
+        }
+        case PAI_NOTIFICATION_ONU_STATE_CHANGE: {
+            if (!rec) return;
+            bool up = ev.data.onu_state.to == PAI_ONU_STATE_O5;
+            if (up == rec->up) return;
+            rec->up = up;
+            auto* o = ind.mutable_onu_ind();
+            o->set_intf_id(intf);
+            o->set_onu_id(onu_id);
+            o->set_oper_state(up ? "up" : "down");
+            o->set_admin_state(rec->admin ? "up" : "down");
+            set_sn(o->mutable_serial_number(), rec->sn);
+            break;
+        }
+        case PAI_NOTIFICATION_ONU_ACTIVATION_FAILED: {
+            if (!rec) return;
+            auto reason = oo::OnuIndication::ONU_ACTIVATION_FAIL_REASON_NONE;
+            if (ev.data.activation_failed.reason == PAI_ACTIVATION_FAIL_TIMEOUT)
+                reason = oo::OnuIndication::ONU_ACTIVATION_FAIL_REASON_RANGING;
+            else if (ev.data.activation_failed.reason == PAI_ACTIVATION_FAIL_AUTH)
+                reason = oo::OnuIndication::ONU_ACTIVATION_FAIL_REASON_PASSWORD_AUTHENTICATION;
+            rec->up = false;
+            auto* o = ind.mutable_onu_ind();
+            o->set_intf_id(intf);
+            o->set_onu_id(onu_id);
+            o->set_oper_state("down");
+            o->set_admin_state(rec->admin ? "up" : "down");
+            set_sn(o->mutable_serial_number(), rec->sn);
+            o->set_fail_reason(reason);
+            oo::Indication alarm;
+            auto* f = alarm.mutable_alarm_ind()->mutable_onu_activation_fail_ind();
+            f->set_intf_id(intf);
+            f->set_onu_id(onu_id);
+            f->set_fail_reason(reason);
+            lk.unlock();
+            push(std::move(ind));
+            push(std::move(alarm));
+            return;
+        }
+        case PAI_NOTIFICATION_ONU_ALARM: {
+            if (!rec) return;
+            const char* st = on_off(ev.data.onu_alarm.raised);
+            auto* a = ind.mutable_alarm_ind();
+            switch (ev.data.onu_alarm.alarm) {
+            case PAI_ONU_ALARM_LOS: {
+                auto* x = a->mutable_onu_alarm_ind();
+                x->set_intf_id(intf);
+                x->set_onu_id(onu_id);
+                x->set_los_status(st);
+                break;
+            }
+            case PAI_ONU_ALARM_DYING_GASP: {
+                auto* x = a->mutable_dying_gasp_ind();
+                x->set_intf_id(intf);
+                x->set_onu_id(onu_id);
+                x->set_status(st);
+                break;
+            }
+            case PAI_ONU_ALARM_ROGUE: {
+                auto* x = a->mutable_onu_tiwi_ind();
+                x->set_intf_id(intf);
+                x->set_onu_id(onu_id);
+                x->set_status(st);
+                break;
+            }
+            case PAI_ONU_ALARM_SUF: {
+                auto* x = a->mutable_onu_startup_fail_ind();
+                x->set_intf_id(intf);
+                x->set_onu_id(onu_id);
+                x->set_status(st);
+                break;
+            }
+            case PAI_ONU_ALARM_DF: {
+                auto* x = a->mutable_onu_deactivation_failure_ind();
+                x->set_intf_id(intf);
+                x->set_onu_id(onu_id);
+                x->set_status(st);
+                break;
+            }
+            case PAI_ONU_ALARM_AUTH_FAIL: {
+                auto* x = a->mutable_onu_activation_fail_ind();
+                x->set_intf_id(intf);
+                x->set_onu_id(onu_id);
+                x->set_fail_reason(oo::OnuIndication::ONU_ACTIVATION_FAIL_REASON_PASSWORD_AUTHENTICATION);
+                break;
+            }
+            case PAI_ONU_ALARM_SD: {
+                auto* x = a->mutable_onu_signal_degrade_ind();
+                x->set_intf_id(intf);
+                x->set_onu_id(onu_id);
+                x->set_status(st);
+                x->set_inverse_bit_error_rate(pon_attr_u32(ev.pon_port, PAI_PON_PORT_ATTR_SD_THRESHOLD));
+                break;
+            }
+            case PAI_ONU_ALARM_SF: {
+                auto* x = a->mutable_onu_signals_fail_ind();
+                x->set_intf_id(intf);
+                x->set_onu_id(onu_id);
+                x->set_status(st);
+                x->set_inverse_bit_error_rate(pon_attr_u32(ev.pon_port, PAI_PON_PORT_ATTR_SF_THRESHOLD));
+                break;
+            }
+            default: return;
+            }
+            break;
+        }
+        case PAI_NOTIFICATION_OMCI_RX: {
+            if (!rec) return;
+            auto* o = ind.mutable_omci_ind();
+            o->set_intf_id(intf);
+            o->set_onu_id(onu_id);
+            o->set_pkt(std::string(reinterpret_cast<const char*>(ev.data.omci_rx.data), ev.data.omci_rx.length));
+            break;
+        }
+        case PAI_NOTIFICATION_PON_STATE_CHANGE: {
+            auto* i = ind.mutable_intf_oper_ind();
+            i->set_type("pon");
+            i->set_intf_id(intf);
+            i->set_oper_state(ev.data.pon_state.status == PAI_OPER_STATUS_UP ? "up" : "down");
+            i->set_speed(tech_speed_mbps(opt.tech));
+            i->set_technology(tech_name(opt.tech));
+            break;
+        }
+        default: return;
+        }
+        lk.unlock();
+        push(std::move(ind));
+    }
+};
+
+Agent::Agent(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+Agent::~Agent() = default;
+void Agent::stop() { impl_->stop(); }
+
+std::unique_ptr<Agent> Agent::create(const Options& options, std::string* error) {
+    auto s = std::make_unique<Impl>();
+    s->opt = options;
+    std::vector<pai_kv_t> kv;
+    for (const auto& [k, v] : s->opt.config) kv.push_back({k.c_str(), v.c_str()});
+    if (pai_open(s->opt.driver.c_str(), static_cast<uint32_t>(kv.size()), kv.data(), &s->h) != PAI_STATUS_SUCCESS) {
+        if (error) *error = std::string("pai_open: ") + pai_last_error();
+        return nullptr;
+    }
+    s->olt = pai_olt(s->h);
+    pai_attribute_t a[2]{};
+    a[0].id = PAI_OLT_ATTR_MAX_PON_PORTS;
+    a[1].id = PAI_OLT_ATTR_OMCI_FORMAT;
+    if (pai_get(s->h, s->olt, 2, a) != PAI_STATUS_SUCCESS) {
+        if (error) *error = std::string("OLT attributes: ") + pai_last_error();
+        return nullptr;
+    }
+    if (a[1].value.u32 != PAI_OMCI_FORMAT_G988_BINARY) {
+        if (error) *error = "the driver must carry G.988 binary OMCI (OpenOLT passes OMCI through as is)";
+        return nullptr;
+    }
+    if (s->opt.pon_ports == 0) s->opt.pon_ports = a[0].value.u32;
+    for (uint32_t i = 0; i < s->opt.pon_ports; ++i) {
+        pai_attribute_t p[3] = {attr_u32(PAI_PON_PORT_ATTR_INDEX, i), attr_u32(PAI_PON_PORT_ATTR_TECH, s->opt.tech),
+                                attr_bool(PAI_PON_PORT_ATTR_ADMIN_STATE, false)};
+        pai_object_id_t oid{};
+        if (pai_create(s->h, PAI_OBJECT_TYPE_PON_PORT, s->olt, 3, p, &oid) != PAI_STATUS_SUCCESS) {
+            if (error) *error = "PON port " + std::to_string(i) + ": " + pai_last_error();
+            return nullptr;
+        }
+        s->pons.push_back(oid);
+        s->pon_index[oid] = i;
+    }
+    s->heartbeat = static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    auto* raw = s.get();
+    s->pump = std::thread([raw] { raw->run_pump(); });
+    return std::unique_ptr<Agent>(new Agent(std::move(s)));
+}
+
+// --- OLT -----------------------------------------------------------------
+
+Status Agent::EnableIndication(Ctx* ctx, const Empty*, grpc::ServerWriter<oo::Indication>* writer) {
+    auto& s = *impl_;
+    uint64_t gen;
+    {
+        std::lock_guard lk(s.qm);
+        gen = ++s.stream_gen;
+    }
+    {
+        std::lock_guard lk(s.m);
+        if (!s.enabled && !s.disabled) {
+            if (auto rc = s.set_admin_all(true); rc != PAI_STATUS_SUCCESS) return to_status(rc, "enable PON ports");
+            s.enabled = true;
+        }
+        s.connected = true;
+        oo::Indication olt;
+        olt.mutable_olt_ind()->set_oper_state(s.disabled ? "down" : "up");
+        if (!writer->Write(olt)) return Status::OK;
+        for (uint32_t i = 0; i < s.opt.nni_ports; ++i) {
+            oo::Indication nni;
+            auto* n = nni.mutable_intf_oper_ind();
+            n->set_type("nni");
+            n->set_intf_id(i);
+            n->set_oper_state("up");
+            if (!writer->Write(nni)) return Status::OK;
+        }
+        for (uint32_t i = 0; i < s.pons.size(); ++i) {
+            oo::Indication pon;
+            auto* p = pon.mutable_intf_oper_ind();
+            p->set_type("pon");
+            p->set_intf_id(i);
+            bool up = s.pon_attr_u32(s.pons[i], PAI_PON_PORT_ATTR_OPER_STATUS) == PAI_OPER_STATUS_UP;
+            p->set_oper_state(up ? "up" : "down");
+            p->set_speed(tech_speed_mbps(s.opt.tech));
+            p->set_technology(tech_name(s.opt.tech));
+            if (!writer->Write(pon)) return Status::OK;
+        }
+    }
+    // One stream at a time: a newer EnableIndication takes over.
+    for (;;) {
+        oo::Indication ind;
+        {
+            std::unique_lock lk(s.qm);
+            s.qcv.wait_for(lk, std::chrono::milliseconds(200),
+                           [&] { return s.stopping || gen != s.stream_gen || !s.queue.empty(); });
+            if (s.stopping || gen != s.stream_gen || ctx->IsCancelled()) return Status::OK;
+            if (s.queue.empty()) continue;
+            ind = std::move(s.queue.front());
+            s.queue.pop_front();
+        }
+        if (!writer->Write(ind)) {
+            std::lock_guard lk(s.qm);
+            s.queue.push_front(std::move(ind));
+            return Status::OK;
+        }
+    }
+}
+
+Status Agent::DisableOlt(Ctx*, const Empty*, Empty*) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    if (auto rc = s.set_admin_all(false); rc != PAI_STATUS_SUCCESS) return to_status(rc, "disable PON ports");
+    s.disabled = true;
+    oo::Indication ind;
+    ind.mutable_olt_ind()->set_oper_state("down");
+    s.push(std::move(ind));
+    return Status::OK;
+}
+
+Status Agent::ReenableOlt(Ctx*, const Empty*, Empty*) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    if (auto rc = s.set_admin_all(true); rc != PAI_STATUS_SUCCESS) return to_status(rc, "enable PON ports");
+    s.disabled = false;
+    s.enabled = true;
+    oo::Indication ind;
+    ind.mutable_olt_ind()->set_oper_state("up");
+    s.push(std::move(ind));
+    return Status::OK;
+}
+
+Status Agent::HeartbeatCheck(Ctx*, const Empty*, oo::Heartbeat* out) {
+    out->set_heartbeat_signature(impl_->heartbeat);
+    return Status::OK;
+}
+
+Status Agent::GetDeviceInfo(Ctx*, const Empty*, oo::DeviceInfo* out) {
+    auto& s = *impl_;
+    pai_attribute_t a[3]{};
+    a[0].id = PAI_OLT_ATTR_VENDOR;
+    a[1].id = PAI_OLT_ATTR_MODEL;
+    a[2].id = PAI_OLT_ATTR_DRIVER_VERSION;
+    if (auto rc = pai_get(s.h, s.olt, 3, a); rc != PAI_STATUS_SUCCESS) return to_status(rc, "OLT attributes");
+    out->set_vendor(a[0].value.chardata);
+    out->set_model(a[1].value.chardata);
+    out->set_hardware_version(a[1].value.chardata);
+    out->set_firmware_version(a[2].value.chardata);
+    out->set_device_id(s.opt.device_id.empty() ? std::string(a[0].value.chardata) + "-" + a[1].value.chardata
+                                               : s.opt.device_id);
+    out->set_device_serial_number(out->device_id());
+    std::lock_guard lk(s.m);
+    out->set_previously_connected(s.connected);
+    out->set_pon_ports(static_cast<uint32_t>(s.pons.size()));
+    out->set_nni_ports(s.opt.nni_ports);
+    if (s.pons.empty()) return Status::OK;
+
+    using Pool = oo::DeviceInfo_DeviceResourceRanges_Pool;
+    auto* r = out->add_ranges();
+    for (uint32_t i = 0; i < s.pons.size(); ++i) r->add_intf_ids(i);
+    r->set_technology(tech_name(s.opt.tech));
+    auto pool = [&](Pool::PoolType type, Pool::SharingType sharing, uint32_t lo, uint32_t hi) {
+        auto* p = r->add_pools();
+        p->set_type(type);
+        p->set_sharing(sharing);
+        p->set_start(lo);
+        p->set_end(hi);
+    };
+    auto pon = s.pons.front();
+    pool(Pool::ONU_ID, Pool::DEDICATED_PER_INTF, s.pon_attr_u16(pon, PAI_PON_PORT_ATTR_MIN_ONU_ID),
+         s.pon_attr_u16(pon, PAI_PON_PORT_ATTR_MAX_ONU_ID));
+    pool(Pool::ALLOC_ID, Pool::DEDICATED_PER_INTF, s.pon_attr_u16(pon, PAI_PON_PORT_ATTR_MIN_ALLOC_ID),
+         s.pon_attr_u16(pon, PAI_PON_PORT_ATTR_MAX_ALLOC_ID));
+    pool(Pool::GEMPORT_ID, Pool::DEDICATED_PER_INTF, s.pon_attr_u16(pon, PAI_PON_PORT_ATTR_MIN_GEM_ID),
+         s.pon_attr_u16(pon, PAI_PON_PORT_ATTR_MAX_GEM_ID));
+    // Flow IDs are the adapter's; the agent keeps them only as map keys.
+    pool(Pool::FLOW_ID, Pool::SHARED_BY_ALL_INTF_ALL_TECH, 1, 16383);
+    return Status::OK;
+}
+
+Status Agent::EnablePonIf(Ctx*, const oo::Interface* in, Empty*) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    auto pon = s.pon(in->intf_id());
+    if (!pon) return not_found("PON interface " + std::to_string(in->intf_id()));
+    auto a = attr_bool(PAI_PON_PORT_ATTR_ADMIN_STATE, true);
+    return to_status(pai_set(s.h, pon, &a), "enable PON interface");
+}
+
+Status Agent::DisablePonIf(Ctx*, const oo::Interface* in, Empty*) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    auto pon = s.pon(in->intf_id());
+    if (!pon) return not_found("PON interface " + std::to_string(in->intf_id()));
+    auto a = attr_bool(PAI_PON_PORT_ATTR_ADMIN_STATE, false);
+    return to_status(pai_set(s.h, pon, &a), "disable PON interface");
+}
+
+Status Agent::GetPonInterfaceInfo(Ctx*, const oo::Interface* in, oo::PonIntfInfo* out) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    auto pon = s.pon(in->intf_id());
+    if (!pon) return not_found("PON interface " + std::to_string(in->intf_id()));
+    pai_attribute_t a[2]{};
+    a[0].id = PAI_PON_PORT_ATTR_ADMIN_STATE;
+    a[1].id = PAI_PON_PORT_ATTR_OPER_STATUS;
+    if (auto rc = pai_get(s.h, pon, 2, a); rc != PAI_STATUS_SUCCESS) return to_status(rc, "PON attributes");
+    out->set_intf_id(in->intf_id());
+    if (!a[0].value.booldata)
+        out->set_state(oo::PonIntfInfo::DISABLED);
+    else if (a[1].value.u32 == PAI_OPER_STATUS_UP)
+        out->set_state(oo::PonIntfInfo::ACTIVE_WORKING);
+    else
+        out->set_state(oo::PonIntfInfo::INACTIVE);
+    out->set_los(a[0].value.booldata && a[1].value.u32 != PAI_OPER_STATUS_UP ? oo::ON : oo::OFF);
+    return Status::OK;
+}
+
+// --- ONU -----------------------------------------------------------------
+
+Status Agent::ActivateOnu(Ctx*, const oo::Onu* in, Empty*) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    auto pon = s.pon(in->intf_id());
+    if (!pon) return not_found("PON interface " + std::to_string(in->intf_id()));
+    if (auto* rec = s.onu(in->intf_id(), in->onu_id())) {
+        auto a = attr_bool(PAI_ONU_ATTR_ADMIN_STATE, true);
+        rec->admin = true;
+        return to_status(pai_set(s.h, rec->oid, &a), "activate ONU");
+    }
+    const auto& sn = in->serial_number();
+    if (sn.vendor_id().size() != 4 || sn.vendor_specific().size() != 4)
+        return Status(StatusCode::INVALID_ARGUMENT, "serial number must be 4 + 4 octets");
+    OnuRec rec;
+    std::memcpy(rec.sn.vendor_id, sn.vendor_id().data(), 4);
+    std::memcpy(rec.sn.vssn, sn.vendor_specific().data(), 4);
+    pai_attribute_t a[3]{};
+    a[0].id = PAI_ONU_ATTR_SERIAL_NUMBER;
+    a[0].value.sn = rec.sn;
+    a[1] = attr_u16(PAI_ONU_ATTR_ONU_ID, static_cast<uint16_t>(in->onu_id()));
+    a[2] = attr_bool(PAI_ONU_ATTR_ADMIN_STATE, true);
+    if (in->onu_id() > UINT16_MAX) return Status(StatusCode::INVALID_ARGUMENT, "ONU-ID out of range");
+    if (auto rc = pai_create(s.h, PAI_OBJECT_TYPE_ONU, pon, 3, a, &rec.oid); rc != PAI_STATUS_SUCCESS)
+        return to_status(rc, "create ONU");
+    s.onu_key[rec.oid] = {in->intf_id(), in->onu_id()};
+    s.onus[{in->intf_id(), in->onu_id()}] = rec;
+    return Status::OK;
+}
+
+Status Agent::DeactivateOnu(Ctx*, const oo::Onu* in, Empty*) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    auto* rec = s.onu(in->intf_id(), in->onu_id());
+    if (!rec) return not_found("ONU " + std::to_string(in->onu_id()));
+    auto a = attr_bool(PAI_ONU_ATTR_ADMIN_STATE, false);
+    rec->admin = false;
+    return to_status(pai_set(s.h, rec->oid, &a), "deactivate ONU");
+}
+
+Status Agent::DeleteOnu(Ctx*, const oo::Onu* in, Empty*) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    auto* rec = s.onu(in->intf_id(), in->onu_id());
+    if (!rec) return not_found("ONU " + std::to_string(in->onu_id()));
+    if (auto rc = s.remove_children(in->intf_id(), in->onu_id()); rc != PAI_STATUS_SUCCESS)
+        return to_status(rc, "remove ONU resources");
+    if (auto rc = pai_remove(s.h, rec->oid); rc != PAI_STATUS_SUCCESS) return to_status(rc, "remove ONU");
+    s.onu_key.erase(rec->oid);
+    s.onus.erase({in->intf_id(), in->onu_id()});
+    return Status::OK;
+}
+
+Status Agent::GetOnuInfo(Ctx*, const oo::Onu* in, oo::OnuInfo* out) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    out->set_onu_id(in->onu_id());
+    auto* rec = s.onu(in->intf_id(), in->onu_id());
+    if (!rec) {
+        out->set_state(oo::OnuInfo::NOT_CONFIGURED);
+        return Status::OK;
+    }
+    pai_attribute_t a{};
+    a.id = PAI_ONU_ATTR_STATE;
+    if (auto rc = pai_get(s.h, rec->oid, 1, &a); rc != PAI_STATUS_SUCCESS) return to_status(rc, "ONU state");
+    if (!rec->admin)
+        out->set_state(oo::OnuInfo::DISABLED);
+    else if (a.value.u32 == PAI_ONU_STATE_O5)
+        out->set_state(oo::OnuInfo::ACTIVE);
+    else
+        out->set_state(oo::OnuInfo::INACTIVE);
+    out->set_losi(rec->admin && a.value.u32 != PAI_ONU_STATE_O5 ? oo::ON : oo::OFF);
+    return Status::OK;
+}
+
+Status Agent::GetOnuStatistics(Ctx*, const oo::Onu* in, oo::OnuStatistics* out) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    auto* rec = s.onu(in->intf_id(), in->onu_id());
+    if (!rec) return not_found("ONU " + std::to_string(in->onu_id()));
+    static const pai_stat_id_t ids[] = {
+        PAI_ONU_STAT_US_BITS,          PAI_ONU_STAT_BIP_ERRORS,
+        PAI_ONU_STAT_FEC_CODEWORDS,    PAI_ONU_STAT_FEC_CORRECTED_CODEWORDS,
+        PAI_ONU_STAT_FEC_UNCORRECTABLE_CODEWORDS, PAI_ONU_STAT_FEC_CORRECTED_SYMBOLS,
+        PAI_ONU_STAT_OMCI_RX,          PAI_ONU_STAT_PLOAM_RX,
+    };
+    uint64_t v[std::size(ids)]{};
+    if (auto rc = s.stats(rec->oid, std::size(ids), ids, v); rc != PAI_STATUS_SUCCESS)
+        return to_status(rc, "ONU statistics");
+    out->set_intf_id(in->intf_id());
+    out->set_onu_id(in->onu_id());
+    out->set_bip_units(v[0]);
+    out->set_bip_errors(v[1]);
+    out->set_fec_codewords(v[2]);
+    out->set_fec_codewords_corrected(v[3]);
+    out->set_fec_codewords_uncorrectable(v[4]);
+    out->set_fec_corrected_symbols(v[5]);
+    out->set_rx_omci(v[6]);
+    out->set_rx_ploams_non_idle(v[7]);
+    out->set_timestamp(static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count()));
+    return Status::OK;
+}
+
+Status Agent::OmciMsgOut(Ctx*, const oo::OmciMsg* in, Empty*) {
+    auto& s = *impl_;
+    pai_object_id_t oid;
+    {
+        std::lock_guard lk(s.m);
+        auto* rec = s.onu(in->intf_id(), in->onu_id());
+        if (!rec) return not_found("ONU " + std::to_string(in->onu_id()));
+        oid = rec->oid;
+    }
+    auto msg = omci_payload(in->pkt());
+    return to_status(pai_omci_send(s.h, oid, msg.data(), static_cast<uint32_t>(msg.size())), "send OMCI");
+}
+
+// --- Tech profile: T-CONTs and GEM ports ----------------------------------
+
+Status Agent::CreateTrafficSchedulers(Ctx*, const tp::TrafficSchedulers* in, Empty*) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    auto* rec = s.onu(in->intf_id(), in->onu_id());
+    if (!rec) return not_found("ONU " + std::to_string(in->onu_id()));
+    for (const auto& ts : in->traffic_scheds()) {
+        // Downstream scheduling is the Ethernet side's (SAI egress queues).
+        if (ts.direction() == tp::DOWNSTREAM) continue;
+        TpKey key{in->intf_id(), in->onu_id(), in->uni_id(), ts.tech_profile_id()};
+        if (s.tconts.contains(key)) continue;
+        const auto& sh = ts.traffic_shaping_info();
+        uint32_t extra = PAI_DBA_ADDITIONAL_NONE;
+        switch (ts.scheduler().additional_bw()) {
+        case tp::AdditionalBW_NA: extra = PAI_DBA_ADDITIONAL_NON_ASSURED; break;
+        case tp::AdditionalBW_BestEffort:
+        case tp::AdditionalBW_Auto: extra = PAI_DBA_ADDITIONAL_BEST_EFFORT; break;
+        default: break;
+        }
+        // Tech profile rates are kbit/s; GIR is the fixed share, CIR the assured.
+        pai_attribute_t p[4] = {attr_u64(PAI_DBA_PROFILE_ATTR_FIXED_BPS, uint64_t{sh.gir()} * 1000),
+                                attr_u64(PAI_DBA_PROFILE_ATTR_ASSURED_BPS, uint64_t{sh.cir()} * 1000),
+                                attr_u64(PAI_DBA_PROFILE_ATTR_MAX_BPS, uint64_t{sh.pir()} * 1000),
+                                attr_u32(PAI_DBA_PROFILE_ATTR_ADDITIONAL, extra)};
+        TcontRec t;
+        t.alloc_id = ts.alloc_id();
+        if (auto rc = pai_create(s.h, PAI_OBJECT_TYPE_DBA_PROFILE, s.olt, 4, p, &t.profile); rc != PAI_STATUS_SUCCESS)
+            return to_status(rc, "create DBA profile for alloc " + std::to_string(t.alloc_id));
+        pai_attribute_t c[2] = {attr_u16(PAI_TCONT_ATTR_ALLOC_ID, static_cast<uint16_t>(t.alloc_id)),
+                                attr_oid(PAI_TCONT_ATTR_DBA_PROFILE, t.profile)};
+        if (auto rc = pai_create(s.h, PAI_OBJECT_TYPE_TCONT, rec->oid, 2, c, &t.oid); rc != PAI_STATUS_SUCCESS) {
+            auto st = to_status(rc, "create T-CONT " + std::to_string(t.alloc_id));
+            pai_remove(s.h, t.profile);
+            return st;
+        }
+        s.tconts[key] = t;
+    }
+    return Status::OK;
+}
+
+Status Agent::RemoveTrafficSchedulers(Ctx*, const tp::TrafficSchedulers* in, Empty*) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    for (const auto& ts : in->traffic_scheds()) {
+        if (ts.direction() == tp::DOWNSTREAM) continue;
+        auto it = s.tconts.find(TpKey{in->intf_id(), in->onu_id(), in->uni_id(), ts.tech_profile_id()});
+        if (it == s.tconts.end()) continue;
+        if (auto rc = pai_remove(s.h, it->second.oid); rc != PAI_STATUS_SUCCESS)
+            return to_status(rc, "remove T-CONT " + std::to_string(it->second.alloc_id));
+        pai_remove(s.h, it->second.profile);
+        s.tconts.erase(it);
+    }
+    return Status::OK;
+}
+
+Status Agent::CreateTrafficQueues(Ctx*, const tp::TrafficQueues* in, Empty*) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    TpKey key{in->intf_id(), in->onu_id(), in->uni_id(), in->tech_profile_id()};
+    auto t = s.tconts.find(key);
+    if (t == s.tconts.end())
+        return Status(StatusCode::FAILED_PRECONDITION, "no upstream scheduler for this tech profile instance");
+    for (const auto& q : in->traffic_queues()) {
+        auto& gem = s.gems[{in->intf_id(), q.gemport_id()}];
+        if (!gem.oid) {
+            pai_attribute_t g[3] = {attr_u16(PAI_GEM_PORT_ATTR_GEM_ID, static_cast<uint16_t>(q.gemport_id())),
+                                    attr_u32(PAI_GEM_PORT_ATTR_DIRECTION, PAI_GEM_DIRECTION_BIDIRECTIONAL),
+                                    attr_bool(PAI_GEM_PORT_ATTR_ENCRYPTED, q.aes_encryption())};
+            if (auto rc = pai_create(s.h, PAI_OBJECT_TYPE_GEM_PORT, t->second.oid, 3, g, &gem.oid);
+                rc != PAI_STATUS_SUCCESS) {
+                s.gems.erase({in->intf_id(), q.gemport_id()});
+                return to_status(rc, "create GEM port " + std::to_string(q.gemport_id()));
+            }
+            gem.tp = key;
+        }
+        (q.direction() == tp::DOWNSTREAM ? gem.downstream : gem.upstream) = true;
+        if (q.direction() == tp::BIDIRECTIONAL) gem.downstream = true;
+    }
+    return Status::OK;
+}
+
+Status Agent::RemoveTrafficQueues(Ctx*, const tp::TrafficQueues* in, Empty*) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    for (const auto& q : in->traffic_queues()) {
+        auto it = s.gems.find({in->intf_id(), q.gemport_id()});
+        if (it == s.gems.end()) continue;
+        auto& gem = it->second;
+        if (q.direction() != tp::DOWNSTREAM) gem.upstream = false;
+        if (q.direction() != tp::UPSTREAM) gem.downstream = false;
+        if (gem.upstream || gem.downstream) continue;
+        if (auto rc = pai_remove(s.h, gem.oid); rc != PAI_STATUS_SUCCESS)
+            return to_status(rc, "remove GEM port " + std::to_string(q.gemport_id()));
+        s.gems.erase(it);
+    }
+    return Status::OK;
+}
+
+Status Agent::GetGemPortStatistics(Ctx*, const oo::OnuPacket* in, oo::GemPortStatistics* out) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    auto it = s.gems.find({in->intf_id(), in->gemport_id()});
+    if (it == s.gems.end()) return not_found("GEM port " + std::to_string(in->gemport_id()));
+    static const pai_stat_id_t ids[] = {PAI_GEM_PORT_STAT_US_FRAMES, PAI_GEM_PORT_STAT_US_BYTES,
+                                        PAI_GEM_PORT_STAT_DS_FRAMES, PAI_GEM_PORT_STAT_DS_BYTES};
+    uint64_t v[4]{};
+    if (auto rc = s.stats(it->second.oid, 4, ids, v); rc != PAI_STATUS_SUCCESS)
+        return to_status(rc, "GEM port statistics");
+    out->set_intf_id(in->intf_id());
+    out->set_onu_id(it->second.tp.onu);
+    out->set_gemport_id(in->gemport_id());
+    out->set_rx_packets(v[0]);
+    out->set_rx_bytes(v[1]);
+    out->set_tx_packets(v[2]);
+    out->set_tx_bytes(v[3]);
+    out->set_timestamp(static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count()));
+    return Status::OK;
+}
+
+// --- Flows ---------------------------------------------------------------
+
+Status Agent::FlowAdd(Ctx*, const oo::Flow* in, Empty*) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    std::pair<uint64_t, std::string> key{in->flow_id(), in->flow_type()};
+    if (s.flows.contains(key)) return Status::OK;
+
+    uint32_t dir;
+    if (in->flow_type() == "upstream")
+        dir = PAI_FLOW_DIRECTION_UPSTREAM;
+    else if (in->flow_type() == "downstream")
+        dir = PAI_FLOW_DIRECTION_DOWNSTREAM;
+    else
+        return Status(StatusCode::UNIMPLEMENTED, in->flow_type() + " flows are not supported");
+
+    const auto& c = in->classifier();
+    const auto& cmd = in->action().cmd();
+    // Trapping to the host CPU and NNI-only flows are switch functions (SAI);
+    // nothing to program on the PON side.
+    if (cmd.trap_to_host() || (in->gemport_id() <= 0 && !in->replicate_flow())) {
+        s.flows[key] = {};
+        return Status::OK;
+    }
+    if (cmd.add_inner_tag() || cmd.remove_inner_tag() || cmd.translate_inner_tag())
+        return Status(StatusCode::UNIMPLEMENTED, "inner tag operations belong to the switch (SAI)");
+
+    uint16_t outer = PAI_VLAN_ANY, inner = PAI_VLAN_ANY;
+    if (c.pkt_tag_type() == "untagged")
+        outer = PAI_VLAN_UNTAGGED;
+    else if (c.pkt_tag_type() == "single_tag" || c.pkt_tag_type() == "double_tag" || c.o_vid())
+        outer = static_cast<uint16_t>(c.o_vid());
+    if (c.pkt_tag_type() == "double_tag" && c.i_vid()) inner = static_cast<uint16_t>(c.i_vid());
+
+    uint32_t action = PAI_FLOW_VLAN_ACTION_NONE;
+    if (cmd.translate_outer_tag() || (cmd.add_outer_tag() && cmd.remove_outer_tag()))
+        action = PAI_FLOW_VLAN_ACTION_TRANSLATE;
+    else if (cmd.add_outer_tag())
+        action = PAI_FLOW_VLAN_ACTION_PUSH;
+    else if (cmd.remove_outer_tag())
+        action = PAI_FLOW_VLAN_ACTION_POP;
+
+    std::vector<std::pair<uint32_t, uint8_t>> targets;  // (GEM ID, PCP match)
+    if (in->replicate_flow()) {
+        for (const auto& [pbit, gem] : in->pbit_to_gemport()) targets.emplace_back(gem, static_cast<uint8_t>(pbit));
+    } else {
+        uint8_t pcp = c.o_pbits() && c.o_pbits() <= 7 ? static_cast<uint8_t>(c.o_pbits()) : PAI_PCP_ANY;
+        targets.emplace_back(static_cast<uint32_t>(in->gemport_id()), pcp);
+    }
+
+    std::vector<pai_object_id_t> created;
+    auto undo = [&] {
+        for (auto oid : created) pai_remove(s.h, oid);
+    };
+    for (const auto& [gem_id, pcp] : targets) {
+        auto g = s.gems.find({static_cast<uint32_t>(in->access_intf_id()), gem_id});
+        if (g == s.gems.end()) {
+            undo();
+            return not_found("GEM port " + std::to_string(gem_id));
+        }
+        std::vector<pai_attribute_t> a = {
+            attr_u32(PAI_FLOW_ATTR_DIRECTION, dir),
+            attr_u16(PAI_FLOW_ATTR_MATCH_OUTER_VID, outer),
+            attr_u16(PAI_FLOW_ATTR_MATCH_INNER_VID, inner),
+            attr_u8(PAI_FLOW_ATTR_MATCH_OUTER_PCP, pcp),
+            attr_u16(PAI_FLOW_ATTR_MATCH_ETHERTYPE, static_cast<uint16_t>(c.eth_type())),
+            attr_u32(PAI_FLOW_ATTR_VLAN_ACTION, action),
+            attr_u32(PAI_FLOW_ATTR_PRIORITY, in->priority() > 0 ? static_cast<uint32_t>(in->priority()) : 0),
+        };
+        if (action == PAI_FLOW_VLAN_ACTION_PUSH || action == PAI_FLOW_VLAN_ACTION_TRANSLATE) {
+            a.push_back(attr_u16(PAI_FLOW_ATTR_ACTION_VID, static_cast<uint16_t>(in->action().o_vid())));
+            if (cmd.remark_outer_pbits() || cmd.add_outer_tag())
+                a.push_back(attr_u8(PAI_FLOW_ATTR_ACTION_PCP, static_cast<uint8_t>(in->action().o_pbits())));
+        }
+        pai_object_id_t oid{};
+        if (auto rc = pai_create(s.h, PAI_OBJECT_TYPE_FLOW, g->second.oid, static_cast<uint32_t>(a.size()), a.data(),
+                                 &oid);
+            rc != PAI_STATUS_SUCCESS) {
+            auto st = to_status(rc, "create flow " + std::to_string(in->flow_id()));
+            undo();
+            return st;
+        }
+        created.push_back(oid);
+    }
+    s.flows[key] = std::move(created);
+    return Status::OK;
+}
+
+Status Agent::FlowRemove(Ctx*, const oo::Flow* in, Empty*) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    auto it = s.flows.find({in->flow_id(), in->flow_type()});
+    if (it == s.flows.end()) return Status::OK;
+    auto& oids = it->second;
+    while (!oids.empty()) {
+        if (auto rc = pai_remove(s.h, oids.back()); rc != PAI_STATUS_SUCCESS) return to_status(rc, "remove flow");
+        oids.pop_back();
+    }
+    s.flows.erase(it);
+    return Status::OK;
+}
+
+}  // namespace pai::openolt

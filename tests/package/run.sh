@@ -38,6 +38,11 @@ if [[ -f "$PREFIX/lib/pai/libpai_drv_vpai.so" ]] && command -v python3 >/dev/nul
     python3 "$SRC/examples/python/pai_bringup.py" | grep -q 'state O5'
 fi
 
+# The installed OpenOLT agent starts on the installed vpai and libpai_c.
+if [[ -x "$PREFIX/bin/pai-openolt-agent" ]]; then
+  "$PREFIX/bin/pai-openolt-agent" --help 2>&1 | grep -q -- '--driver'
+fi
+
 # The installed conformance runner finds the installed vpai and its fixture.
 if [[ -x "$PREFIX/bin/pai-conformance" ]]; then
   PAI_DRIVER_PATH="$PREFIX/lib/pai" PAI_CONFORMANCE_REPORT="$WORK/report.json" "$PREFIX/bin/pai-conformance" \

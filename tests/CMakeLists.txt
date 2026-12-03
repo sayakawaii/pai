@@ -76,6 +76,15 @@ if(PAI_BUILD_VPAI)
   endif()
 endif()
 
+if(PAI_HAVE_OPENOLT AND PAI_BUILD_VPAI)
+  add_executable(pai_openolt_tests openolt/agent_test.cpp)
+  set_target_properties(pai_openolt_tests PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+  target_link_libraries(pai_openolt_tests PRIVATE pai_openolt GTest::gtest_main)
+  add_dependencies(pai_openolt_tests pai_drv_vpai)
+  gtest_discover_tests(pai_openolt_tests PROPERTIES LABELS openolt
+    ENVIRONMENT "PAI_DRIVER_PATH=$<TARGET_FILE_DIR:pai_drv_vpai>")
+endif()
+
 if(PAI_BUILD_TOOLS AND PAI_BUILD_VPAI)
   add_test(NAME paictl_loopback_bringup
     COMMAND paictl bringup --driver $<TARGET_FILE:pai_drv_vpai> -c transport=loopback -c omci.format=g988 -c loopback.onus=64

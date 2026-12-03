@@ -1,10 +1,16 @@
 # PAI development toolchain: GCC 15 (C++26 + modules), CMake >= 3.30, Ninja.
 FROM gcc:15
 
-RUN apt-get update \
+# Optional Debian mirror, e.g. --build-arg DEBIAN_MIRROR=http://mirrors.example.org/debian
+ARG DEBIAN_MIRROR=
+RUN if [ -n "$DEBIAN_MIRROR" ]; then \
+      sed -i "s|http://deb.debian.org/debian|$DEBIAN_MIRROR|g" /etc/apt/sources.list.d/debian.sources; \
+    fi \
+ && apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       cmake ninja-build pkg-config git \
       librdkafka-dev nlohmann-json3-dev libgtest-dev libgmock-dev \
+      libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc \
  && rm -rf /var/lib/apt/lists/*
 
 ENV CC=gcc CXX=g++

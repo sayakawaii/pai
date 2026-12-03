@@ -1,0 +1,77 @@
+// OpenOLT gRPC service (voltha-protos openolt.proto) over the PAI C API: the
+// agent VOLTHA's openolt adapter talks to, with a PAI driver in place of BAL.
+//
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <pai/pai.h>
+
+#include "voltha_protos/openolt.grpc.pb.h"
+
+namespace pai::openolt {
+
+struct Options {
+    std::string driver = "vpai";
+    std::vector<std::pair<std::string, std::string>> config;
+    uint32_t pon_ports = 1;
+    pai_pon_tech_t tech = PAI_PON_TECH_XGSPON;
+    uint32_t nni_ports = 1;
+    std::string device_id;  // DeviceInfo.device_id; vendor-model if empty
+};
+
+class Agent final : public ::openolt::Openolt::Service {
+public:
+    // Opens the driver and creates the PON ports (admin down until the first
+    // EnableIndication). nullptr and *error on failure.
+    static std::unique_ptr<Agent> create(const Options& options, std::string* error);
+    ~Agent() override;
+
+    // Ends indication streams and stops the event pump; call before the
+    // gRPC server shuts down.
+    void stop();
+
+    using Empty = ::openolt::Empty;
+    using Ctx = ::grpc::ServerContext;
+
+    ::grpc::Status EnableIndication(Ctx*, const Empty*, ::grpc::ServerWriter<::openolt::Indication>*) override;
+    ::grpc::Status DisableOlt(Ctx*, const Empty*, Empty*) override;
+    ::grpc::Status ReenableOlt(Ctx*, const Empty*, Empty*) override;
+    ::grpc::Status HeartbeatCheck(Ctx*, const Empty*, ::openolt::Heartbeat*) override;
+    ::grpc::Status GetDeviceInfo(Ctx*, const Empty*, ::openolt::DeviceInfo*) override;
+    ::grpc::Status EnablePonIf(Ctx*, const ::openolt::Interface*, Empty*) override;
+    ::grpc::Status DisablePonIf(Ctx*, const ::openolt::Interface*, Empty*) override;
+    ::grpc::Status GetPonInterfaceInfo(Ctx*, const ::openolt::Interface*, ::openolt::PonIntfInfo*) override;
+
+    ::grpc::Status ActivateOnu(Ctx*, const ::openolt::Onu*, Empty*) override;
+    ::grpc::Status DeactivateOnu(Ctx*, const ::openolt::Onu*, Empty*) override;
+    ::grpc::Status DeleteOnu(Ctx*, const ::openolt::Onu*, Empty*) override;
+    ::grpc::Status GetOnuInfo(Ctx*, const ::openolt::Onu*, ::openolt::OnuInfo*) override;
+    ::grpc::Status GetOnuStatistics(Ctx*, const ::openolt::Onu*, ::openolt::OnuStatistics*) override;
+    ::grpc::Status OmciMsgOut(Ctx*, const ::openolt::OmciMsg*, Empty*) override;
+
+    ::grpc::Status CreateTrafficSchedulers(Ctx*, const ::tech_profile::TrafficSchedulers*, Empty*) override;
+    ::grpc::Status RemoveTrafficSchedulers(Ctx*, const ::tech_profile::TrafficSchedulers*, Empty*) override;
+    ::grpc::Status CreateTrafficQueues(Ctx*, const ::tech_profile::TrafficQueues*, Empty*) override;
+    ::grpc::Status RemoveTrafficQueues(Ctx*, const ::tech_profile::TrafficQueues*, Empty*) override;
+    ::grpc::Status GetGemPortStatistics(Ctx*, const ::openolt::OnuPacket*, ::openolt::GemPortStatistics*) override;
+
+    ::grpc::Status FlowAdd(Ctx*, const ::openolt::Flow*, Empty*) override;
+    ::grpc::Status FlowRemove(Ctx*, const ::openolt::Flow*, Empty*) override;
+
+private:
+    struct Impl;
+    explicit Agent(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
+};
+
+// Hex-decodes an OmciMsg payload when it is hex text (VOLTHA's adapter sends
+// OMCI that way); anything else is taken as binary.
+std::vector<uint8_t> omci_payload(const std::string& pkt);
+
+}  // namespace pai::openolt
