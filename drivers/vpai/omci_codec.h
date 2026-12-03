@@ -29,7 +29,7 @@ struct AttrDef {
     std::uint8_t index;  // 1..16; bit (16 - index) of the attribute mask
     const char* name;    // name in the JSON envelope
     Kind kind;
-    std::uint8_t length;  // octets on the wire (0 for tables)
+    std::uint8_t length;  // octets on the wire; for tables one row (0: not settable)
     std::uint8_t flags;
 };
 

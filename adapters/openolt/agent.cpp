@@ -140,11 +140,18 @@ struct TcontRec {
     uint32_t alloc_id = 0;
 };
 
+using FlowKey = std::pair<uint64_t, std::string>;  // (flow_id, flow_type)
+
+// OpenOLT may set up a tech profile instance's downstream queues and flows
+// before its upstream scheduler; a PAI GEM port needs its T-CONT, so until
+// then the GEM port (oid null) and its flows wait here.
 struct GemRec {
     pai_object_id_t oid = PAI_NULL_OBJECT_ID;
     TpKey tp{};
     bool upstream = false;
     bool downstream = false;
+    bool encrypted = false;
+    std::vector<std::pair<FlowKey, std::vector<pai_attribute_t>>> pending_flows;
 };
 
 }  // namespace
@@ -203,7 +210,6 @@ struct Agent::Impl {
     std::map<pai_object_id_t, std::pair<uint32_t, uint32_t>> onu_key;
     std::map<TpKey, TcontRec> tconts;
     std::map<std::pair<uint32_t, uint32_t>, GemRec> gems;  // (intf, gem id)
-    using FlowKey = std::pair<uint64_t, std::string>;  // (flow_id, flow_type)
     std::map<FlowKey, std::vector<pai_object_id_t>> flows;
     std::map<std::pair<uint32_t, uint32_t>, std::set<FlowKey>> onu_flows;  // (intf, ONU-ID)
     bool enabled = false;  // PON ports brought up by the first EnableIndication
@@ -276,6 +282,35 @@ struct Agent::Impl {
         return it == onus.end() ? nullptr : &it->second;
     }
 
+    pai_status_t create_gem(uint32_t gem_id, GemRec& gem, pai_object_id_t tcont) {
+        pai_attribute_t g[3] = {attr_u16(PAI_GEM_PORT_ATTR_GEM_ID, static_cast<uint16_t>(gem_id)),
+                                attr_u32(PAI_GEM_PORT_ATTR_DIRECTION, PAI_GEM_DIRECTION_BIDIRECTIONAL),
+                                attr_bool(PAI_GEM_PORT_ATTR_ENCRYPTED, gem.encrypted)};
+        return pai_create(h, PAI_OBJECT_TYPE_GEM_PORT, tcont, 3, g, &gem.oid);
+    }
+
+    // Creates the GEM ports and flows waiting for the T-CONT of `key`.
+    pai_status_t create_waiting(const TpKey& key, pai_object_id_t tcont) {
+        for (auto& [id, gem] : gems) {
+            if (gem.oid || gem.tp != key) continue;
+            if (auto rc = create_gem(id.second, gem, tcont); rc != PAI_STATUS_SUCCESS) return rc;
+            for (auto& [fk, attrs] : gem.pending_flows) {
+                pai_object_id_t oid{};
+                if (auto rc = pai_create(h, PAI_OBJECT_TYPE_FLOW, gem.oid, static_cast<uint32_t>(attrs.size()),
+                                         attrs.data(), &oid);
+                    rc != PAI_STATUS_SUCCESS)
+                    return rc;
+                flows[fk].push_back(oid);
+            }
+            gem.pending_flows.clear();
+        }
+        return PAI_STATUS_SUCCESS;
+    }
+
+    void drop_pending(const FlowKey& key) {
+        for (auto& [id, gem] : gems) std::erase_if(gem.pending_flows, [&](const auto& p) { return p.first == key; });
+    }
+
     // Removes flows, GEM ports, T-CONTs and DBA profiles of one ONU.
     pai_status_t remove_children(uint32_t intf, uint32_t onu_id) {
         if (auto of = onu_flows.find({intf, onu_id}); of != onu_flows.end()) {
@@ -295,7 +330,8 @@ struct Agent::Impl {
                 ++it;
                 continue;
             }
-            if (auto rc = pai_remove(h, it->second.oid); rc != PAI_STATUS_SUCCESS) return rc;
+            if (it->second.oid)
+                if (auto rc = pai_remove(h, it->second.oid); rc != PAI_STATUS_SUCCESS) return rc;
             it = gems.erase(it);
         }
         for (auto it = tconts.begin(); it != tconts.end();) {
@@ -872,6 +908,8 @@ Status Agent::CreateTrafficSchedulers(Ctx*, const tp::TrafficSchedulers* in, Emp
             return st;
         }
         s.tconts[key] = t;
+        if (auto rc = s.create_waiting(key, t.oid); rc != PAI_STATUS_SUCCESS)
+            return to_status(rc, "create GEM ports waiting for T-CONT " + std::to_string(t.alloc_id));
     }
     return Status::OK;
 }
@@ -896,20 +934,18 @@ Status Agent::CreateTrafficQueues(Ctx*, const tp::TrafficQueues* in, Empty*) {
     std::lock_guard lk(s.m);
     TpKey key{in->intf_id(), in->onu_id(), in->uni_id(), in->tech_profile_id()};
     auto t = s.tconts.find(key);
-    if (t == s.tconts.end())
-        return Status(StatusCode::FAILED_PRECONDITION, "no upstream scheduler for this tech profile instance");
     for (const auto& q : in->traffic_queues()) {
-        auto& gem = s.gems[{in->intf_id(), q.gemport_id()}];
-        if (!gem.oid) {
-            pai_attribute_t g[3] = {attr_u16(PAI_GEM_PORT_ATTR_GEM_ID, static_cast<uint16_t>(q.gemport_id())),
-                                    attr_u32(PAI_GEM_PORT_ATTR_DIRECTION, PAI_GEM_DIRECTION_BIDIRECTIONAL),
-                                    attr_bool(PAI_GEM_PORT_ATTR_ENCRYPTED, q.aes_encryption())};
-            if (auto rc = pai_create(s.h, PAI_OBJECT_TYPE_GEM_PORT, t->second.oid, 3, g, &gem.oid);
-                rc != PAI_STATUS_SUCCESS) {
-                s.gems.erase({in->intf_id(), q.gemport_id()});
+        auto [it, added] = s.gems.try_emplace({in->intf_id(), q.gemport_id()});
+        auto& gem = it->second;
+        if (added) {
+            gem.tp = key;
+            gem.encrypted = q.aes_encryption();
+        }
+        if (!gem.oid && t != s.tconts.end()) {
+            if (auto rc = s.create_gem(q.gemport_id(), gem, t->second.oid); rc != PAI_STATUS_SUCCESS) {
+                s.gems.erase(it);
                 return to_status(rc, "create GEM port " + std::to_string(q.gemport_id()));
             }
-            gem.tp = key;
         }
         (q.direction() == tp::DOWNSTREAM ? gem.downstream : gem.upstream) = true;
         if (q.direction() == tp::BIDIRECTIONAL) gem.downstream = true;
@@ -927,8 +963,11 @@ Status Agent::RemoveTrafficQueues(Ctx*, const tp::TrafficQueues* in, Empty*) {
         if (q.direction() != tp::DOWNSTREAM) gem.upstream = false;
         if (q.direction() != tp::UPSTREAM) gem.downstream = false;
         if (gem.upstream || gem.downstream) continue;
-        if (auto rc = pai_remove(s.h, gem.oid); rc != PAI_STATUS_SUCCESS)
-            return to_status(rc, "remove GEM port " + std::to_string(q.gemport_id()));
+        if (!gem.pending_flows.empty())
+            return Status(StatusCode::FAILED_PRECONDITION, "GEM port " + std::to_string(q.gemport_id()) + " has flows");
+        if (gem.oid)
+            if (auto rc = pai_remove(s.h, gem.oid); rc != PAI_STATUS_SUCCESS)
+                return to_status(rc, "remove GEM port " + std::to_string(q.gemport_id()));
         s.gems.erase(it);
     }
     return Status::OK;
@@ -938,7 +977,7 @@ Status Agent::GetGemPortStatistics(Ctx*, const oo::OnuPacket* in, oo::GemPortSta
     auto& s = *impl_;
     std::lock_guard lk(s.m);
     auto it = s.gems.find({in->intf_id(), in->gemport_id()});
-    if (it == s.gems.end()) return not_found("GEM port " + std::to_string(in->gemport_id()));
+    if (it == s.gems.end() || !it->second.oid) return not_found("GEM port " + std::to_string(in->gemport_id()));
     static const pai_stat_id_t ids[] = {PAI_GEM_PORT_STAT_US_FRAMES, PAI_GEM_PORT_STAT_US_BYTES,
                                         PAI_GEM_PORT_STAT_DS_FRAMES, PAI_GEM_PORT_STAT_DS_BYTES};
     uint64_t v[4]{};
@@ -1009,6 +1048,7 @@ Status Agent::FlowAdd(Ctx*, const oo::Flow* in, Empty*) {
     std::vector<pai_object_id_t> created;
     auto undo = [&] {
         for (auto oid : created) pai_remove(s.h, oid);
+        s.drop_pending(key);
     };
     for (const auto& [gem_id, pcp] : targets) {
         auto g = s.gems.find({static_cast<uint32_t>(in->access_intf_id()), gem_id});
@@ -1029,6 +1069,10 @@ Status Agent::FlowAdd(Ctx*, const oo::Flow* in, Empty*) {
             a.push_back(attr_u16(PAI_FLOW_ATTR_ACTION_VID, static_cast<uint16_t>(in->action().o_vid())));
             if (cmd.remark_outer_pbits() || cmd.add_outer_tag())
                 a.push_back(attr_u8(PAI_FLOW_ATTR_ACTION_PCP, static_cast<uint8_t>(in->action().o_pbits())));
+        }
+        if (!g->second.oid) {
+            g->second.pending_flows.emplace_back(key, std::move(a));
+            continue;
         }
         pai_object_id_t oid{};
         if (auto rc = pai_create(s.h, PAI_OBJECT_TYPE_FLOW, g->second.oid, static_cast<uint32_t>(a.size()), a.data(),
@@ -1055,6 +1099,7 @@ Status Agent::FlowRemove(Ctx*, const oo::Flow* in, Empty*) {
         if (auto rc = pai_remove(s.h, oids.back()); rc != PAI_STATUS_SUCCESS) return to_status(rc, "remove flow");
         oids.pop_back();
     }
+    s.drop_pending(it->first);
     s.flows.erase(it);
     if (auto of = s.onu_flows.find({static_cast<uint32_t>(in->access_intf_id()), static_cast<uint32_t>(in->onu_id())});
         of != s.onu_flows.end())

@@ -81,6 +81,7 @@ json get_value(const AttrDef& a, const std::uint8_t* in) {
     }
     case Kind::String:
         return std::string(reinterpret_cast<const char*>(in), strnlen(reinterpret_cast<const char*>(in), a.length));
+    case Kind::Table:  // one row, as written by a Set
     case Kind::Bytes: {
         static const char* digits = "0123456789abcdef";
         std::string s;
@@ -90,8 +91,6 @@ json get_value(const AttrDef& a, const std::uint8_t* in) {
         }
         return s;
     }
-    case Kind::Table:
-        break;
     }
     return nullptr;
 }
@@ -174,7 +173,8 @@ std::optional<Request> decode_request(const std::uint8_t* data, std::size_t len,
         for (std::uint8_t idx = 1; idx <= 16; ++idx) {
             if (!(mask & bit(idx))) continue;
             const AttrDef* a = me->attr(idx);
-            if (!a || a->kind == Kind::Table || used + a->length > kContentsLen) return fail(DecodeError::Format);
+            // A table Set carries one row; tables without a known row size cannot be split.
+            if (!a || a->length == 0 || used + a->length > kContentsLen) return fail(DecodeError::Format);
             attrs[a->name] = get_value(*a, c + used);
             used += a->length;
         }

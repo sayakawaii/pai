@@ -21,6 +21,13 @@
 #                 pai-openolt-agent per OLT and check it with voltctl
 #   VOLTCTL       voltctl binary for CLIENT=voltha (default: voltctl)
 #   ONU_DONE      ONU state CLIENT=voltha waits for (see voltha/check.sh)
+#   ONOS          with CLIENT=voltha: also run ONOS and ofagent, provision a
+#                 subscriber on every UNI and remove them again
+#   KEEP_DEVICES  with CLIENT=voltha: stop before disabling and deleting the
+#                 OLTs in VOLTHA
+#   VOLTHA_OPENONU_IMAGE, OPENONU_MIB_AUDIT_INTERVAL
+#                 openonu adapter image and its MIB audit interval (default
+#                 0s: off, see docs/openolt.md)
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -51,11 +58,15 @@ WORK="$(mktemp -d)"
 
 # Same format as gopon's scripts/gen-onts.sh; one vendor ID per OLT keeps
 # serial numbers unique across chips.
+# VOLTHA's openonu adapter Sets the T-CONTs and priority queues an ONU
+# creates itself instead of creating them.
 gen_fleet() {
+  local extra=""
+  [[ "${CLIENT:-paictl}" == voltha ]] && extra=", onu_created_qos: true, optical_avc: false"
   echo "onus:"
   for ((i = 1; i <= ONUS; i++)); do
-    printf -- "  - { serial_number: %s%08x, pon: %d, vendor: %s, auto_activate: true }\n" \
-      "$1" "$i" $(((i - 1) % PONS)) "$1"
+    printf -- "  - { serial_number: %s%08x, pon: %d, vendor: %s, auto_activate: true%s }\n" \
+      "$1" "$i" $(((i - 1) % PONS)) "$1" "$extra"
   done
 }
 
@@ -89,13 +100,14 @@ compose() {
 vcompose() {
   local profile=()
   [[ "$OLTS" == 2 ]] && profile=(--profile multi-olt)
+  if [[ -n "${ONOS:-}" ]]; then profile+=(--profile onos); else profile+=(--profile no-controller); fi
   PAI_REPO="$REPO" PONS="$PONS" BUILD_DIR="$BUILD_DIR" PAI_DEV_IMAGE="$IMAGE" GOPON_NETWORK="${NETWORK:-gopon_default}" \
     docker compose -f "$REPO/tests/e2e/voltha/docker-compose.yml" "${profile[@]}" "$@"
 }
 
 cleanup() {
   if [[ "$CLIENT" == voltha && -z "${KEEP_STACK:-}" ]]; then
-    vcompose --profile multi-olt down >/dev/null 2>&1 || true
+    vcompose --profile multi-olt --profile onos --profile no-controller down >/dev/null 2>&1 || true
   fi
   [[ -n "${KEEP_STACK:-}" ]] || compose stop "${SIMS[@]}" >/dev/null 2>&1 || true
   rm -rf "$WORK"
@@ -133,7 +145,7 @@ NETWORK="$(docker inspect gopon-redpanda --format '{{range $k, $v := .NetworkSet
 if [[ "$CLIENT" == voltha ]]; then
   echo "running VOLTHA with pai-openolt-agent on $OLT_IDS: $ONUS ONUs over $PONS PONs each, network $NETWORK"
   # Fresh etcd: VOLTHA keeps devices and adapter registrations there.
-  vcompose --profile multi-olt down >/dev/null 2>&1 || true
+  vcompose --profile multi-olt --profile onos --profile no-controller down >/dev/null 2>&1 || true
   vcompose up -d >/dev/null
   VOLTCTL="${VOLTCTL:-voltctl}" "$REPO/tests/e2e/voltha/check.sh" "$OLTS" "$ONUS" "$PONS" "$TIMEOUT"
   exit

@@ -36,20 +36,52 @@ services:
       - -grpc_sbi_address=0.0.0.0:55558
       - -event_topic=voltha.events
       - -probe_address=:8080
+      # A subscriber flow on an ONU is several OMCI round trips through
+      # Kafka; with hundreds of ONUs provisioned at once that outlasts the
+      # 5 s default, and the core reverts the flow and ONOS resends it.
+      - -internal_timeout=60s
+      - -rpc_timeout=45s
       - -log_level=INFO
     ports: ["127.0.0.1:55555:55555"]
     depends_on: [etcd]
     networks: [gopon]
 
-  # Stands in for the SDN controller's port-status stream. The core queues
-  # logical port events (100 deep) until someone reads them and blocks once
-  # the queue is full, which a few dozen ONUs coming up and going away does.
+  # Stands in for the SDN controller's port-status stream when ONOS is not
+  # run. The core queues logical port events (100 deep) until someone reads
+  # them and blocks once the queue is full, which a few dozen ONUs coming up
+  # and going away does. Only one reader is served, so never with ofagent.
   change-events:
     image: fullstorydev/grpcurl:v1.9.3
     container_name: pai-voltha-events
+    profiles: [no-controller]
     command: [-plaintext, -max-time, "0", "rw-core:55555", voltha.VolthaService/ReceiveChangeEvents]
     restart: on-failure
     depends_on: [rw-core]
+    networks: [gopon]
+
+  # SDN controller: ONOS with the access apps, reached through ofagent.
+  onos:
+    image: voltha/voltha-onos:${VOLTHA_ONOS_TAG:-master}
+    container_name: pai-voltha-onos
+    profiles: [onos]
+    environment:
+      ONOS_APPS: drivers,openflow-base,org.opencord.sadis,org.opencord.olt
+      JAVA_OPTS: -Xms512m -Xmx1g
+    ports: ["127.0.0.1:8181:8181"]
+    networks: [gopon]
+
+  ofagent:
+    image: voltha/voltha-ofagent-go:${VOLTHA_OFAGENT_TAG:-master}
+    container_name: pai-voltha-ofagent
+    profiles: [onos]
+    entrypoint:
+      - /app/ofagent
+      - -controller=onos:6653
+      - -voltha=rw-core:55555
+      - -kv_store_address=etcd:2379
+      - -device-refresh-interval=10s
+      - -log_level=INFO
+    depends_on: [rw-core, onos]
     networks: [gopon]
 
   openolt-adapter:
@@ -70,7 +102,7 @@ services:
     networks: [gopon]
 
   openonu-adapter:
-    image: voltha/voltha-openonu-adapter-go:${VOLTHA_OPENONU_TAG:-master}
+    image: ${VOLTHA_OPENONU_IMAGE:-voltha/voltha-openonu-adapter-go:master}
     container_name: pai-voltha-openonu
     entrypoint:
       - /app/openonu
@@ -84,6 +116,9 @@ services:
       - -probe_port=8080
       # Vendor IDs of the e2e fleet (tests/e2e/run.sh gen_fleet).
       - -allowed_onu_vendors=SIMS,SIMT
+      # Released adapters panic when the audit timer of a deleted ONU fires
+      # (docs/openolt.md); off unless a fixed image is used.
+      - -mib_audit_interval=${OPENONU_MIB_AUDIT_INTERVAL:-0s}
       - -log_level=INFO
     depends_on: [rw-core]
     networks: [gopon]

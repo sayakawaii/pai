@@ -46,6 +46,31 @@ TEST(VpaiOmciCodec, DecodesOnu2gCurrentConnectivityMode) {
     EXPECT_EQ(r->envelope["attrs"]["current_connectivity_mode"], 5);
 }
 
+TEST(VpaiOmciCodec, DecodesTableSetAsOneRow) {
+    // Extended VLAN tagging operation (171): one 16-octet rule per Set.
+    std::vector<std::uint8_t> c{0x04, 0x00};
+    for (std::uint8_t i = 0; i < 16; ++i) c.push_back(i);
+    auto f = frame(2, 0x40 | kSet, 171, 0x0101, c);
+    auto r = decode_request(f.data(), f.size());
+    ASSERT_TRUE(r);
+    EXPECT_EQ(r->envelope["attrs"]["received_frame_vlan_tagging_operation_table"], "000102030405060708090a0b0c0d0e0f");
+}
+
+TEST(VpaiOmciCodec, DecodesDot1pMapperCreate) {
+    // IEEE 802.1p mapper (130): TP pointer, eight interworking pointers,
+    // unmarked frame option, default p-bit, TP type.
+    std::vector<std::uint8_t> c{0xFF, 0xFF};
+    for (int p = 0; p < 8; ++p) c.insert(c.end(), {0x00, static_cast<std::uint8_t>(p == 0 ? 0x01 : 0xFF)});
+    c.insert(c.end(), {0x00, 0x00, 0x00});
+    auto f = frame(3, 0x40 | kCreate, 130, 0x8001, c);
+    auto r = decode_request(f.data(), f.size());
+    ASSERT_TRUE(r);
+    EXPECT_EQ(r->envelope["attrs"].size(), 12u);
+    EXPECT_EQ(r->envelope["attrs"]["tp_pointer"], 0xFFFF);
+    EXPECT_EQ(r->envelope["attrs"]["interwork_tp_pointer_for_p_bit_priority_0"], 1);
+    EXPECT_EQ(r->envelope["attrs"]["interwork_tp_pointer_for_p_bit_priority_7"], 0xFF);
+}
+
 TEST(VpaiOmciCodec, DecodesCreateFromSetByCreateAttributes) {
     // T-CONT has no set-by-create attributes; GEM port network CTP (268) does.
     const MeDef* me = find_me(268);

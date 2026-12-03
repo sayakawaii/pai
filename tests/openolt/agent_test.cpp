@@ -274,8 +274,6 @@ TEST_F(OpenOlt, ProvisionsTechProfileAndFlows) {
         if (p.type() == oo::DeviceInfo_DeviceResourceRanges_Pool::GEMPORT_ID) gem = p.start();
     }
 
-    EXPECT_EQ(call(&oo::Openolt::Stub::CreateTrafficQueues, queues(gem)).error_code(),
-              grpc::StatusCode::FAILED_PRECONDITION);
     ASSERT_TRUE(call(&oo::Openolt::Stub::CreateTrafficSchedulers, schedulers(alloc)).ok());
     ASSERT_TRUE(call(&oo::Openolt::Stub::CreateTrafficSchedulers, schedulers(alloc)).ok());  // idempotent
     ASSERT_TRUE(call(&oo::Openolt::Stub::CreateTrafficQueues, queues(gem)).ok());
@@ -335,6 +333,44 @@ TEST_F(OpenOlt, ProvisionsTechProfileAndFlows) {
     ASSERT_TRUE(call(&oo::Openolt::Stub::ActivateOnu, onu).ok());
     ASSERT_TRUE(call(&oo::Openolt::Stub::CreateTrafficSchedulers, schedulers(alloc)).ok());
     ASSERT_TRUE(call(&oo::Openolt::Stub::CreateTrafficQueues, queues(gem)).ok());
+}
+
+TEST_F(OpenOlt, DownstreamQueuesAndFlowsWaitForTheTcont) {
+    auto onu = bring_up_onu();
+    const uint32_t alloc = 1024, gem = 1024;
+    auto down = flow(1, "downstream", gem);
+    down.mutable_classifier()->set_o_vid(101);
+    down.mutable_classifier()->set_pkt_tag_type("single_tag");
+    down.mutable_action()->mutable_cmd()->set_translate_outer_tag(true);
+    down.mutable_action()->set_o_vid(10);
+
+    // Queues and a flow ahead of the upstream scheduler are accepted...
+    ASSERT_TRUE(call(&oo::Openolt::Stub::CreateTrafficQueues, queues(gem)).ok());
+    auto st = call(&oo::Openolt::Stub::FlowAdd, down);
+    ASSERT_TRUE(st.ok()) << st.error_message();
+    oo::OnuPacket gq;
+    gq.set_intf_id(0);
+    gq.set_onu_id(1);
+    gq.set_gemport_id(gem);
+    oo::GemPortStatistics gs;
+    EXPECT_EQ(call(&oo::Openolt::Stub::GetGemPortStatistics, gq, &gs).error_code(), grpc::StatusCode::NOT_FOUND);
+
+    // ...and programmed with the T-CONT: the GEM port then carries the flow.
+    ASSERT_TRUE(call(&oo::Openolt::Stub::CreateTrafficSchedulers, schedulers(alloc)).ok());
+    ASSERT_TRUE(call(&oo::Openolt::Stub::GetGemPortStatistics, gq, &gs).ok());
+    EXPECT_EQ(call(&oo::Openolt::Stub::RemoveTrafficQueues, queues(gem)).error_code(),
+              grpc::StatusCode::FAILED_PRECONDITION);
+    ASSERT_TRUE(call(&oo::Openolt::Stub::FlowRemove, down).ok());
+    ASSERT_TRUE(call(&oo::Openolt::Stub::RemoveTrafficQueues, queues(gem)).ok());
+    ASSERT_TRUE(call(&oo::Openolt::Stub::RemoveTrafficSchedulers, schedulers(alloc)).ok());
+
+    // A flow removed while still waiting is gone for good.
+    ASSERT_TRUE(call(&oo::Openolt::Stub::CreateTrafficQueues, queues(gem)).ok());
+    ASSERT_TRUE(call(&oo::Openolt::Stub::FlowAdd, down).ok());
+    ASSERT_TRUE(call(&oo::Openolt::Stub::FlowRemove, down).ok());
+    ASSERT_TRUE(call(&oo::Openolt::Stub::CreateTrafficSchedulers, schedulers(alloc)).ok());
+    ASSERT_TRUE(call(&oo::Openolt::Stub::RemoveTrafficQueues, queues(gem)).ok());
+    ASSERT_TRUE(call(&oo::Openolt::Stub::DeleteOnu, onu).ok());
 }
 
 TEST_F(OpenOlt, RejectsUnknownTargets) {

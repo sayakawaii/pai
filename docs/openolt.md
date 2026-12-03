@@ -59,7 +59,7 @@ untouched.
 | `OmciMsgOut` | `pai_omci_send`; hex text (as VOLTHA's adapter sends it) is decoded, binary taken as is |
 | `CreateTrafficSchedulers` | per upstream scheduler: a DBA profile (GIR = fixed, CIR = assured, PIR = max, kbit/s; additional BW NA = non-assured, BestEffort / Auto = best effort) and a T-CONT with the Alloc-ID. Downstream schedulers are the switch's and are accepted without action |
 | `RemoveTrafficSchedulers` | remove T-CONT and profile (FAILED_PRECONDITION while GEM ports remain) |
-| `CreateTrafficQueues` | per GEM port ID: a bidirectional GEM port under the tech profile instance's T-CONT, `aes_encryption` = `ENCRYPTED` |
+| `CreateTrafficQueues` | per GEM port ID: a bidirectional GEM port under the tech profile instance's T-CONT, `aes_encryption` = `ENCRYPTED`. The adapter may set up a downstream flow first; GEM ports and flows that arrive before their T-CONT are kept and created with it |
 | `RemoveTrafficQueues` | remove the GEM port once both directions are gone (FAILED_PRECONDITION while flows remain) |
 | `GetGemPortStatistics` | GEM port counters |
 | `FlowAdd` / `FlowRemove` | PAI flows on the GEM port, below |
@@ -148,23 +148,59 @@ CLIENT=voltha OLTS=2 ONUS=128 PONS=4 VOLTCTL=voltctl GOPON_DIR=../gopon tests/e2
 ```
 
 Each ONU must reach `ACTIVE REACHABLE initial-mib-downloaded` (`ONU_DONE`
-picks another state). Two OLTs with 256 ONUs get there in about 45 s and
-the whole run takes about 75 s. Notes on the stack:
+picks another state). Two OLTs with 256 ONUs get there in about 30 s and
+the whole run takes about 55 s.
+
+With `ONOS=1` the stack adds ONOS (the `voltha-onos` image with the olt
+and sadis apps) and ofagent, and `check.sh` goes on to subscriber
+provisioning through `tests/e2e/voltha/onos.py`:
+
+- Setup keeps only the apps the olt app needs (the others install trap
+  flows VOLTHA cannot place), stops the olt app removing meters (VOLTHA's
+  meter statistics count no flows, so it would remove a bandwidth
+  profile's meter still in use) and pushes sadis entries: per OLT its
+  serial number and NNI, per UNI (`<ONU serial>-1`) S-tag 10 + OLT,
+  C-tag 100 + ONU, tech profile 64 and a `Default` bandwidth profile.
+- Once ONOS sees every UNI it provisions a subscriber on each
+  (`POST /onos/olt/oltapp/<device>/<port>`, 4 per second:
+  `ONOS_SUBSCRIBER_PACE`), waits for the olt app's 1 + 5 × ONUs flows per
+  OLT, 1 + 3 × ONUs of them on each OLT and 3 on each ONU in VOLTHA, then
+  removes the subscribers and waits until only the NNI LLDP and each
+  UNI's default EAPOL flow are left.
+
+```sh
+ONOS=1 CLIENT=voltha OLTS=2 ONUS=128 PONS=4 VOLTCTL=voltctl GOPON_DIR=../gopon tests/e2e/run.sh
+```
+
+Two OLTs with 256 subscribers take about 6 minutes, 2 × 16 about 75 s.
+Notes on the stack:
 
 - The openonu adapter only serves vendor IDs it is told to
   (`-allowed_onu_vendors`; the compose file lists the e2e fleet's).
 - Its initial MIB download starts by setting ONU2-G (G.988 9.1.2) current
-  connectivity mode, so the ONU must model ONU2-G attributes 11-14.
+  connectivity mode, so the ONU must model ONU2-G attributes 11-14; tech
+  profile configuration reads ONU2-G QoS configuration flexibility.
+- The adapter uses the T-CONTs, traffic schedulers and priority queues
+  the ONU creates itself (G.988 9.2.3, 9.11) and sets them rather than
+  creating them; `run.sh` starts the simulator fleet with
+  `onu_created_qos` for this, and with `optical_avc: false`, as the
+  simulator's per-cycle optical AVCs for its dashboard would flood the
+  adapter with unsolicited notifications.
 - rw-core queues logical port events for the SDN controller and blocks
   once 100 are pending. Without ONOS a grpcurl container
   (`change-events`) reads `ReceiveChangeEvents` in its place; without it,
   deleting a few dozen active ONUs hangs the core.
-- The openonu adapter starts a MIB audit timer (`-mib_audit_interval`,
-  300 s) when an ONU syncs and dereferences the ONU's state when it fires,
-  even if the ONU was deleted meanwhile; a stack kept up (`KEEP_STACK`)
-  that long after a delete loses the adapter to a nil pointer panic.
-
-Subscriber flows come from an SDN controller (ONOS) and are not part of
-this test; `pai-openolt-e2e` covers them.
+- A subscriber flow on an ONU takes several OMCI round trips, and both
+  adapters handle one ONU's flows in turn; the compose file raises
+  rw-core's internal and RPC timeouts so that a burst of them does not
+  expire and get reverted.
+- Released openonu adapters start a MIB audit timer when an ONU syncs and
+  dereference the ONU's state when it fires, even if the ONU was deleted
+  meanwhile, which panics the adapter. The compose file turns the audit
+  off (`OPENONU_MIB_AUDIT_INTERVAL`, default `0s`); set it with an
+  adapter image that checks for the deleted ONU (`VOLTHA_OPENONU_IMAGE`).
+- With many ONUs of one type starting their MIB upload at once, the
+  openonu adapter can fail on its shared MIB template ("Unlock of unlocked
+  RWMutex") and exit; this happened in one of several 2 × 128 runs.
 
 The protos are vendored unmodified under `third_party/voltha-protos`.

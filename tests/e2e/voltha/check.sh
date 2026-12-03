@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # Provisions every PAI OLT in VOLTHA and waits until VOLTHA reports the OLTs
 # active with their ports and every ONU through the openonu adapter's
-# initial MIB download. Run by tests/e2e/run.sh with CLIENT=voltha.
+# initial MIB download; with ONOS set, provisions a subscriber on every UNI
+# through ONOS and removes them again. Run by tests/e2e/run.sh with
+# CLIENT=voltha.
 #   check.sh <olt count> <ONUs per OLT> <PONs per OLT> <timeout s>
-# ONU_DONE overrides the "<oper status> <connect status> <reason>" an ONU
-# must reach, e.g. "ACTIVATING REACHABLE discovery-mibsync-complete" to stop
-# after the MIB upload.
+# ONU_DONE overrides the "<oper status> <connect status> <reason>" regex an
+# ONU must reach, e.g. "ACTIVATING REACHABLE discovery-mibsync-complete" to
+# stop after the MIB upload.
 set -euo pipefail
 
 OLTS="$1" ONUS="$2" PONS="$3" TIMEOUT="$4"
 VOLTCTL="${VOLTCTL:-voltctl}"
-ONU_DONE="${ONU_DONE:-ACTIVE REACHABLE initial-mib-downloaded}"
+# With ONOS the UNI's default EAPOL flow may already be on the ONU.
+ONU_DONE="${ONU_DONE:-ACTIVE REACHABLE (initial-mib-downloaded${ONOS:+|omci-flows-pushed})}"
 v() { "$VOLTCTL" -s "${VOLTHA_NBI:-localhost:55555}" "$@"; }
 deadline=$((SECONDS + TIMEOUT))
 expect_onus=$((OLTS * ONUS))
@@ -26,6 +29,10 @@ until [[ "$(v adapter list -q 2>/dev/null | wc -l)" -ge 2 ]]; do
   sleep 2
 done
 v adapter list
+
+onos() { python3 "$(dirname "$0")/onos.py" "$@"; }
+# sadis must know the OLTs and subscribers before their ports show up.
+[[ -z "${ONOS:-}" ]] || onos setup "$OLTS" "$ONUS"
 
 t0=$SECONDS
 olt_ids=()
@@ -50,7 +57,7 @@ last=""
 while :; do
   s="$(states)"
   olts_ok="$(grep -c '^openolt ACTIVE REACHABLE' <<<"$s" || true)"
-  onus_ok="$(grep -c "^brcm_openomci_onu $ONU_DONE\$" <<<"$s" || true)"
+  onus_ok="$(grep -cE "^brcm_openomci_onu $ONU_DONE\$" <<<"$s" || true)"
   summary="$(awk '$1 != "openolt"' <<<"$s" | sort | uniq -c | tr -s ' ' | paste -sd ';')"
   if [[ "$summary" != "$last" ]]; then
     echo "[$((SECONDS - t0))s] OLTs active $olts_ok/$OLTS, ONUs done $onus_ok/$expect_onus: ${summary:-no ONUs yet}"
@@ -76,6 +83,50 @@ print(sum(1 for d in json.load(sys.stdin) if d.get('parentId') == '$id'))")"
   [[ "$onus" == "$ONUS" ]] || fail "OLT $id has $onus ONUs, expected $ONUS"
 done
 echo "logical devices: $logical; each OLT: $PONS PON + 1 NNI ports active, $ONUS ONUs"
+
+# The ONOS olt app's flows over all OLTs: added, other.
+olt_flows() { onos flows | awk '{a += $2; o += $3} END {print a + 0, o + 0}'; }
+if [[ -n "${ONOS:-}" ]]; then
+  until [[ "$(onos devices | awk -v n="$ONUS" '$2 == "true" && $3 == n' | wc -l)" == "$OLTS" ]]; do
+    ((SECONDS < deadline)) || fail "ONOS does not see $OLTS OLTs with $ONUS UNIs: $(onos devices | paste -sd ';')"
+    sleep 3
+  done
+  echo "[$((SECONDS - t0))s] ONOS: $OLTS OLTs, $ONUS UNIs each; olt app flows (added, pending) $(olt_flows)"
+  onos subscribers add
+  # Per subscriber the olt app installs 5 flows (EAPOL, and the data path
+  # on the UNI and the NNI), VOLTHA places 3 on the OLT and 3 on the ONU.
+  last=""
+  until read -r added other < <(olt_flows) && ((other == 0 && added == OLTS * (1 + 5 * ONUS))); do
+    now="$(states | awk '$1 != "openolt" {print $4}' | sort | uniq -c | tr -s ' ' | paste -sd ';')"
+    [[ "$now" != "$last" ]] && echo "[$((SECONDS - t0))s] olt app flows (added, pending) $added $other; ONUs:${now}" && last="$now"
+    ((SECONDS < deadline)) || fail "olt app flows (added, pending): $(olt_flows)"
+    sleep 5
+  done
+  for id in "${olt_ids[@]}"; do
+    until [[ "$(v device flows -q "$id" | wc -l)" == $((1 + 3 * ONUS)) ]]; do
+      ((SECONDS < deadline)) || fail "OLT $id has $(v device flows -q "$id" | wc -l) flows, expected $((1 + 3 * ONUS))"
+      sleep 3
+    done
+  done
+  short=0
+  for id in $(v device list -f Type=brcm_openomci_onu -q); do
+    [[ "$(v device flows -q "$id" | wc -l)" == 3 ]] || short=$((short + 1))
+  done
+  ((short == 0)) || fail "$short ONUs without their 3 subscriber flows"
+  # The reason is the ONU's last flow operation: removing the default EAPOL
+  # flow after the subscriber's leaves some at omci-flows-deleted.
+  echo "[$((SECONDS - t0))s] $expect_onus subscribers provisioned: olt app flows $(olt_flows)," \
+    "$((1 + 3 * ONUS)) flows per OLT and 3 per ONU in VOLTHA; ONUs:" \
+    "$(states | awk '$1 != "openolt" {print $4}' | sort | uniq -c | tr -s ' ' | paste -sd ';')"
+  onos subscribers remove
+  # Left per OLT: the NNI LLDP trap and each UNI's default EAPOL trap.
+  until read -r added other < <(olt_flows) && ((other == 0 && added == OLTS * (1 + ONUS))); do
+    ((SECONDS < deadline)) || fail "after removal olt app flows (added, pending): $(olt_flows)"
+    sleep 3
+  done
+  echo "[$((SECONDS - t0))s] subscribers removed; olt app flows $(olt_flows) (NNI LLDP and default EAPOL)"
+fi
+[[ -z "${KEEP_DEVICES:-}" ]] || exit 0
 
 # Disable and delete through VOLTHA; the agent removes the ONUs on the chip.
 for id in "${olt_ids[@]}"; do
