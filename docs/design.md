@@ -366,6 +366,43 @@ wire) and which channel an ONU is on is the member holding its record; only
 the default member sends the Burst_Profile beacon, so unprovisioned ONUs
 are discovered once.
 
+## C northbound (`libpai_c`)
+
+`pai.h` exposes the core to languages that cannot import a C++ module. It is
+a thin layer over `Context`, not a second implementation:
+
+- **Types.** Values, attributes, notifications and status codes are the
+  driver header's. A C application and a C driver therefore share one
+  vocabulary, and `pai_attr_info` / `pai_attr_find` / `pai_stat_find` expose
+  the core's metadata table (name, value kind, flags) so bindings can be
+  generated or checked at run time.
+- **Validation.** `pai_create`, `pai_set` and `pai_get` go through the same
+  metadata checks as the C++ API. Standard attributes carry their kind in
+  the metadata; driver extensions (`PAI_ATTR_CUSTOM_RANGE_START` and up) do
+  not, so they go through `pai_set_custom` / `pai_get_custom` with the kind
+  spelled out.
+- **Errors.** Every call returns a `pai_status_t`; the message of the last
+  failure is kept per thread (`pai_last_error`), as `errno` is.
+- **Events.** `pai_open` subscribes to every notification and starts one
+  thread per handle that runs the context's loop. It moves events into a
+  bounded queue (65536; the oldest is dropped and counted in
+  `pai_events_dropped`). `pai_next_event` pops with a timeout, so Go
+  goroutines or Python threads poll without callbacks crossing the FFI. An
+  OMCI_RX payload is copied into the caller's buffer, and a buffer that is
+  too small returns `BUFFER_OVERFLOW` with the size needed, keeping the
+  event queued. `pai_set_event_mask` filters by notification type.
+- **Threads.** Object calls are safe from any thread (they reach the driver
+  directly, as `Context`'s synchronous methods do); one thread at a time
+  should drain events.
+- **Symbols.** Only `pai_*` is exported (linker version script); the C++
+  runtime of the core stays inside the library, so the caller needs no C++
+  toolchain.
+
+Not exposed: coroutine helpers (`Onu::activate`, `Onu::tune`, OMCI
+request/response matching). A C application drives the same state machine
+by setting `admin_state` / `channel_termination` and waiting for the
+notifications; the conformance specification defines both.
+
 ## Multiple OLT chips
 
 One `Context` per chip instance. The driver configuration selects the

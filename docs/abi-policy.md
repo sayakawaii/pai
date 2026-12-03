@@ -74,6 +74,13 @@ for LP64; a change that trips it is an ABI change and needs a major bump.
 - The core finds drivers through `$PAI_DRIVER_PATH`, then `<libdir>/pai`
   (`PAI_DRIVER_DIR` in the CMake package, `driverdir` in `pai-drv.pc`).
 
+### Northbound C API (`pai.h`, `libpai_c`)
+
+From 1.0 the same rules apply to `pai.h`: functions are only added, their
+signatures and the meaning of their status codes do not change, and the
+soname is `libpai_c.so.<major>`. Before 1.0 the soname carries the minor
+(`libpai_c.so.0.3`). Its structs are those of the driver header.
+
 ## Not covered
 
 The C++ northbound (`import pai`) is a source-level API. Applications

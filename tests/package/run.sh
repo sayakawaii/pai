@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Installs PAI from an existing build tree into a staging prefix, then builds
-# the example driver (C99, via CMake and via pkg-config) and the example
-# application against that prefix only, and runs the application on the
-# example driver.
+# the example driver (C99, via CMake and via pkg-config), the example
+# application and the C API examples against that prefix only, and runs them.
 #   tests/package/run.sh <build dir>
 set -euo pipefail
 
@@ -29,6 +28,15 @@ echo "$out"
 grep -qx 'vendor: Example' <<<"$out"
 grep -qx 'model: pci-0000:01:00.0' <<<"$out"
 "$WORK/app/pai-example-app" "$WORK/libpai_drv_skeleton_pc.so" | grep -qx 'vendor: Example'
+
+# The northbound C API, from C via pai.pc and from Python via ctypes.
+cc -std=c99 -pedantic -Wall -Werror $(pkg-config --cflags pai) "$SRC/examples/c/pai_info.c" \
+  $(pkg-config --libs pai) -Wl,-rpath,"$(pkg-config --variable=libdir pai)" -o "$WORK/pai-info"
+"$WORK/pai-info" "$WORK/drv/libpai_drv_skeleton.so" chip=c-api | grep -qx 'model: c-api'
+if [[ -f "$PREFIX/lib/pai/libpai_drv_vpai.so" ]] && command -v python3 >/dev/null; then
+  PAI_DRIVER_PATH="$PREFIX/lib/pai" PAI_C_LIBRARY="$PREFIX/lib/libpai_c.so" \
+    python3 "$SRC/examples/python/pai_bringup.py" | grep -q 'state O5'
+fi
 
 # The installed conformance runner finds the installed vpai and its fixture.
 if [[ -x "$PREFIX/bin/pai-conformance" ]]; then

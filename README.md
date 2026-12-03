@@ -6,7 +6,9 @@ ITU-T family (GPON, XG-PON, XGS-PON, NG-PON2) at the abstraction level of
 Broadcom BAL / OpenOLT: the driver runs activation, ranging, PLOAM, DBA and
 key exchange; the application manages objects and reacts to events.
 
-- Northbound: C++26 module `pai` with coroutines (`import pai;`).
+- Northbound: C++26 module `pai` with coroutines (`import pai;`), and a C
+  API ([`pai.h`](include/pai/pai.h), `libpai_c`) over it for Go, Python and
+  other languages with a C FFI.
 - Southbound: C99 header [`pai_drv.h`](include/pai/drv/pai_drv.h); a driver
   is a shared library exporting `pai_drv_get_api`, so vendors can stay on
   C or C++14/17.
@@ -37,12 +39,13 @@ suite (the Kafka end-to-end test adds what the simulator models):
 | Path | Content |
 | --- | --- |
 | `include/pai/drv/pai_drv.h` | driver ABI (C99) |
+| `include/pai/pai.h`, `src/capi/` | northbound C API (`libpai_c`) |
 | `modules/pai/` | the `pai` module interface |
 | `src/core/` | metadata, driver loading, validation, event dispatch |
 | `drivers/vpai/` | virtual chip driver (C++17) |
 | `tools/paictl/` | command line client |
 | `tests/` | unit, conformance, package, e2e |
-| `examples/` | minimal C99 driver and application, built against an install |
+| `examples/` | minimal C99 driver, C++ application, C and Python (ctypes) clients of the C API |
 | `docs/` | [driver spec](docs/spec.md), [design](docs/design.md), [object model](docs/object-model.md), [standards mapping](docs/standards-mapping.md), [SAI mapping](docs/sai-mapping.md), [ABI policy](docs/abi-policy.md), [conformance](docs/conformance.md), [ADRs](docs/adr) |
 
 ## Build
@@ -141,6 +144,35 @@ with the same compiler and with `CXX_EXTENSIONS OFF`. Complete examples are in
 [`examples/driver-skeleton`](examples/driver-skeleton) (C99) and
 [`examples/app`](examples/app), and `tests/package/run.sh` builds both
 against a staged install.
+
+### From C, Go or Python
+
+`libpai_c` wraps a `Context` behind an opaque handle. It reuses the driver
+header's types (`pai_attribute_t`, `pai_notification_t`, status codes), so
+the same metadata validation applies as in C++; notifications are pulled
+from a queue instead of awaited:
+
+```c
+pai_handle_t *h;
+pai_kv_t cfg[] = {{"transport", "loopback"}};
+pai_open("vpai", 1, cfg, &h);                 /* name or path of a driver */
+pai_create(h, PAI_OBJECT_TYPE_PON_PORT, pai_olt(h), 3, attrs, &pon);
+pai_notification_t ev;
+uint8_t omci[64];
+uint32_t len = sizeof omci;                   /* OMCI_RX payload lands here */
+while (pai_next_event(h, 1000, &ev, omci, &len) == PAI_STATUS_TIMEOUT) len = sizeof omci;
+printf("%s\n", pai_last_error());             /* per-thread, after a failure */
+pai_close(h);
+```
+
+```sh
+cc -std=c99 $(pkg-config --cflags pai) app.c $(pkg-config --libs pai)
+```
+
+[`examples/c/pai_info.c`](examples/c/pai_info.c) and
+[`examples/python/pai_bringup.py`](examples/python/pai_bringup.py) (ctypes,
+activates an ONU on the loopback) are complete. Go uses the same header via
+cgo.
 
 ## Writing a driver
 

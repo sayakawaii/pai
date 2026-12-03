@@ -46,6 +46,22 @@ target_compile_options(pai_core PRIVATE -Wall -Wextra)
 target_compile_definitions(pai_core PRIVATE
   PAI_DEFAULT_DRIVER_DIR="${CMAKE_INSTALL_FULL_LIBDIR}/pai")
 
+# Northbound C API (include/pai/pai.h) for applications in other languages.
+add_library(pai_c SHARED src/capi/pai_c.cpp)
+add_library(pai::c ALIAS pai_c)
+set_target_properties(pai_c PROPERTIES
+  EXPORT_NAME c
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON
+  VERSION ${PROJECT_VERSION}
+  SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR})
+target_compile_features(pai_c PRIVATE cxx_std_26)
+target_compile_options(pai_c PRIVATE -Wall -Wextra)
+target_link_libraries(pai_c PUBLIC pai::drv_abi PRIVATE pai::core)
+# pai_core is linked in whole; only the C entry points leave the library.
+target_link_options(pai_c PRIVATE "-Wl,--version-script=${PROJECT_SOURCE_DIR}/cmake/pai_c.map")
+set_property(TARGET pai_c APPEND PROPERTY LINK_DEPENDS ${PROJECT_SOURCE_DIR}/cmake/pai_c.map)
+
 if(PAI_BUILD_VPAI)
   add_subdirectory(drivers/vpai)
 endif()
@@ -59,7 +75,7 @@ if(PAI_BUILD_TESTS)
   add_subdirectory(tests)
 endif()
 
-install(TARGETS pai_core pai_drv_abi
+install(TARGETS pai_core pai_drv_abi pai_c
   EXPORT pai-targets
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -86,4 +102,5 @@ install(FILES ${PROJECT_BINARY_DIR}/paiConfig.cmake ${PROJECT_BINARY_DIR}/paiCon
 # pkg-config for driver vendors outside CMake: the ABI is a single C header.
 file(RELATIVE_PATH PAI_PC_TO_PREFIX ${CMAKE_INSTALL_FULL_LIBDIR}/pkgconfig ${CMAKE_INSTALL_PREFIX})
 configure_file(cmake/pai-drv.pc.in ${PROJECT_BINARY_DIR}/pai-drv.pc @ONLY)
-install(FILES ${PROJECT_BINARY_DIR}/pai-drv.pc DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+configure_file(cmake/pai.pc.in ${PROJECT_BINARY_DIR}/pai.pc @ONLY)
+install(FILES ${PROJECT_BINARY_DIR}/pai-drv.pc ${PROJECT_BINARY_DIR}/pai.pc DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)

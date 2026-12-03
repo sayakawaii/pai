@@ -54,6 +54,28 @@ if(PAI_BUILD_VPAI)
   endforeach()
 endif()
 
+if(PAI_BUILD_VPAI)
+  # The northbound C API from a plain C99 program.
+  add_executable(pai_capi_test unit/capi_test.c)
+  set_target_properties(pai_capi_test PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+  target_compile_options(pai_capi_test PRIVATE -Wall -Wextra -Werror -pedantic)
+  target_include_directories(pai_capi_test PRIVATE ${PROJECT_SOURCE_DIR}/drivers/vpai)
+  target_link_libraries(pai_capi_test PRIVATE pai::c)
+  add_dependencies(pai_capi_test pai_drv_vpai)
+  add_test(NAME capi_loopback COMMAND pai_capi_test)
+  set_tests_properties(capi_loopback PROPERTIES LABELS unit TIMEOUT 60
+    ENVIRONMENT "PAI_DRIVER_PATH=$<TARGET_FILE_DIR:pai_drv_vpai>")
+
+  find_package(Python3 COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME capi_python_example
+      COMMAND Python3::Interpreter ${PROJECT_SOURCE_DIR}/examples/python/pai_bringup.py)
+    set_tests_properties(capi_python_example PROPERTIES LABELS unit TIMEOUT 60
+      PASS_REGULAR_EXPRESSION "state O5"
+      ENVIRONMENT "PAI_DRIVER_PATH=$<TARGET_FILE_DIR:pai_drv_vpai>;PAI_C_LIBRARY=$<TARGET_FILE:pai_c>")
+  endif()
+endif()
+
 if(PAI_BUILD_TOOLS AND PAI_BUILD_VPAI)
   add_test(NAME paictl_loopback_bringup
     COMMAND paictl bringup --driver $<TARGET_FILE:pai_drv_vpai> -c transport=loopback -c omci.format=g988 -c loopback.onus=64

@@ -1,0 +1,10 @@
+prefix=${pcfiledir}/@PAI_PC_TO_PREFIX@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+driverdir=${prefix}/@CMAKE_INSTALL_LIBDIR@/pai
+
+Name: pai
+Description: PAI northbound C API (libpai_c), for applications outside C++
+Version: @PROJECT_VERSION@
+Cflags: -I${includedir}
+Libs: -L${libdir} -lpai_c
