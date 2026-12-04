@@ -104,7 +104,35 @@ void HostPath::on_packet(std::function<void(const Packet&)> callback) {
     callback_ = std::move(callback);
 }
 
-pai_status_t HostPath::add_locked(const Rule& rule, RuleId* id) {
+std::optional<InSwitch> HostPath::in_switch(const Rule& r) const {
+    if (r.side != Side::Subscriber || !r.scope) return std::nullopt;
+    const UniBinding* first = nullptr;
+    const UniBinding* exact = nullptr;
+    const UniBinding* wide = nullptr;
+    for (const auto& b : bindings_) {
+        if (b.gem_port != r.scope) continue;
+        if (!first) first = &b;
+        if (b.vid == r.match.outer_vid) exact = &b;
+        if (b.vid == PAI_VLAN_ANY) wide = &b;
+    }
+    if (!first) return std::nullopt;
+    const UniBinding* b = exact ? exact : wide;
+    const uint16_t line = b && b->line_vid != PAI_VLAN_ANY ? b->line_vid : r.match.outer_vid;
+    InSwitch s{.pon_port = first->pon_port};
+    if (first->internal_tag) {
+        s.outer_vid = first->internal_tag;
+        s.inner_vid = line;
+        return s;
+    }
+    if (line > 4094) return std::nullopt;
+    const auto* owner = by_line(first->pon_port, line);
+    if (!owner || owner->gem_port != r.scope) return std::nullopt;
+    s.outer_vid = line;
+    return s;
+}
+
+pai_status_t HostPath::place(Rule rule, Installed& in) {
+    rule.in_switch = in_switch(rule);
     pai_status_t rc = PAI_STATUS_NOT_SUPPORTED;
     for (auto* b : backends_) {
         if (!b->lifts(rule.side)) continue;
@@ -112,11 +140,33 @@ pai_status_t HostPath::add_locked(const Rule& rule, RuleId* id) {
         rc = b->add(rule, &handle);
         if (rc == PAI_STATUS_NOT_SUPPORTED) continue;
         if (rc != PAI_STATUS_SUCCESS) return rc;
-        *id = next_++;
-        rules_[*id] = {b, handle};
+        in = {b, handle, std::move(rule)};
         return PAI_STATUS_SUCCESS;
     }
     return rc;
+}
+
+pai_status_t HostPath::add_locked(const Rule& rule, RuleId* id) {
+    Installed in{};
+    if (auto rc = place(rule, in); rc != PAI_STATUS_SUCCESS) return rc;
+    *id = next_++;
+    rules_[*id] = std::move(in);
+    return PAI_STATUS_SUCCESS;
+}
+
+void HostPath::replace_gem_rules(pai_object_id_t gem_port) {
+    for (auto& [id, in] : rules_) {
+        if (in.rule.side != Side::Subscriber || in.rule.scope != gem_port) continue;
+        if (in.backend && (!in.backend->lifts_in_switch() || in_switch(in.rule) == in.rule.in_switch)) continue;
+        if (in.backend) in.backend->remove(in.handle);
+        Installed fresh{};
+        if (place(in.rule, fresh) == PAI_STATUS_SUCCESS) {
+            in = std::move(fresh);
+        } else {
+            in.backend = nullptr;
+            ++counters_.unplaced;
+        }
+    }
 }
 
 pai_status_t HostPath::add(const Rule& rule, RuleId* id) {
@@ -134,7 +184,7 @@ pai_status_t HostPath::add(std::span<const Rule> rules, std::vector<RuleId>* ids
         if (auto rc = add_locked(r, &id); rc != PAI_STATUS_SUCCESS) {
             for (auto it = added.rbegin(); it != added.rend(); ++it) {
                 auto& in = rules_.at(*it);
-                in.backend->remove(in.handle);
+                if (in.backend) in.backend->remove(in.handle);
                 rules_.erase(*it);
             }
             return rc;
@@ -149,7 +199,8 @@ pai_status_t HostPath::remove(RuleId id) {
     std::lock_guard lk(m_);
     auto it = rules_.find(id);
     if (it == rules_.end()) return PAI_STATUS_ITEM_NOT_FOUND;
-    if (auto rc = it->second.backend->remove(it->second.handle); rc != PAI_STATUS_SUCCESS) return rc;
+    if (it->second.backend)
+        if (auto rc = it->second.backend->remove(it->second.handle); rc != PAI_STATUS_SUCCESS) return rc;
     rules_.erase(it);
     return PAI_STATUS_SUCCESS;
 }
@@ -165,12 +216,46 @@ pai_status_t HostPath::bind_uni(const UniBinding& b) {
             return PAI_STATUS_ITEM_ALREADY_EXISTS;
     }
     bindings_.push_back(b);
+    replace_gem_rules(b.gem_port);
     return PAI_STATUS_SUCCESS;
+}
+
+void HostPath::unbind_uni(pai_object_id_t gem_port, uint16_t vid) {
+    std::lock_guard lk(m_);
+    std::erase_if(bindings_, [&](const UniBinding& b) { return b.gem_port == gem_port && b.vid == vid; });
+    replace_gem_rules(gem_port);
 }
 
 void HostPath::unbind_gem_port(pai_object_id_t gem_port) {
     std::lock_guard lk(m_);
     std::erase_if(bindings_, [&](const UniBinding& b) { return b.gem_port == gem_port; });
+}
+
+namespace {
+
+void set_vid(std::vector<uint8_t>& f, uint16_t vid) {
+    f[14] = static_cast<uint8_t>((f[14] & 0xF0) | (vid >> 8));
+    f[15] = static_cast<uint8_t>(vid);
+}
+
+}  // namespace
+
+// A frame as it crossed the switch back to how it was on the PON: the line
+// VID popped or translated back to the subscriber VID.
+const UniBinding* HostPath::from_line(pai_object_id_t gem_port, std::vector<uint8_t>& frame) const {
+    const uint16_t outer = outer_vid(frame);
+    if (outer > 4094) return nullptr;
+    for (const auto& b : bindings_) {
+        if (b.gem_port != gem_port || b.line_vid != outer || b.vid == outer || b.vid == PAI_VLAN_ANY) continue;
+        if (b.line_push)
+            frame.erase(frame.begin() + 12, frame.begin() + 16);
+        else if (b.vid <= 4094)
+            set_vid(frame, b.vid);
+        else
+            continue;
+        return &b;
+    }
+    return nullptr;
 }
 
 const UniBinding* HostPath::by_gem(pai_object_id_t gem_port, uint16_t vid) const {
@@ -224,6 +309,7 @@ void HostPath::deliver(Backend* from, Lifted&& l) {
                 // The internal tag is the PON MAC's, not part of the frame.
                 if (b->internal_tag && b->internal_tag == l.line_vid && outer_vid(l.frame) == l.line_vid)
                     l.frame.erase(l.frame.begin() + 12, l.frame.begin() + 16);
+                if (const auto* lb = from_line(b->gem_port, l.frame)) s.uni = lb->uni;
             } else {
                 ++counters_.unresolved;
                 return;
@@ -243,12 +329,18 @@ pai_status_t HostPath::send_to_subscriber(pai_object_id_t gem_port, std::span<co
     to.gem_port = gem_port;
     {
         std::lock_guard lk(m_);
+        const uint16_t vid = outer_vid(frame);
+        const UniBinding *exact = nullptr, *wide = nullptr;
         for (const auto& b : bindings_) {
             if (b.gem_port != gem_port) continue;
             to.pon_port = b.pon_port;
-            to.line_vid = b.line_vid;
             to.internal_tag = b.internal_tag;
-            break;
+            if (b.vid == vid) exact = &b;
+            if (b.vid == PAI_VLAN_ANY) wide = &b;
+        }
+        if (const auto* b = exact ? exact : wide) {
+            to.line_vid = b->line_vid;
+            to.line_push = b->line_push;
         }
     }
     pai_status_t rc = PAI_STATUS_NOT_SUPPORTED;

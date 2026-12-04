@@ -135,12 +135,29 @@ std::vector<Classifier> classifiers(const Match& m) {
 }
 
 // More specific rules first, in the switch and when a lifted frame is
-// matched again.
+// matched again: a GEM port's (placed by its tags) before a PON port's.
 uint32_t specificity(const Rule& r) {
     uint32_t s = 0;
     if (r.match.outer_vid != PAI_VLAN_ANY) s += 2;
     if (r.side == Side::Uplink ? r.uplink_port != kAllUplinks : r.scope != PAI_NULL_OBJECT_ID) s += 1;
+    if (r.in_switch) s += 4;
     return s;
+}
+
+// VID of the second tag, PAI_VLAN_UNTAGGED if there is none.
+uint16_t inner_vid(std::span<const uint8_t> f) {
+    if (outer_vid(f) == PAI_VLAN_UNTAGGED || f.size() < 22) return PAI_VLAN_UNTAGGED;
+    return outer_vid(f.subspan(4));
+}
+
+// Whether a frame read from a netdev is one the rule lifts.
+bool lifts_frame(const Rule& r, std::span<const uint8_t> frame) {
+    if (!r.in_switch) return matches(r.match, frame);
+    if (outer_vid(frame) != r.in_switch->outer_vid) return false;
+    if (r.in_switch->inner_vid != PAI_VLAN_ANY && inner_vid(frame) != r.in_switch->inner_vid) return false;
+    Match m = r.match;
+    m.outer_vid = PAI_VLAN_ANY;
+    return matches(m, frame);
 }
 
 bool netdev_up(const std::string& name) {
@@ -338,7 +355,8 @@ pai_status_t SaiBackend::start() {
     for (auto f : {SAI_ACL_TABLE_ATTR_FIELD_ETHER_TYPE, SAI_ACL_TABLE_ATTR_FIELD_IP_PROTOCOL,
                    SAI_ACL_TABLE_ATTR_FIELD_L4_SRC_PORT, SAI_ACL_TABLE_ATTR_FIELD_L4_DST_PORT,
                    SAI_ACL_TABLE_ATTR_FIELD_ICMPV6_TYPE, SAI_ACL_TABLE_ATTR_FIELD_OUTER_VLAN_ID,
-                   SAI_ACL_TABLE_ATTR_FIELD_PACKET_VLAN, SAI_ACL_TABLE_ATTR_FIELD_IN_PORTS}) {
+                   SAI_ACL_TABLE_ATTR_FIELD_INNER_VLAN_ID, SAI_ACL_TABLE_ATTR_FIELD_PACKET_VLAN,
+                   SAI_ACL_TABLE_ATTR_FIELD_IN_PORTS}) {
         auto a = attr(f);
         a.value.booldata = true;
         t.push_back(a);
@@ -403,6 +421,11 @@ pai_status_t SaiBackend::entries(const Rule& r, uint64_t trap, std::vector<uint6
         } else if (auto it = cfg_.uplinks.find(r.uplink_port); it != cfg_.uplinks.end()) {
             ports.push_back(it->second.sai_port);
         }
+    } else if (r.in_switch) {
+        if (auto it = cfg_.pon_ports.find(r.in_switch->pon_port); it != cfg_.pon_ports.end())
+            ports.push_back(it->second.sai_port);
+        // Only one tag under the internal tag is not an ACL field.
+        if (r.in_switch->inner_vid == PAI_VLAN_UNTAGGED) return PAI_STATUS_NOT_SUPPORTED;
     } else if (r.scope == PAI_NULL_OBJECT_ID) {
         for (const auto& [pon, p] : cfg_.pon_ports) ports.push_back(p.sai_port);
     } else if (auto it = cfg_.pon_ports.find(r.scope); it != cfg_.pon_ports.end()) {
@@ -440,16 +463,21 @@ pai_status_t SaiBackend::entries(const Rule& r, uint64_t trap, std::vector<uint6
         field16(SAI_ACL_ENTRY_ATTR_FIELD_L4_SRC_PORT, c.l4_src);
         field16(SAI_ACL_ENTRY_ATTR_FIELD_L4_DST_PORT, c.l4_dst);
         field8(SAI_ACL_ENTRY_ATTR_FIELD_ICMPV6_TYPE, c.icmp6_type);
-        if (r.match.outer_vid == PAI_VLAN_UNTAGGED) {
+        auto vid = [&](sai_attr_id_t id, uint16_t v) {
+            auto& f = add(id).value.aclfield;
+            f.enable = true;
+            f.data.u16 = v;
+            f.mask.u16 = 0x0FFF;
+        };
+        const uint16_t outer = r.in_switch ? r.in_switch->outer_vid : r.match.outer_vid;
+        if (outer == PAI_VLAN_UNTAGGED) {
             auto& f = add(SAI_ACL_ENTRY_ATTR_FIELD_PACKET_VLAN).value.aclfield;
             f.enable = true;
             f.data.s32 = SAI_PACKET_VLAN_UNTAG;
-        } else if (r.match.outer_vid != PAI_VLAN_ANY) {
-            auto& f = add(SAI_ACL_ENTRY_ATTR_FIELD_OUTER_VLAN_ID).value.aclfield;
-            f.enable = true;
-            f.data.u16 = r.match.outer_vid;
-            f.mask.u16 = 0x0FFF;
+        } else if (outer != PAI_VLAN_ANY) {
+            vid(SAI_ACL_ENTRY_ATTR_FIELD_OUTER_VLAN_ID, outer);
         }
+        if (r.in_switch && r.in_switch->inner_vid <= 4094) vid(SAI_ACL_ENTRY_ATTR_FIELD_INNER_VLAN_ID, r.in_switch->inner_vid);
         auto& in = add(SAI_ACL_ENTRY_ATTR_FIELD_IN_PORTS).value.aclfield;
         in.enable = true;
         in.data.objlist = {static_cast<uint32_t>(ports.size()), ports.data()};
@@ -567,18 +595,17 @@ pai_status_t SaiBackend::send_to_subscriber(const Downstream& to, std::span<cons
         const uint8_t tag[4] = {0x81, 0x00, static_cast<uint8_t>(vid >> 8), static_cast<uint8_t>(vid)};
         f.insert(f.begin() + 12, tag, tag + 4);
     };
-    if (to.internal_tag) {
-        push(to.internal_tag);
-    } else if (to.line_vid <= 4094) {
-        if (outer_vid(f) == PAI_VLAN_UNTAGGED) {
+    if (to.line_vid > 4094 && !to.internal_tag) return PAI_STATUS_NOT_SUPPORTED;
+    if (to.line_vid <= 4094) {
+        const uint16_t outer = outer_vid(f);
+        if (outer == PAI_VLAN_UNTAGGED || to.line_push) {
             push(to.line_vid);
-        } else {
+        } else if (outer != to.line_vid) {
             f[14] = static_cast<uint8_t>((f[14] & 0xF0) | (to.line_vid >> 8));
             f[15] = static_cast<uint8_t>(to.line_vid);
         }
-    } else {
-        return PAI_STATUS_NOT_SUPPORTED;
     }
+    if (to.internal_tag) push(to.internal_tag);
     return write(nd->fd, f);
 }
 
@@ -635,8 +662,10 @@ void SaiBackend::received(const Netdev& nd, std::vector<uint8_t>&& frame) {
             const auto& r = in.rule;
             if (r.side != nd.side || r.action == Action::Drop) continue;
             if (nd.side == Side::Uplink && r.uplink_port != kAllUplinks && r.uplink_port != nd.uplink) continue;
-            if (nd.side == Side::Subscriber && r.scope && r.scope != nd.pon_port) continue;
-            if (!matches(r.match, frame)) continue;
+            if (nd.side == Side::Subscriber &&
+                (r.in_switch ? r.in_switch->pon_port != nd.pon_port : r.scope && r.scope != nd.pon_port))
+                continue;
+            if (!lifts_frame(r, frame)) continue;
             if (!best || specificity(r) > specificity(best->rule)) {
                 best = &in;
                 handle = h;

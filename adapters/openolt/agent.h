@@ -28,17 +28,24 @@ struct Options {
     std::string device_id;
     std::string serial_number;  // DeviceInfo.device_serial_number; device_id if empty
     // The switch behind the PON MAC, through SAI, for NNI traps and
-    // UplinkPacketOut; none when `library` is empty.
-    struct SaiNni {
-        uint32_t intf = 0;  // OpenOLT NNI intf_id
+    // UplinkPacketOut, and for subscriber traps on the PON ports it faces;
+    // none when `library` is empty.
+    struct SaiPort {
+        uint32_t intf = 0;  // OpenOLT NNI or PON intf_id
         uint32_t lane = 0;  // a hardware lane of its SAI port
-        std::string netdev; // host interface name; "nni<intf>" if empty
+        std::string netdev; // host interface name; "nni<intf>" / "pon<intf>" if empty
     };
     struct Sai {
         std::string library;
         std::vector<std::pair<std::string, std::string>> profile;
-        std::vector<SaiNni> nni;
+        std::vector<SaiPort> nni;
+        std::vector<SaiPort> pon;
     } sai;
+    // Where subscriber traps are placed: the PON MAC (PAI traps) or the
+    // switch on the ports of sai.pon, which tells GEM ports apart by the
+    // internal tag the agent gives each. Auto: the PON MAC when the driver
+    // has traps, else the switch.
+    enum class SubscriberTraps { Auto, Pon, Switch } subscriber_traps = SubscriberTraps::Auto;
 };
 
 class Agent final : public ::openolt::Openolt::Service {

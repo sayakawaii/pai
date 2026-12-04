@@ -191,7 +191,7 @@ typedef struct pai_u8_list_t {
 } pai_u8_list_t;
 
 typedef struct pai_serial_number_t {
-    uint8_t vendor_id[4]; /* ASCII, e.g. "ALCL" */
+    uint8_t vendor_id[4]; /* ASCII, e.g. "ABCD" */
     uint8_t vssn[4];
 } pai_serial_number_t;
 
@@ -301,8 +301,10 @@ typedef enum pai_gem_port_attr_t {
     /* u16 CS: VID of a tag the PON MAC pushes as the outermost tag on every
      * upstream frame of this GEM port towards the switch, and expects and
      * removes downstream; identifies the GEM port to the switch when several
-     * share a line VID. 0 = none, else 1..4094, unique per PON port. Optional
-     * (query_attr_capability).                                       (0.4) */
+     * share a line VID (N:1). The switch then classifies the GEM port's
+     * frames: those no flow of it matches pass unchanged, and its downstream
+     * flows need only be unique on the GEM port. 0 = none, else 1..4094,
+     * unique per PON port. Optional (query_attr_capability).          (0.4) */
     PAI_GEM_PORT_ATTR_INTERNAL_TAG = 5,
     PAI_GEM_PORT_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
 } pai_gem_port_attr_t;

@@ -60,6 +60,17 @@ struct Match {
     std::optional<uint16_t> l4_port;
 };
 
+// How the frames of a GEM-port rule look in the switch: on the PON port's
+// switch port, outermost the GEM port's internal tag or its line VID, and
+// under an internal tag the line VID (PAI_VLAN_ANY: any, PAI_VLAN_UNTAGGED:
+// none).
+struct InSwitch {
+    pai_object_id_t pon_port = PAI_NULL_OBJECT_ID;
+    uint16_t outer_vid = PAI_VLAN_ANY;
+    uint16_t inner_vid = PAI_VLAN_ANY;
+    bool operator==(const InSwitch&) const = default;
+};
+
 struct Rule {
     Side side = Side::Subscriber;
     Match match;
@@ -69,6 +80,10 @@ struct Rule {
     uint32_t uplink_port = kAllUplinks;
     Action action = Action::Trap;
     std::optional<uint32_t> rate_pps;
+    // Set by HostPath on a rule scoped to a GEM port from its UNI bindings,
+    // for backends that lift in the switch; kept up to date as bindings
+    // change.
+    std::optional<InSwitch> in_switch;
 };
 
 using RuleId = uint64_t;
@@ -93,7 +108,10 @@ struct Packet {
 // Which UNI of an ONU a GEM port carries, for which subscriber VID; and,
 // for a backend that lifts subscriber frames in the switch, how the switch
 // tells the GEM port apart: its line VID on the PON port (1:1 VLANs) or its
-// internal tag (PAI_GEM_PORT_ATTR_INTERNAL_TAG, N:1 VLANs).
+// internal tag (PAI_GEM_PORT_ATTR_INTERNAL_TAG, N:1 VLANs). Frames of `vid`
+// cross the switch with `line_vid` pushed over them (line_push) or with
+// their tag translated to it; HostPath undoes that on lifted frames and does
+// it on frames sent through the switch.
 struct UniBinding {
     pai_object_id_t pon_port = PAI_NULL_OBJECT_ID;
     pai_object_id_t onu = PAI_NULL_OBJECT_ID;
@@ -102,7 +120,8 @@ struct UniBinding {
     uint32_t uni = 0;
     uint16_t vid = PAI_VLAN_ANY;       // subscriber VID on the PON
     uint16_t line_vid = PAI_VLAN_ANY;  // VID the switch sees, if unique to this GEM port
-    uint16_t internal_tag = 0;         // 0: none
+    bool line_push = false;
+    uint16_t internal_tag = 0;         // 0: none; the same on every binding of the GEM port
 };
 
 // A frame a backend lifted. Backends that know the GEM port set it; others
@@ -126,7 +145,10 @@ struct Lifted {
 struct Downstream {
     pai_object_id_t pon_port = PAI_NULL_OBJECT_ID;
     pai_object_id_t gem_port = PAI_NULL_OBJECT_ID;
-    uint16_t line_vid = PAI_VLAN_ANY;  // PAI_VLAN_ANY: not unique to the GEM port
+    // From the binding for the frame's outer VID: the frame crosses the
+    // switch with line_vid pushed (line_push) or its tag rewritten to it.
+    uint16_t line_vid = PAI_VLAN_ANY;  // PAI_VLAN_ANY: none
+    bool line_push = false;
     uint16_t internal_tag = 0;
 };
 
@@ -136,6 +158,8 @@ public:
     virtual ~Backend() = default;
     virtual const char* name() const = 0;
     virtual bool lifts(Side side) const = 0;
+    // Whether subscriber rules depend on Rule::in_switch.
+    virtual bool lifts_in_switch() const { return false; }
     // PAI_STATUS_NOT_SUPPORTED when this backend cannot honour the rule as
     // asked; it must not install a wider one.
     virtual pai_status_t add(const Rule& rule, uint64_t* handle) = 0;
@@ -179,6 +203,7 @@ private:
 struct Counters {
     uint64_t delivered = 0;
     uint64_t unresolved = 0;  // no rule or no GEM port for the frame
+    uint64_t unplaced = 0;    // rules no backend took again after a binding change
 };
 
 class HostPath {
@@ -200,7 +225,10 @@ public:
     pai_status_t remove(RuleId id);
 
     // One binding per (GEM port, VID); internal tags unique per PON port.
+    // Rules on the GEM port are placed again when how its frames look in
+    // the switch changes.
     pai_status_t bind_uni(const UniBinding& binding);
+    void unbind_uni(pai_object_id_t gem_port, uint16_t vid);
     void unbind_gem_port(pai_object_id_t gem_port);
 
     pai_status_t send_to_subscriber(pai_object_id_t gem_port, std::span<const uint8_t> frame);
@@ -213,13 +241,18 @@ public:
 
 private:
     struct Installed {
-        Backend* backend;
+        Backend* backend;  // null: no backend accepts it as bindings stand
         uint64_t handle;
+        Rule rule;
     };
+    pai_status_t place(Rule rule, Installed& in);
     pai_status_t add_locked(const Rule& rule, RuleId* id);
+    void replace_gem_rules(pai_object_id_t gem_port);
+    std::optional<InSwitch> in_switch(const Rule& rule) const;
     void deliver(Backend* from, Lifted&& l);
     const UniBinding* by_gem(pai_object_id_t gem_port, uint16_t vid) const;
     const UniBinding* by_line(pai_object_id_t pon_port, uint16_t vid) const;
+    const UniBinding* from_line(pai_object_id_t gem_port, std::vector<uint8_t>& frame) const;
 
     std::vector<Backend*> backends_;
     mutable std::mutex m_;

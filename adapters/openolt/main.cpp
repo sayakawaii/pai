@@ -33,7 +33,11 @@ void usage(const char* argv0) {
                  "  --sai-library LIB   SAI implementation for NNI traps and UplinkPacketOut\n"
                  "  --sai-profile K=V[,K=V]  SAI profile values, repeatable\n"
                  "  --sai-nni I=LANE[:NETDEV]  NNI I is the SAI port with hardware lane LANE, its\n"
-                 "                      host interface NETDEV (default nni<I>); repeatable\n",
+                 "                      host interface NETDEV (default nni<I>); repeatable\n"
+                 "  --sai-pon I=LANE[:NETDEV]  PON port I faces the SAI port with lane LANE, its host\n"
+                 "                      interface NETDEV (default pon<I>); repeatable\n"
+                 "  --subscriber-traps pon|switch  where subscriber traps go (default: pon when the\n"
+                 "                      driver has traps, else switch)\n",
                  argv0);
 }
 
@@ -47,7 +51,7 @@ void split_kv(const std::string& list, std::vector<std::pair<std::string, std::s
     }
 }
 
-bool parse_nni(const std::string& s, pai::openolt::Options::SaiNni& out) {
+bool parse_port(const std::string& s, pai::openolt::Options::SaiPort& out) {
     const auto eq = s.find('=');
     if (eq == std::string::npos) return false;
     const auto colon = s.find(':', eq);
@@ -104,13 +108,21 @@ int main(int argc, char** argv) {
             opt.sai.library = value();
         } else if (arg == "--sai-profile") {
             split_kv(value(), opt.sai.profile);
-        } else if (arg == "--sai-nni") {
-            pai::openolt::Options::SaiNni n;
-            if (!parse_nni(value(), n)) {
+        } else if (arg == "--sai-nni" || arg == "--sai-pon") {
+            pai::openolt::Options::SaiPort p;
+            if (!parse_port(value(), p)) {
                 usage(argv[0]);
                 return 2;
             }
-            opt.sai.nni.push_back(n);
+            (arg == "--sai-nni" ? opt.sai.nni : opt.sai.pon).push_back(p);
+        } else if (arg == "--subscriber-traps") {
+            const auto v = value();
+            if (v != "pon" && v != "switch") {
+                usage(argv[0]);
+                return 2;
+            }
+            opt.subscriber_traps = v == "pon" ? pai::openolt::Options::SubscriberTraps::Pon
+                                              : pai::openolt::Options::SubscriberTraps::Switch;
         } else if (arg == "--pon-ports") {
             opt.pon_ports = static_cast<uint32_t>(std::stoul(value()));
         } else if (arg == "--nni-ports") {

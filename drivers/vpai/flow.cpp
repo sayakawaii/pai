@@ -2,8 +2,9 @@
 // Flows: IEEE 802.1Q classifiers and outer-tag operations bound to GEM ports,
 // plus the GEM port's SAI bridge port binding.
 //
-// vpai has no data plane, so a flow is validated and kept but moves no
-// frames. Validation is what a real OLT's classifier tables would enforce:
+// Flows move frames only between GEM ports and a PON port's netdev towards
+// the switch, when one is configured (switchport.cpp); otherwise they are
+// validated and kept. Validation is what a real OLT's classifier tables would enforce:
 // value ranges, actions that make sense for the match, the GEM port being
 // able to carry the direction, and no two flows claiming the same frames.
 #include <algorithm>
@@ -103,8 +104,11 @@ const FlowObj* Driver::flow_conflict(const GemObj& gem, const FlowObj& f) const 
                 if (const auto* c = check(gems_.at(g))) return c;
         return nullptr;
     }
+    // The internal tag selects its GEM port before any classifier (S-8.14).
+    if (gem.internal_tag) return check(gem);
     for (const auto& [_, g] : pons_.at(onu.pon).gem_ids)
-        if (const auto* c = check(gems_.at(g))) return c;
+        if (!gems_.at(g).internal_tag)
+            if (const auto* c = check(gems_.at(g))) return c;
     return nullptr;
 }
 

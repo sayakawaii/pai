@@ -15,6 +15,7 @@ add_library(pai_drv_vpai SHARED
   flow.cpp
   hostpath.cpp
   protection.cpp
+  switchport.cpp
   twdm.cpp
   warm.cpp)
 set_target_properties(pai_drv_vpai PROPERTIES

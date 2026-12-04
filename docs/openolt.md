@@ -24,6 +24,8 @@ pai-openolt-agent --listen 0.0.0.0:9191 --driver vpai \
 | `--sai-library` | | SAI library (`.so`) of the switch behind the PON ports; enables the switch side of the host path |
 | `--sai-profile K=V[,K=V]` | | SAI service profile (key / value pairs the library reads at switch creation), repeatable |
 | `--sai-nni I=LANE[:NETDEV]` | | NNI `I` is the SAI port with lane `LANE`, its host interface netdev `NETDEV` (default `nni<I>`), repeatable |
+| `--sai-pon I=LANE[:NETDEV]` | | PON port `I` is the SAI port with lane `LANE`, its host interface netdev `NETDEV` (default `pon<I>`), repeatable |
+| `--subscriber-traps pon\|switch` | `pon` if the driver has traps, else `switch` when `--sai-pon` is given | where subscriber frames (DHCP, EAPOL, ...) are lifted. `switch` gives every GEM port an internal tag (lowest free VID per PON port) and binds it, with the line VID of each upstream flow that pushes or translates a tag, to its UNI |
 
 The driver must carry G.988 binary OMCI (`PAI_OLT_ATTR_OMCI_FORMAT`); the
 agent refuses to start otherwise, since OpenOLT passes OMCI through

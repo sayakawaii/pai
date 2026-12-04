@@ -251,6 +251,43 @@ TEST_F(SaiBackendTest, SubscriberFramesResolveByLineVidOrInternalTag) {
     EXPECT_EQ(hp_->send_to_subscriber(99, frame({}, 0x8863)), PAI_STATUS_NOT_SUPPORTED);
 }
 
+TEST_F(SaiBackendTest, GemPortRulesMatchTheInternalTagAndLineVid) {
+    // N:1: GEM ports 8 and 9 tagged 4005 and 4006, both with C-tag 100 under
+    // S-tag 11 pushed by their upstream flows.
+    for (auto [gem, tag] : {std::pair<pai_object_id_t, uint16_t>{8, 4005}, {9, 4006}}) {
+        ASSERT_EQ(hp_->bind_uni({.pon_port = kPon, .onu = gem + 10, .gem_port = gem, .gem_id = uint16_t(1000 + gem),
+                                 .uni = 0, .internal_tag = tag}),
+                  PAI_STATUS_SUCCESS);
+        ASSERT_EQ(hp_->bind_uni({.pon_port = kPon, .onu = gem + 10, .gem_port = gem, .gem_id = uint16_t(1000 + gem),
+                                 .uni = 0, .vid = 100, .line_vid = 11, .line_push = true, .internal_tag = tag}),
+                  PAI_STATUS_SUCCESS);
+    }
+    RuleId dhcp = 0, eapol = 0;
+    ASSERT_EQ(hp_->add(Rule{.match = {.protocol = Protocol::Dhcpv4, .outer_vid = 100}, .scope = 9}, &dhcp),
+              PAI_STATUS_SUCCESS);
+    ASSERT_EQ(hp_->add(Rule{.match = {.protocol = Protocol::Eapol, .outer_vid = 4091}, .scope = 8}, &eapol),
+              PAI_STATUS_SUCCESS);
+
+    pon_->send(udp({4006, 11, 100}, 68, 67));
+    pon_->send(udp({4005, 11, 100}, 68, 67));  // GEM port 8 has no DHCP rule
+    pon_->send(frame({4005, 4091}, 0x888E));    // no flow for 4091: as the ONU sent it
+    auto got = packets(2);
+    ASSERT_EQ(got.size(), 2u);
+    EXPECT_EQ(got[0].rule, dhcp);
+    EXPECT_EQ(got[0].subscriber.gem_port, 9u);
+    EXPECT_EQ(got[0].frame, udp({100}, 68, 67));
+    EXPECT_EQ(got[1].rule, eapol);
+    EXPECT_EQ(got[1].subscriber.gem_port, 8u);
+    EXPECT_EQ(got[1].frame, frame({4091}, 0x888E));
+
+    ASSERT_EQ(hp_->send_to_subscriber(9, udp({100}, 67, 68)), PAI_STATUS_SUCCESS);
+    EXPECT_EQ(pon_->receive(), udp({4006, 11, 100}, 67, 68));
+    ASSERT_EQ(hp_->send_to_subscriber(8, frame({4091}, 0x888E)), PAI_STATUS_SUCCESS);
+    EXPECT_EQ(pon_->receive(), frame({4005, 4091}, 0x888E));
+    ASSERT_EQ(hp_->remove(dhcp), PAI_STATUS_SUCCESS);
+    ASSERT_EQ(hp_->remove(eapol), PAI_STATUS_SUCCESS);
+}
+
 TEST_F(SaiBackendTest, RulesTheSwitchCannotHonourAreRefused) {
     RuleId id = 0;
     // The switch cannot tell ONUs apart.

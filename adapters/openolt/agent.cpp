@@ -155,6 +155,7 @@ struct GemRec {
     bool upstream = false;
     bool downstream = false;
     bool encrypted = false;
+    uint16_t internal_tag = 0;  // subscriber traps in the switch
     std::vector<std::pair<FlowKey, std::vector<pai_attribute_t>>> pending_flows;
     std::vector<std::pair<FlowKey, hostpath::Rule>> pending_traps;
 };
@@ -265,15 +266,20 @@ struct Agent::Impl {
     std::map<std::pair<uint32_t, uint32_t>, GemRec> gems;  // (intf, gem id)
     std::map<FlowKey, std::vector<pai_object_id_t>> flows;
     std::map<std::pair<uint32_t, uint32_t>, std::set<FlowKey>> onu_flows;  // (intf, ONU-ID)
-    // Host path: subscriber traps need the driver's (pon_backend), NNI traps
-    // the switch's (sai_backend). Without one, trap flows of that side are
-    // accepted with nothing programmed.
+    // Host path: subscriber traps go to the driver's (pon_backend) or, with
+    // subscriber_switch, to the switch's, which also has the NNI traps
+    // (sai_backend). Without one, trap flows of that side are accepted with
+    // nothing programmed.
     std::unique_ptr<hostpath::SaiSwitch> sai_switch;
     std::unique_ptr<hostpath::SaiBackend> sai_backend;
     std::unique_ptr<hostpath::PonBackend> pon_backend;
     std::unique_ptr<hostpath::HostPath> host;
+    bool subscriber_switch = false;
+    std::map<uint32_t, std::set<uint16_t>> internal_tags;  // in use, per PON intf
     std::map<FlowKey, TrapRec> traps;
     std::map<hostpath::RuleId, FlowKey> rule_flow;
+    // Subscriber VIDs each upstream flow takes across the switch (GEM port, VID).
+    std::map<FlowKey, std::vector<std::pair<pai_object_id_t, uint16_t>>> line_bindings;
     bool enabled = false;  // PON ports brought up by the first EnableIndication
     bool disabled = false; // DisableOlt in force
     bool connected = false;
@@ -346,17 +352,31 @@ struct Agent::Impl {
     }
 
     pai_status_t create_gem(uint32_t gem_id, GemRec& gem, pai_object_id_t tcont) {
-        pai_attribute_t g[3] = {attr_u16(PAI_GEM_PORT_ATTR_GEM_ID, static_cast<uint16_t>(gem_id)),
-                                attr_u32(PAI_GEM_PORT_ATTR_DIRECTION, PAI_GEM_DIRECTION_BIDIRECTIONAL),
-                                attr_bool(PAI_GEM_PORT_ATTR_ENCRYPTED, gem.encrypted)};
-        auto rc = pai_create(h, PAI_OBJECT_TYPE_GEM_PORT, tcont, 3, g, &gem.oid);
-        if (rc == PAI_STATUS_SUCCESS && host) {
+        std::vector<pai_attribute_t> g = {attr_u16(PAI_GEM_PORT_ATTR_GEM_ID, static_cast<uint16_t>(gem_id)),
+                                          attr_u32(PAI_GEM_PORT_ATTR_DIRECTION, PAI_GEM_DIRECTION_BIDIRECTIONAL),
+                                          attr_bool(PAI_GEM_PORT_ATTR_ENCRYPTED, gem.encrypted)};
+        if (subscriber_switch) {
+            auto& used = internal_tags[gem.tp.intf];
+            uint16_t tag = 1;
+            while (tag <= 4094 && used.contains(tag)) ++tag;
+            if (tag > 4094) return PAI_STATUS_TABLE_FULL;
+            gem.internal_tag = tag;
+            g.push_back(attr_u16(PAI_GEM_PORT_ATTR_INTERNAL_TAG, tag));
+        }
+        auto rc = pai_create(h, PAI_OBJECT_TYPE_GEM_PORT, tcont, static_cast<uint32_t>(g.size()), g.data(), &gem.oid);
+        if (rc != PAI_STATUS_SUCCESS) {
+            gem.internal_tag = 0;
+            return rc;
+        }
+        if (gem.internal_tag) internal_tags[gem.tp.intf].insert(gem.internal_tag);
+        if (host) {
             const auto* rec = onu(gem.tp.intf, gem.tp.onu);
             host->bind_uni({.pon_port = pon(gem.tp.intf),
                             .onu = rec ? rec->oid : PAI_NULL_OBJECT_ID,
                             .gem_port = gem.oid,
                             .gem_id = static_cast<uint16_t>(gem_id),
-                            .uni = gem.tp.uni});
+                            .uni = gem.tp.uni,
+                            .internal_tag = gem.internal_tag});
         }
         return rc;
     }
@@ -365,8 +385,46 @@ struct Agent::Impl {
         if (!gem.oid) return PAI_STATUS_SUCCESS;
         if (auto rc = pai_remove(h, gem.oid); rc != PAI_STATUS_SUCCESS) return rc;
         if (host) host->unbind_gem_port(gem.oid);
+        if (gem.internal_tag) internal_tags[gem.tp.intf].erase(gem.internal_tag);
+        gem.internal_tag = 0;
         gem.oid = PAI_NULL_OBJECT_ID;
         return PAI_STATUS_SUCCESS;
+    }
+
+    // With subscriber traps in the switch: an upstream flow that pushes or
+    // translates the subscriber VID tells the host path how that VID
+    // crosses the switch.
+    void bind_line(const FlowKey& key, uint16_t gem_id, const GemRec& gem, const std::vector<pai_attribute_t>& a) {
+        if (!host || !subscriber_switch) return;
+        uint32_t dir = 0, action = PAI_FLOW_VLAN_ACTION_NONE;
+        uint16_t vid = PAI_VLAN_ANY, line = PAI_VLAN_ANY;
+        for (const auto& x : a) {
+            if (x.id == PAI_FLOW_ATTR_DIRECTION) dir = x.value.u32;
+            if (x.id == PAI_FLOW_ATTR_MATCH_OUTER_VID) vid = x.value.u16;
+            if (x.id == PAI_FLOW_ATTR_VLAN_ACTION) action = x.value.u32;
+            if (x.id == PAI_FLOW_ATTR_ACTION_VID) line = x.value.u16;
+        }
+        if (dir != PAI_FLOW_DIRECTION_UPSTREAM || vid == PAI_VLAN_ANY || line > 4094 ||
+            (action != PAI_FLOW_VLAN_ACTION_PUSH && action != PAI_FLOW_VLAN_ACTION_TRANSLATE))
+            return;
+        const auto* rec = onu(gem.tp.intf, gem.tp.onu);
+        if (host->bind_uni({.pon_port = pon(gem.tp.intf),
+                            .onu = rec ? rec->oid : PAI_NULL_OBJECT_ID,
+                            .gem_port = gem.oid,
+                            .gem_id = gem_id,
+                            .uni = gem.tp.uni,
+                            .vid = vid,
+                            .line_vid = line,
+                            .line_push = action == PAI_FLOW_VLAN_ACTION_PUSH,
+                            .internal_tag = gem.internal_tag}) == PAI_STATUS_SUCCESS)
+            line_bindings[key].emplace_back(gem.oid, vid);
+    }
+
+    void unbind_lines(const FlowKey& key) {
+        auto it = line_bindings.find(key);
+        if (it == line_bindings.end()) return;
+        for (const auto& [gem, vid] : it->second) host->unbind_uni(gem, vid);
+        line_bindings.erase(it);
     }
 
     pai_status_t install_trap(const FlowKey& key, const hostpath::Rule& rule) {
@@ -434,6 +492,7 @@ struct Agent::Impl {
                     rc != PAI_STATUS_SUCCESS)
                     return rc;
                 flows[fk].push_back(oid);
+                bind_line(fk, static_cast<uint16_t>(id.second), gem, attrs);
             }
             gem.pending_flows.clear();
             for (auto& [fk, rule] : gem.pending_traps) {
@@ -454,6 +513,7 @@ struct Agent::Impl {
         if (auto of = onu_flows.find({intf, onu_id}); of != onu_flows.end()) {
             for (const auto& key : of->second) {
                 if (auto rc = remove_trap(key); rc != PAI_STATUS_SUCCESS) return rc;
+                unbind_lines(key);
                 auto f = flows.find(key);
                 if (f == flows.end()) continue;
                 while (!f->second.empty()) {
@@ -693,7 +753,19 @@ std::unique_ptr<Agent> Agent::create(const Options& options, std::string* error)
         std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
     auto* raw = s.get();
     std::vector<hostpath::Backend*> backends;
-    if (pai_supports_host_path(s->h)) {
+    using Where = Options::SubscriberTraps;
+    const bool pon_traps = pai_supports_host_path(s->h);
+    s->subscriber_switch = s->opt.subscriber_traps == Where::Switch ||
+                           (s->opt.subscriber_traps == Where::Auto && !pon_traps && !s->opt.sai.pon.empty());
+    if (s->subscriber_switch && (s->opt.sai.library.empty() || s->opt.sai.pon.empty())) {
+        if (error) *error = "subscriber traps in the switch need --sai-library and --sai-pon";
+        return nullptr;
+    }
+    if (s->opt.subscriber_traps == Where::Pon && !pon_traps) {
+        if (error) *error = "the driver has no traps for subscriber traps on the PON";
+        return nullptr;
+    }
+    if (pon_traps && !s->subscriber_switch) {
         s->pon_backend = std::make_unique<hostpath::PonBackend>(s->h);
         backends.push_back(s->pon_backend.get());
     }
@@ -715,6 +787,17 @@ std::unique_ptr<Agent> Agent::create(const Options& options, std::string* error)
                 return nullptr;
             }
             cfg.uplinks[n.intf] = {port, n.netdev.empty() ? "nni" + std::to_string(n.intf) : n.netdev};
+        }
+        if (s->subscriber_switch) {
+            for (const auto& p : s->opt.sai.pon) {
+                const auto port = s->sai_switch->port_by_lane(p.lane);
+                if (!port || p.intf >= s->pons.size()) {
+                    if (error) *error = "SAI: no port with lane " + std::to_string(p.lane) + " or no PON port " +
+                                        std::to_string(p.intf);
+                    return nullptr;
+                }
+                cfg.pon_ports[s->pons[p.intf]] = {port, p.netdev.empty() ? "pon" + std::to_string(p.intf) : p.netdev};
+            }
         }
         s->sai_backend = std::make_unique<hostpath::SaiBackend>(*s->sai_switch, std::move(cfg));
         if (auto rc = s->sai_backend->start(); rc != PAI_STATUS_SUCCESS) {
@@ -1266,6 +1349,7 @@ Status Agent::FlowAdd(Ctx*, const oo::Flow* in, Empty*) {
             return st;
         }
         created.push_back(oid);
+        s.bind_line(key, static_cast<uint16_t>(gem_id), g->second, a);
     }
     s.flows[key] = std::move(created);
     s.onu_flows[{static_cast<uint32_t>(in->access_intf_id()), static_cast<uint32_t>(in->onu_id())}].insert(key);
@@ -1279,6 +1363,7 @@ Status Agent::FlowRemove(Ctx*, const oo::Flow* in, Empty*) {
         return to_status(rc, "remove trap");
     auto it = s.flows.find({in->flow_id(), in->flow_type()});
     if (it == s.flows.end()) return Status::OK;
+    if (s.host) s.unbind_lines(it->first);
     auto& oids = it->second;
     while (!oids.empty()) {
         if (auto rc = pai_remove(s.h, oids.back()); rc != PAI_STATUS_SUCCESS) return to_status(rc, "remove flow");
@@ -1324,7 +1409,7 @@ Status Agent::Impl::add_trap(const oo::Flow& f, const FlowKey& key) {
         flows[key] = {};
         return Status::OK;
     }
-    if (!pon_backend) {
+    if (!pon_backend && !subscriber_switch) {
         flows[key] = {};
         return Status::OK;
     }

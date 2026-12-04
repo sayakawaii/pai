@@ -81,14 +81,16 @@ public:
 
     const char* name() const override { return "sai"; }
     bool lifts(Side side) const override;
-    // Subscriber rules scoped to the OLT or to a configured PON port (the
-    // switch cannot tell ONUs or GEM ports apart by itself); uplink rules on
-    // a configured uplink or all of them.
+    bool lifts_in_switch() const override { return true; }
+    // Subscriber rules scoped to the OLT, to a configured PON port, or to a
+    // GEM port the switch tells apart by its tags (Rule::in_switch: internal
+    // tag and line VID, or a line VID of its own); uplink rules on a
+    // configured uplink or all of them.
     pai_status_t add(const Rule& rule, uint64_t* handle) override;
     pai_status_t remove(uint64_t handle) override;
-    // Into the switch towards the PON port, outer tag set to the GEM port's
-    // internal tag (pushed) or line VID (rewritten or pushed); NOT_SUPPORTED
-    // without either.
+    // Into the switch towards the PON port: the frame's tag set to the line
+    // VID (pushed or rewritten), then the GEM port's internal tag pushed;
+    // NOT_SUPPORTED without either.
     pai_status_t send_to_subscriber(const Downstream& to, std::span<const uint8_t> frame) override;
     pai_status_t send_to_uplink(uint32_t port, std::span<const uint8_t> frame) override;
 

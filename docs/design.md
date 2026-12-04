@@ -532,7 +532,18 @@ Both are optional (`Context::supports_host_path`). vpai matches traps
 against frames that gopon's simulated ONUs send on `pkt.upstream` and sends
 downstream frames on `pkt.downstream`; frames no trap lifts are counted on
 the GEM port and dropped. A frame sent on a GEM port reaches the simulated
-ONU only while the ONU is in O5.
+ONU only while the ONU is in O5. With `switch.netdev.<index>` set, vpai
+also plays the PON MAC's port towards the switch on that netdev: upstream
+frames no trap lifts leave after their flow and internal tag (dropped when
+neither matches), and frames read from it reach the GEM port their internal
+tag names, or else the one an untagged GEM port's downstream flow selects.
+
+For N:1 the switch's rules on a GEM port match the internal tag as outer VID
+and the GEM port's line VID (the subscriber VID after its upstream flow) as
+inner VID. `HostPath` places such a rule again whenever a `UniBinding` of
+the GEM port changes, undoes the line tag on lifted frames before
+delivering them, and builds it (then the internal tag) on frames sent to
+the subscriber.
 
 ## Testing strategy
 

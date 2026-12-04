@@ -2,8 +2,9 @@
 // Host path: traps classifying the frames simulated ONUs send on pkt.upstream,
 // and frames from the host sent downstream on pkt.downstream.
 //
-// Frames that no trap lifts are counted on their GEM port and dropped: vpai
-// has no data plane towards an uplink.
+// Frames that no trap lifts are counted on their GEM port and go on to the
+// switch when the PON port has a netdev towards it (switchport.cpp), else
+// they are dropped.
 #include <algorithm>
 #include <cstdio>
 
@@ -218,10 +219,22 @@ bool Driver::trap_scoped(pai_object_id_t scope) const {
 
 pai_status_t Driver::set_internal_tag(GemObj& g, std::uint16_t tag) {
     if (tag > kMaxVid) return PAI_STATUS_INVALID_ATTR_VALUE;
+    const auto& pon = pons_.at(onus_.at(tconts_.at(g.tcont).onu).pon);
     if (tag) {
-        const auto& pon = pons_.at(onus_.at(tconts_.at(g.tcont).onu).pon);
         for (const auto& [_, oid] : pon.gem_ids)
             if (oid != g.oid && gems_.at(oid).internal_tag == tag) return PAI_STATUS_ITEM_ALREADY_EXISTS;
+    } else if (g.internal_tag) {
+        // Without the tag its downstream flows compete on the PON port again (S-8.14).
+        for (auto mine : g.flows) {
+            const auto& f = flows_.at(mine);
+            if (f.direction != PAI_FLOW_DIRECTION_DOWNSTREAM) continue;
+            for (const auto& [_, oid] : pon.gem_ids) {
+                const auto& other = gems_.at(oid);
+                if (oid == g.oid || other.internal_tag) continue;
+                for (auto theirs : other.flows)
+                    if (flows_.at(theirs).same_classifier(f)) return PAI_STATUS_ITEM_ALREADY_EXISTS;
+            }
+        }
     }
     g.internal_tag = tag;
     return PAI_STATUS_SUCCESS;
@@ -232,7 +245,10 @@ pai_status_t Driver::packet_send(pai_object_id_t gem, const std::uint8_t* data, 
     std::lock_guard lk(mu_);
     auto it = gems_.find(gem);
     if (it == gems_.end()) return PAI_STATUS_INVALID_OBJECT_ID;
-    auto& g = it->second;
+    return send_down(it->second, data, len);
+}
+
+pai_status_t Driver::send_down(GemObj& g, const std::uint8_t* data, std::uint32_t len) {
     auto& onu = onus_.at(tconts_.at(g.tcont).onu);
     if (onu.step != Step::Active) return PAI_STATUS_UNINITIALIZED;
     auto& pon = pons_.at(onu.pon);
@@ -277,11 +293,12 @@ void Driver::on_packet(const std::string& text, Clock::time_point now) {
         if (!matches(t, h)) continue;
         if (!best || rank(t) > rank(*best) || (rank(t) == rank(*best) && t.oid < best->oid)) best = &t;
     }
-    if (!best) return;
+    if (!best) return to_switch(r->pon, gem, std::move(frame));
     if (best->action == PAI_TRAP_ACTION_DROP) {
         ++best->stats[PAI_TRAP_STAT_DROPS];
         return;
     }
+    if (best->action == PAI_TRAP_ACTION_COPY) to_switch(r->pon, gem, frame);
     if (best->rate_pps) {
         const double elapsed = std::chrono::duration<double>(now - best->refilled).count();
         best->tokens = std::min<double>(best->rate_pps, best->tokens + elapsed * best->rate_pps);

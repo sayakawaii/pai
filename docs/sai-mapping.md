@@ -99,6 +99,7 @@ queries always, a subscriber's when the PON MAC has no traps), `hostpath`'s
 | --- | --- |
 | a port's frame I/O | `HOSTIF` type `NETDEV` on the port, and one `HOSTIF_TABLE_ENTRY` `WILDCARD` with channel `NETDEV_PHYSICAL_PORT` |
 | rule (protocol, optional outer VID, on one port or every port of a side) | `ACL_ENTRY` per classifier in an ingress `ACL_TABLE` bound to the ports (`PORT_ATTR_INGRESS_ACL`): EtherType, IP protocol, L4 port, ICMPv6 type, `OUTER_VLAN_ID`, `IN_PORTS`; action `PACKET_ACTION` TRAP / COPY / DROP with `USER_TRAP_ID` |
+| rule on a GEM port | the same on its PON port, with `OUTER_VLAN_ID` the internal tag and `INNER_VLAN_ID` the line VID (or `OUTER_VLAN_ID` the line VID when no other GEM port of the PON port uses it) |
 | priority | ACL priority grows with the rule's specificity (a VID, a port) |
 | rate limit | per rule `POLICER` (`PACKETS`, `SR_TCM`, CIR = CBS = rate) on its own `HOSTIF_TRAP_GROUP` |
 | send to the uplink or a subscriber | write the frame to the port's netdev; to a subscriber with its internal tag pushed, or its outer VID set to the GEM port's line VID |

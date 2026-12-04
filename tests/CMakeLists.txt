@@ -80,9 +80,12 @@ if(PAI_BUILD_VPAI)
   #   docker run --rm --cap-add NET_ADMIN --device /dev/net/tun -v $PWD:/src -w /src pai-saivs \
   #     ctest --preset dev -L saivs
   if(PAI_HOSTPATH_SAI)
-    add_executable(pai_saivs_tests saivs/sai_backend_test.cpp)
+    add_executable(pai_saivs_tests saivs/sai_backend_test.cpp saivs/vpai_switch_test.cpp)
     set_target_properties(pai_saivs_tests PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+    target_include_directories(pai_saivs_tests PRIVATE ${PROJECT_SOURCE_DIR}/drivers/vpai)
+    target_compile_definitions(pai_saivs_tests PRIVATE PAI_VPAI_DIR="$<TARGET_FILE_DIR:pai_drv_vpai>")
     target_link_libraries(pai_saivs_tests PRIVATE pai::hostpath GTest::gtest_main)
+    add_dependencies(pai_saivs_tests pai_drv_vpai)
     gtest_discover_tests(pai_saivs_tests PROPERTIES LABELS saivs RUN_SERIAL TRUE
       SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]")
   endif()

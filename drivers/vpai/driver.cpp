@@ -95,6 +95,7 @@ pai_status_t Driver::init(const pai_drv_init_t* init, pai_object_id_t* olt) {
         }
     }
     if (!warm_boot_) olt_oid_ = make_oid(PAI_OBJECT_TYPE_OLT);
+    if (auto rc = open_switch_ports(); rc != PAI_STATUS_SUCCESS) return rc;
     *olt = olt_oid_;
     thread_ = std::thread([this] { worker(); });
     return PAI_STATUS_SUCCESS;
@@ -117,6 +118,7 @@ void Driver::halt() {
     if (stopping_.exchange(true)) return;
     if (thread_.joinable()) thread_.join();
     tr_.reset();
+    close_switch_ports();
 }
 
 pai_status_t Driver::stop_warm() {
@@ -1135,6 +1137,7 @@ void Driver::worker() {
             std::lock_guard lk(mu_);
             const auto now = Clock::now();
             for (const auto& m : batch) handle(m, now);
+            poll_switch_ports();
             timers(now);
         }
         flush();

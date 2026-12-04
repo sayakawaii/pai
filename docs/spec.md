@@ -307,7 +307,9 @@ both non-NULL. It MUST provide either both or neither.
   win. A frame matched by no enabled flow MUST be dropped. A disabled flow
   matches nothing.
 - **S-8.14** The classifier (direction, match fields, priority) MUST be unique
-  per ONU for upstream flows and per PON port for downstream flows.
+  per ONU for upstream flows and per PON port for downstream flows. A
+  downstream flow on a GEM port with an internal tag (S-8.28) only needs to
+  be unique on that GEM port, since the tag selects the GEM port first.
 
 ### Protection group (optional)
 
@@ -419,7 +421,14 @@ of an OLT (frames from the uplink) are outside PAI; see
   MUST push a tag with that VID as the outermost tag on every upstream frame
   of the GEM port towards the switch, and expect and remove it downstream,
   so that the switch can tell GEM ports apart that share a line VID. Values
-  above 4094 MUST be rejected with `INVALID_ATTR_VALUE`.
+  above 4094 MUST be rejected with `INVALID_ATTR_VALUE`. The tag is pushed
+  after the flow's tag operation. Classification of such a GEM port's
+  frames is the switch's: an upstream frame no flow of the GEM port matches
+  goes to the switch unchanged under the tag, and a downstream frame
+  carrying the tag that no flow of the GEM port matches is sent on it
+  unchanged (S-8.13 drops neither). Clearing the tag MUST fail with
+  `ITEM_ALREADY_EXISTS` while a downstream flow of the GEM port has the
+  classifier of another on the PON port (S-8.14).
 
 ## 9. Notifications
 

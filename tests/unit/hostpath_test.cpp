@@ -31,15 +31,19 @@ public:
     FakeBackend(const char* name, bool subscriber, bool uplink) : name_(name), sub_(subscriber), up_(uplink) {}
     const char* name() const override { return name_; }
     bool lifts(Side s) const override { return s == Side::Subscriber ? sub_ : up_; }
+    bool lifts_in_switch() const override { return in_switch; }
     pai_status_t add(const Rule& r, uint64_t* h) override {
         if (fail_next) return std::exchange(fail_next, PAI_STATUS_SUCCESS);
         if (r.match.protocol == Protocol::Custom && !custom) return PAI_STATUS_NOT_SUPPORTED;
+        if (in_switch && r.scope && !r.in_switch) return PAI_STATUS_NOT_SUPPORTED;
         *h = next_++;
         installed.push_back(*h);
+        placed[*h] = r.in_switch;
         return PAI_STATUS_SUCCESS;
     }
     pai_status_t remove(uint64_t h) override {
         std::erase(installed, h);
+        placed.erase(h);
         return PAI_STATUS_SUCCESS;
     }
     pai_status_t send_to_subscriber(const Downstream& to, std::span<const uint8_t>) override {
@@ -56,6 +60,8 @@ public:
     void lift(Lifted l) { lifted(std::move(l)); }
 
     bool custom = true;
+    bool in_switch = false;  // GEM port rules only with Rule::in_switch
+    std::map<uint64_t, std::optional<InSwitch>> placed;
     pai_status_t fail_next = PAI_STATUS_SUCCESS;
     std::vector<uint64_t> installed;
     std::vector<uint64_t> sent_to;
@@ -198,6 +204,61 @@ TEST(HostPathIdentity, SwitchFramesResolveByInternalTagOrUniqueLineVid) {
     EXPECT_EQ(sw.downstream[0].internal_tag, 4002);
     EXPECT_EQ(sw.downstream[1].line_vid, 101);
     EXPECT_EQ(sw.downstream[1].internal_tag, 0);
+}
+
+// A GEM port rule in the switch is placed by how the GEM port's frames look
+// there, and placed again when a flow changes that.
+TEST(HostPathIdentity, GemPortRulesFollowTheirLineBindings) {
+    FakeBackend sw("switch", true, true);
+    sw.in_switch = true;
+    HostPath hp({&sw});
+    std::vector<Packet> got;
+    hp.on_packet([&](const Packet& p) { got.push_back(p); });
+    RuleId dhcp = 0;
+    // No binding yet: the switch cannot tell the GEM port apart.
+    EXPECT_EQ(hp.add(Rule{.match = {.protocol = Protocol::Dhcpv4, .outer_vid = 100}, .scope = 3}, &dhcp),
+              PAI_STATUS_NOT_SUPPORTED);
+    ASSERT_EQ(hp.bind_uni({.pon_port = 1, .onu = 2, .gem_port = 3, .gem_id = 1024, .uni = 0, .internal_tag = 7}),
+              PAI_STATUS_SUCCESS);
+    ASSERT_EQ(hp.add(Rule{.match = {.protocol = Protocol::Dhcpv4, .outer_vid = 100}, .scope = 3}, &dhcp),
+              PAI_STATUS_SUCCESS);
+    ASSERT_EQ(sw.installed.size(), 1u);
+    EXPECT_EQ(sw.placed.begin()->second, (InSwitch{.pon_port = 1, .outer_vid = 7, .inner_vid = 100}));
+
+    // An upstream flow pushes S-tag 11 over C-tag 100.
+    ASSERT_EQ(hp.bind_uni({.pon_port = 1, .onu = 2, .gem_port = 3, .gem_id = 1024, .uni = 0, .vid = 100,
+                           .line_vid = 11, .line_push = true, .internal_tag = 7}),
+              PAI_STATUS_SUCCESS);
+    ASSERT_EQ(sw.installed.size(), 1u);
+    const auto h = sw.installed[0];
+    EXPECT_EQ(sw.placed.at(h), (InSwitch{.pon_port = 1, .outer_vid = 7, .inner_vid = 11}));
+
+    // Lifted as [7][11][100]: delivered as it was on the PON.
+    auto f = frame(100, 0x0800);
+    const uint8_t s_tag[4] = {0x81, 0x00, 0, 11}, i_tag[4] = {0x81, 0x00, 0, 7};
+    f.insert(f.begin() + 12, s_tag, s_tag + 4);
+    f.insert(f.begin() + 12, i_tag, i_tag + 4);
+    sw.lift({.handle = h, .frame = f, .pon_port = 1, .line_vid = 7});
+    ASSERT_EQ(got.size(), 1u);
+    EXPECT_EQ(got[0].rule, dhcp);
+    EXPECT_EQ(got[0].subscriber.gem_port, 3u);
+    EXPECT_EQ(got[0].frame, frame(100, 0x0800));
+
+    // Downstream the switch pushes the S-tag back, then the internal tag.
+    ASSERT_EQ(hp.send_to_subscriber(3, frame(100, 0x0800)), PAI_STATUS_SUCCESS);
+    ASSERT_EQ(sw.downstream.size(), 1u);
+    EXPECT_EQ(sw.downstream[0].line_vid, 11);
+    EXPECT_TRUE(sw.downstream[0].line_push);
+    EXPECT_EQ(sw.downstream[0].internal_tag, 7);
+
+    hp.unbind_uni(3, 100);
+    ASSERT_EQ(sw.installed.size(), 1u);
+    EXPECT_EQ(sw.placed.at(sw.installed[0]), (InSwitch{.pon_port = 1, .outer_vid = 7, .inner_vid = 100}));
+    // Without any binding the rule has nowhere to go but stays known.
+    hp.unbind_gem_port(3);
+    hp.bind_uni({.pon_port = 1, .onu = 2, .gem_port = 4, .gem_id = 1025, .uni = 0, .internal_tag = 8});
+    EXPECT_EQ(hp.remove(dhcp), PAI_STATUS_SUCCESS);
+    EXPECT_TRUE(sw.installed.empty());
 }
 
 TEST(HostPathMatch, ProtocolsAsDefinedForPaiTraps) {

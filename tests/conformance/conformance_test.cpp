@@ -1056,6 +1056,33 @@ TEST_F(Flows, ClassifiersAreUniquePerScope) {
     EXPECT_EQ(ds_dup.error().status, pai::Status::ItemAlreadyExists);
 }
 
+TEST_F(Flows, InternalTagScopesDownstreamFlowsToTheGemPort) {
+    CLAUSES("S-8.14 S-8.28");
+    auto cap = ctx_->capability(pai::ObjectType::GemPort, PAI_GEM_PORT_ATTR_INTERNAL_TAG);
+    ASSERT_TRUE(cap);
+    if (!cap->set_implemented) GTEST_SKIP() << "driver has no internal tag";
+    // N:1: three subscribers share S-tag 11 and C-tag 100 downstream.
+    auto a = gem(1, 1025), b = gem(2, 1026), c = gem(3, 1027);
+    const pai::FlowSpec ds{.direction = pai::FlowDirection::Downstream,
+                           .match_outer_vid = 11,
+                           .match_inner_vid = 100,
+                           .action = pai::VlanAction::Pop};
+    ASSERT_TRUE(a.set(PAI_GEM_PORT_ATTR_INTERNAL_TAG, std::uint16_t{1}));
+    ASSERT_TRUE(b.set(PAI_GEM_PORT_ATTR_INTERNAL_TAG, std::uint16_t{2}));
+    ASSERT_TRUE(a.create_flow(ds));
+    ASSERT_TRUE(b.create_flow(ds)) << "the internal tag selects the GEM port first";
+    ASSERT_TRUE(c.create_flow(ds)) << "the only one on the PON port without a tag";
+    // Within one tagged GEM port the classifier is still unique.
+    auto same = a.create_flow(ds);
+    ASSERT_FALSE(same);
+    EXPECT_EQ(same.error().status, pai::Status::ItemAlreadyExists);
+    // Without its tag b's flow would compete with c's.
+    auto clear = b.set(PAI_GEM_PORT_ATTR_INTERNAL_TAG, std::uint16_t{0});
+    ASSERT_FALSE(clear);
+    EXPECT_EQ(clear.error().status, pai::Status::ItemAlreadyExists);
+    EXPECT_EQ(*b.get_as<std::uint16_t>(PAI_GEM_PORT_ATTR_INTERNAL_TAG), 2);
+}
+
 TEST_F(Flows, GemPortDependenciesAndBridgePort) {
     CLAUSES("S-5.4 S-5.5 S-8.11");
     auto g = gem(1, 1025), other = gem(1, 1026);

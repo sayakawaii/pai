@@ -251,7 +251,7 @@ struct SerialNumber {
 
     constexpr auto operator<=>(const SerialNumber&) const = default;
 
-    // Accepts "ALCL1234ABCD" (vendor + 8 hex digits) or 16 hex digits.
+    // Accepts "ABCD1234ABCD" (vendor + 8 hex digits) or 16 hex digits.
     static Expected<SerialNumber> parse(std::string_view text);
     std::string to_string() const;
 

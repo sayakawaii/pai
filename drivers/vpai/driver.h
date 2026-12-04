@@ -204,6 +204,13 @@ struct TrapObj {
     }
 };
 
+// A PON port's netdev towards the switch (switchport.cpp).
+struct SwitchPort {
+    int fd = -1;
+    std::string name;
+    std::uint64_t sent = 0, received = 0, dropped = 0;
+};
+
 struct ProfileObj {
     pai_object_id_t oid = 0;
     std::uint64_t fixed = 0;
@@ -380,6 +387,17 @@ private:
     bool trap_scoped(pai_object_id_t scope) const;
     pai_status_t set_internal_tag(GemObj& g, std::uint16_t tag);
     void on_packet(const std::string& text, Clock::time_point now);
+    // Downstream on the GEM port as is (S-8.27), mu_ held.
+    pai_status_t send_down(GemObj& gem, const std::uint8_t* data, std::uint32_t len);
+
+    // Towards the switch (switchport.cpp).
+    pai_status_t open_switch_ports();
+    void close_switch_ports();
+    void poll_switch_ports();
+    void to_switch(std::uint32_t wire, GemObj& gem, std::vector<std::uint8_t> frame);
+    void from_switch(std::uint32_t wire, SwitchPort& sp, std::vector<std::uint8_t> frame);
+    // The enabled flow of `gem` in `dir` with the highest priority matching the frame.
+    const FlowObj* best_flow(const GemObj& gem, pai_flow_direction_t dir, const std::vector<std::uint8_t>& frame) const;
 
     void worker();
     bool foreign_key(const std::string& key) const;
@@ -448,6 +466,7 @@ private:
     std::unordered_map<pai_object_id_t, FlowObj> flows_;
     std::unordered_map<pai_object_id_t, TrapObj> traps_;
     std::map<std::uint64_t, pai_object_id_t> bridge_ports_;  // SAI bridge port -> GEM port
+    std::map<std::uint32_t, SwitchPort> switch_ports_;       // by PON wire index
 
     bool warm_boot_ = false;
     bool reconciling_ = false;
