@@ -189,6 +189,36 @@ for r in json.load(sys.stdin).get("last") or []:
       echo "[$((SECONDS - t0))s] DHCP relay: DISCOVER from $dsn (C-tag $ctag) out of the NNI to the server" \
         "($(docker exec pai-olt-1 cat /tmp/uplink.json)), OFFER back on GEM $gem, tags $tags"
     done
+    # IGMP proxy: an IGMPv2 join for 239.1.1.1 from the last subscriber is
+    # lifted by its UNI's IGMP trap; igmpproxy reports the group out of the
+    # OLT's NNI (UplinkPacketOut) to the router, whose general query comes
+    # in on the NNI, is lifted by the NNI's IGMP trap and answered with
+    # another report.
+    onos igmp
+    join="$(python3 -c '
+import struct, sys
+mac, ctag = bytes.fromhex(sys.argv[1]), int(sys.argv[2])
+group = bytes([239, 1, 1, 1])
+igmp = bytearray(struct.pack("!BBH4s", 0x16, 0, 0, group))
+c = sum(struct.unpack("!4H", igmp))
+igmp[2:4] = struct.pack("!H", ~((c & 0xFFFF) + (c >> 16)) & 0xFFFF)
+ip = bytearray(struct.pack("!BBHHHBBH4s4s", 0x46, 0xC0, 32, 0, 0, 1, 2, 0, bytes([10, 250, 1, 1]), group) + b"\x94\x04\x00\x00")
+c = sum(struct.unpack("!12H", ip))
+ip[10:12] = struct.pack("!H", ~((c & 0xFFFF) + (c >> 16)) & 0xFFFF)
+eth = bytes([1, 0, 0x5E, 1, 1, 1]) + mac + b"\x81\x00" + struct.pack("!H", ctag) + b"\x08\x00"
+print((eth + ip + igmp + bytes(14)).hex())' "$mac" "$ctag")"
+    igmp_state() { docker exec pai-olt-1 cat /tmp/uplink.json | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+print(s["groups"].get("239.1.1.1", 0), s["sent"].get("igmp_query", 0), s.get("reports_after_query", 0), s["last_tags"])'; }
+    until read -r reports queries answers igmp_tags < <(igmp_state) && ((answers > 0)); do
+      ((SECONDS < deadline)) || fail "IGMP at the router (reports, queries, answers, tags): $(igmp_state)"
+      ((reports > 0)) || curl -s -X POST -d "{\"frame\":\"$join\"}" "$sim/api/packets/sn/$dsn" >/dev/null
+      sleep 3
+    done
+    echo "[$((SECONDS - t0))s] IGMP proxy: join from $dsn reported out of the NNI (tags $igmp_tags)," \
+      "$reports reports for 239.1.1.1, the router's query answered $answers times" \
+      "($(docker exec pai-olt-1 cat /tmp/uplink.json))"
   fi
   onos subscribers remove
   # Left per OLT: the NNI traps and each UNI's default EAPOL trap.

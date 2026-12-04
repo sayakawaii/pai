@@ -7,6 +7,7 @@
   onos.py flows                     per device: "<id> <olt app flows added>
                                     <olt app flows not added>"
   onos.py devices                   per device: "<id> <available> <UNIs enabled>"
+  onos.py igmp                      configure igmpproxy (with UPLINK)
 
 Subscriber s of OLT o (both from 1) uses S-tag 10 + o, C-tag 100 + s, tech
 profile 64 and the "Default" bandwidth profile. With N1 set the C-tag is
@@ -33,8 +34,11 @@ KEEP = {"org.onosproject.drivers", "org.onosproject.openflow-base", "org.onospro
 # packet-ins.
 DHCP_RELAY = "org.opencord.dhcpl2relay"
 HOST_PROVIDER = "org.onosproject.hostprovider"
+# igmpproxy proxies the subscribers' joins out of the OLT's uplink and
+# answers the router's queries; its routes are kept by the mcast service.
+IGMP_PROXY = "org.opencord.igmpproxy"
 if os.environ.get("UPLINK"):
-    KEEP.update({DHCP_RELAY, HOST_PROVIDER})
+    KEEP.update({DHCP_RELAY, HOST_PROVIDER, IGMP_PROXY, "org.onosproject.mcast"})
 NNI_PORT = 16777216  # OpenOLT NNI 0 as numbered by VOLTHA
 # N:1: every subscriber of an OLT shares C-tag 100 under the OLT's S-tag.
 N1 = bool(os.environ.get("N1"))
@@ -74,6 +78,8 @@ def setup(olts, onus):
     for a in apps:
         if a["state"] == "ACTIVE" and a["name"] not in KEEP:
             call("DELETE", f"/onos/v1/applications/{a['name']}/active", ok=(200, 204, 404))
+    for name in KEEP - {a["name"] for a in apps if a["state"] == "ACTIVE"}:
+        call("POST", f"/onos/v1/applications/{name}/active")
     # VOLTHA's meter stats count no flows, so the olt app would remove a
     # bandwidth profile's meter while subscriber flows still use it.
     call("POST", "/onos/v1/configuration/org.opencord.olt.impl.OltMeterService", {"deleteMeters": "false"})
@@ -124,6 +130,16 @@ def main():
     cmd = sys.argv[1]
     if cmd == "setup":
         setup(int(sys.argv[2]), int(sys.argv[3]))
+    elif cmd == "igmp":
+        # Reports go out of each OLT's uplink (sadis), not one global
+        # connect point; the first OLT's NNI stands for the multicast source.
+        # The openolt adapter finds the GEM port of a packet-out to a UNI by
+        # the VID and PCP of the subscriber's packet-ins, so queries to the
+        # UNI keep the joins' PCP 0.
+        dev = devices()[0]["id"]
+        call("POST", "/onos/v1/network/configuration", {"apps": {IGMP_PROXY: {"igmpproxy": {
+            "globalConnectPointMode": "false", "sourceDeviceAndPort": f"{dev}/{NNI_PORT}",
+            "FastLeave": "true", "IgmpUniCos": "0"}}}})
     elif cmd == "devices":
         for d in devices():
             print(d["id"], str(d["available"]).lower(), sum(1 for p in unis(d["id"]) if p["isEnabled"]))

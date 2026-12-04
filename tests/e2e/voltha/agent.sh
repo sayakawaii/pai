@@ -3,7 +3,8 @@
 #   agent.sh <olt number>
 # With UPLINK set (pai-saivs image, CAP_NET_ADMIN): the OLT's switch is
 # SONiC's virtual SAI switch, NNI 0 its port on lane 29, wired through a veth
-# to a DHCP server (uplink.py) whose counters land in /tmp/uplink.json.
+# to a DHCP server and multicast router (uplink.py) whose counters land in
+# /tmp/uplink.json.
 # With N1 set as well: PON port i is the switch's port on lane 33 + 4i, wired
 # through a veth to vpai's port towards the switch, and subscriber frames
 # are lifted in the switch (--subscriber-traps switch).

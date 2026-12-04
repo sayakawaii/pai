@@ -1405,6 +1405,10 @@ Status Agent::Impl::add_trap(const oo::Flow& f, const FlowKey& key) {
     rule.match = *match;
     const bool subscriber = f.flow_type() == "upstream" && f.access_intf_id() >= 0;
     if (!subscriber) {
+        // VOLTHA's adapter calls an NNI trap with no VLAN criterion (IGMP's)
+        // untagged; the router's frames on the NNI carry its VLAN.
+        if (rule.match.outer_vid == PAI_VLAN_UNTAGGED && !f.classifier().o_vid())
+            rule.match.outer_vid = PAI_VLAN_ANY;
         rule.side = hostpath::Side::Uplink;
         rule.uplink_port = f.network_intf_id() >= 0 ? static_cast<uint32_t>(f.network_intf_id()) : hostpath::kAllUplinks;
         traps[key] = rec;

@@ -111,7 +111,9 @@ host path (`hostpath/`), when the driver supports it:
   custom match) and the outer VID. A trap whose GEM port is not created
   yet waits for it. A classifier with no protocol is UNIMPLEMENTED.
 - On the NNI it becomes an ACL user-defined trap on the NNI's SAI port
-  (the same protocol match, any outer VID for OpenOLT's `o_vid` 0);
+  (the same protocol match, any outer VID for OpenOLT's `o_vid` 0, even
+  with `pkt_tag_type` `untagged`, which VOLTHA's adapter sets on an NNI
+  trap with no VLAN criterion such as IGMP's);
   without a SAI switch it is acknowledged with nothing programmed, as is a
   subscriber trap when the driver has no host path.
 
@@ -213,14 +215,20 @@ provisioning through `tests/e2e/voltha/onos.py`:
   ONU's UNI on the subscriber's C-tag is lifted by the UNI trap, relayed
   by dhcpl2relay through `UplinkPacketOut` to the server with S- and
   C-tag, and the server's OFFER, lifted by the NNI trap, has to come back
-  to that ONU. Without it DHCP is not relayed and IGMP is never proxied
-  (igmpproxy and mcast are off).
+  to that ONU. The far end is also a multicast router, and setup keeps
+  igmpproxy and the mcast service: an IGMPv2 join for 239.1.1.1 from that
+  ONU's UNI is lifted by the UNI's IGMP trap, igmpproxy reports the group
+  out of the NNI on its multicast VLAN (4000), and the router's IGMPv3
+  general query, lifted by the NNI's IGMP trap, has to be answered with
+  another report. Without `UPLINK` DHCP is not relayed and IGMP is never
+  proxied (igmpproxy and mcast are off). Multicast data (groups, multicast
+  flows) is not programmed yet.
 - With `N1=1` as well the VLANs are N:1: every subscriber of an OLT gets
   C-tag 100 under the OLT's S-tag, and its own MAC (sadis
   `configuredMacAddress`, so ONOS's downstream flows differ). Each PON
   port is a port of the virtual switch, wired to vpai's port towards the
   switch (`switch.netdev.<index>`), and the agent runs with
-  `--subscriber-traps switch`. EAPOL and DHCP are lifted in the switch.
+  `--subscriber-traps switch`. EAPOL, DHCP and IGMP are lifted in the switch.
   The DHCP check runs for the first ONU and the next one on the same PON
   port, and each OFFER has to come back to its own ONU.
 

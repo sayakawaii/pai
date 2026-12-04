@@ -26,8 +26,9 @@
 #   KEEP_DEVICES  with CLIENT=voltha: stop before disabling and deleting the
 #                 OLTs in VOLTHA
 #   UPLINK        with CLIENT=voltha ONOS=1: give each OLT a switch (SONiC's
-#                 virtual SAI switch, pai-saivs image) with a DHCP server
-#                 behind its NNI, and relay DHCP through ONOS's dhcpl2relay
+#                 virtual SAI switch, pai-saivs image) with a DHCP server and
+#                 a multicast router behind its NNI, relay DHCP through
+#                 ONOS's dhcpl2relay and proxy IGMP through its igmpproxy
 #   N1            with UPLINK: N:1 VLANs (one S-tag and C-tag for every
 #                 subscriber of an OLT); subscriber frames are lifted in the
 #                 switch, which tells GEM ports apart by their internal tag
