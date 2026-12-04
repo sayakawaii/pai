@@ -1,6 +1,7 @@
 // vpai's G.988 baseline OMCI codec (drivers/vpai/omci_codec.h).
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -88,6 +89,27 @@ TEST(VpaiOmciCodec, DecodesCreateFromSetByCreateAttributes) {
     ASSERT_EQ(r->envelope["attrs"].size(), expected);
     for (const auto& a : me->attrs)
         if ((a.flags & kSbc) && a.kind == Kind::Uint) EXPECT_EQ(r->envelope["attrs"][a.name], a.index) << a.name;
+}
+
+TEST(VpaiOmciCodec, CarriesEthernetFrameExtendedPm64) {
+    // Create carries the 16-octet control block: parent PPTP Ethernet UNI 0x0101, upstream.
+    auto f = frame(4, 0x40 | kCreate, 425, 0x0201,
+                   {0x00, 0x00, 0x00, 0x0B, 0x01, 0x01, 0x00, 0x00, 0x40, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00});
+    auto r = decode_request(f.data(), f.size());
+    ASSERT_TRUE(r);
+    EXPECT_EQ(r->envelope["attr_mask"], 0x4000);
+    EXPECT_EQ(r->envelope["attrs"]["control_block"], "0000000b010100004000000100000000");
+
+    // Three 64-bit counters fill 24 of the 25 octets of a Get response.
+    json rsp = {{"tci", 5}, {"op", kGet}, {"class", 425}, {"instance", 0x0201}, {"attr_mask", 0x3800},
+                {"attrs", {{"drop_events", 0}, {"octets", 0x123456789AULL}, {"frames", 0xFFFFFFFFFFFFFFFFULL}}}};
+    auto g = encode_upstream(rsp);
+    const auto* c = g.data() + kHeaderLen;
+    EXPECT_EQ(c[0], kSuccess);
+    EXPECT_EQ(c[1] << 8 | c[2], 0x3800);
+    const std::vector<std::uint8_t> octets(c + 11, c + 19);
+    EXPECT_EQ(octets, (std::vector<std::uint8_t>{0, 0, 0, 0x12, 0x34, 0x56, 0x78, 0x9A}));
+    EXPECT_TRUE(std::all_of(c + 19, c + 27, [](std::uint8_t b) { return b == 0xFF; }));
 }
 
 TEST(VpaiOmciCodec, AcceptsTheThreeBaselineLengths) {

@@ -186,6 +186,11 @@ Notes on the stack:
   `onu_created_qos` for this, and with `optical_avc: false`, as the
   simulator's per-cycle optical AVCs for its dashboard would flood the
   adapter with unsolicited notifications.
+- The adapter creates an Ethernet frame extended PM 64-bit ME (G.988
+  9.3.32.1) per UNI and direction; `voltctl device getextval
+  ethernet_frame_extended_pm <onu>` reads it. The simulator counts its
+  synthetic upstream load there once a T-CONT has an Alloc-ID, so
+  downstream counters and those of unprovisioned ONUs stay at zero.
 - rw-core queues logical port events for the SDN controller and blocks
   once 100 are pending. Without ONOS a grpcurl container
   (`change-events`) reads `ReceiveChangeEvents` in its place; without it,
