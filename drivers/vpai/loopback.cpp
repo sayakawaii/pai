@@ -401,12 +401,25 @@ private:
         }
     }
 
-    // Downstream frames are only counted: the emulated ONUs have no UNIs.
+    // Downstream frames are only counted: the emulated ONUs have no UNIs. A
+    // multicast frame counts for every ONU with a GEM port network CTP for it.
     void on_packet(const std::string& text) {
         json pkt = json::parse(text, nullptr, false);
         auto r = routing_of(pkt);
         if (!r || (!r->olt.empty() && r->olt != olt_)) return;
-        if (by_id(r->pon, r->onu)) ++ds_packets_;
+        if (!pkt.value("multicast", false)) {
+            if (by_id(r->pon, r->onu)) ++ds_packets_;
+            return;
+        }
+        const auto gem = pkt.value<std::uint16_t>("gem", 0);
+        for (const auto& u : onus_) {
+            if (u.pon != r->pon || u.state != 5) continue;
+            for (const auto& [key, attrs] : u.mib)
+                if (key.first == 268 && attrs.value<std::uint16_t>("port_id_value", 0) == gem) {
+                    ++ds_packets_;
+                    break;
+                }
+        }
     }
     std::uint64_t ds_packets_ = 0;
 

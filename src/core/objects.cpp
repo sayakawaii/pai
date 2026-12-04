@@ -241,14 +241,30 @@ OmciChannel Onu::open_omci(std::size_t queue_depth) {
 
 // --- Tcont ----------------------------------------------------------------
 
-Expected<GemPort> Tcont::create_gem_port(const GemPortSpec& s) {
+namespace {
+
+AttrList gem_attrs(const GemPortSpec& s, GemDirection direction) {
     AttrList a{{PAI_GEM_PORT_ATTR_GEM_ID, s.gem_id},
-               {PAI_GEM_PORT_ATTR_DIRECTION, static_cast<std::uint32_t>(s.direction)},
+               {PAI_GEM_PORT_ATTR_DIRECTION, static_cast<std::uint32_t>(direction)},
                {PAI_GEM_PORT_ATTR_ENCRYPTED, s.encrypted}};
     if (s.sai_bridge_port) a.emplace_back(PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT, *s.sai_bridge_port);
     if (s.internal_tag) a.emplace_back(PAI_GEM_PORT_ATTR_INTERNAL_TAG, *s.internal_tag);
     a.insert(a.end(), s.extra.begin(), s.extra.end());
-    auto id = ctx_->create(ObjectType::GemPort, id_, a);
+    return a;
+}
+
+}  // namespace
+
+Expected<GemPort> Tcont::create_gem_port(const GemPortSpec& s) {
+    auto id = ctx_->create(ObjectType::GemPort, id_, gem_attrs(s, s.direction));
+    if (!id) return std::unexpected(id.error());
+    return GemPort(ctx_, *id);
+}
+
+Expected<GemPort> PonPort::create_multicast_gem_port(const GemPortSpec& s) {
+    if (!ctx_->supports_multicast_gem())
+        return fail(Status::NotSupported, "driver has no multicast GEM ports (API 0.5)");
+    auto id = ctx_->create(ObjectType::GemPort, id_, gem_attrs(s, GemDirection::Downstream));
     if (!id) return std::unexpected(id.error());
     return GemPort(ctx_, *id);
 }

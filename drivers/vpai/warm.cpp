@@ -68,7 +68,7 @@ bool Driver::save_state(std::string& error) const {
                           {"granted_total", t.granted_total}, {"reported_total", t.reported_total}});
     auto& gems = st["gems"] = json::array();
     for (const auto& [_, g] : gems_)
-        gems.push_back({{"oid", g.oid}, {"tcont", g.tcont}, {"gem_id", g.gem_id}, {"direction", g.direction},
+        gems.push_back({{"oid", g.oid}, {"tcont", g.tcont}, {"pon", g.pon}, {"gem_id", g.gem_id}, {"direction", g.direction},
                         {"encrypted", g.encrypted}, {"sai_bridge_port", g.sai_bridge_port},
                         {"internal_tag", g.internal_tag}, {"us_bytes", g.us_bytes}, {"us_frames", g.us_frames},
                         {"ds_frames", g.ds_frames}, {"ds_bytes", g.ds_bytes}});
@@ -210,6 +210,7 @@ bool Driver::load_state(std::string& error) {
             GemObj g;
             g.oid = as<pai_object_id_t>(j, "oid");
             g.tcont = as<pai_object_id_t>(j, "tcont");
+            g.pon = j.value("pon", pai_object_id_t{0});
             g.gem_id = as<std::uint16_t>(j, "gem_id");
             g.direction = as<pai_gem_direction_t>(j, "direction");
             g.encrypted = j.at("encrypted").get<bool>();
@@ -219,9 +220,8 @@ bool Driver::load_state(std::string& error) {
             g.us_frames = j.value("us_frames", std::uint64_t{0});
             g.ds_frames = j.value("ds_frames", std::uint64_t{0});
             g.ds_bytes = j.value("ds_bytes", std::uint64_t{0});
-            auto& t = tconts_.at(g.tcont);
-            t.gems.push_back(g.oid);
-            pons_.at(onus_.at(t.onu).pon).gem_ids[g.gem_id] = g.oid;
+            if (g.tcont) tconts_.at(g.tcont).gems.push_back(g.oid);
+            pons_.at(gem_pon(g)).gem_ids[g.gem_id] = g.oid;
             if (g.sai_bridge_port) bridge_ports_[g.sai_bridge_port] = g.oid;
             gems_[g.oid] = g;
         }
@@ -423,21 +423,26 @@ pai_status_t Driver::reconcile_create(pai_object_type_t type, pai_object_id_t pa
     case PAI_OBJECT_TYPE_GEM_PORT: {
         const auto* gid = find(count, attrs, PAI_GEM_PORT_ATTR_GEM_ID);
         auto tit = tconts_.find(parent);
-        if (!gid || tit == tconts_.end()) break;
-        auto& pon = pons_.at(onus_.at(tit->second.onu).pon);
+        auto pit = tit == tconts_.end() ? pons_.find(parent) : pons_.find(onus_.at(tit->second.onu).pon);
+        if (!gid || pit == pons_.end()) break;
+        const bool multicast = tit == tconts_.end();
+        auto& pon = pit->second;
         auto g = pon.gem_ids.find(gid->value.u16);
         if (g == pon.gem_ids.end() || !unconfirmed_.count(g->second)) break;
         auto& gem = gems_.at(g->second);
-        auto dir = PAI_GEM_DIRECTION_BIDIRECTIONAL;
+        auto dir = multicast ? PAI_GEM_DIRECTION_DOWNSTREAM : PAI_GEM_DIRECTION_BIDIRECTIONAL;
         if (const auto* d = find(count, attrs, PAI_GEM_PORT_ATTR_DIRECTION))
             dir = static_cast<pai_gem_direction_t>(d->value.u32);
-        if (gem.tcont != parent || gem.direction != dir) {
+        if ((multicast ? gem.pon : gem.tcont) != parent || gem.direction != dir) {
             stale(gem.oid);
             break;
         }
         if (const auto* bp = find(count, attrs, PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT))
             if (auto rc = set_bridge_port(gem, bp->value.u64); rc != PAI_STATUS_SUCCESS) return rc;
-        if (const auto* e = find(count, attrs, PAI_GEM_PORT_ATTR_ENCRYPTED)) gem.encrypted = e->value.booldata;
+        if (const auto* e = find(count, attrs, PAI_GEM_PORT_ATTR_ENCRYPTED)) {
+            if (multicast && e->value.booldata) return PAI_STATUS_INVALID_ATTR_VALUE;
+            gem.encrypted = e->value.booldata;
+        }
         if (const auto* tag = find(count, attrs, PAI_GEM_PORT_ATTR_INTERNAL_TAG))
             if (auto rc = set_internal_tag(gem, tag->value.u16); rc != PAI_STATUS_SUCCESS) return rc;
         unconfirmed_.erase(gem.oid);
@@ -556,6 +561,8 @@ std::uint32_t Driver::remove_tree(pai_object_id_t oid) {
     std::vector<pai_object_id_t> children;
     if (auto it = pons_.find(oid); it != pons_.end()) {
         for (const auto& [_, c] : it->second.by_id) children.push_back(c);
+        for (const auto& [_, g] : it->second.gem_ids)
+            if (gems_.at(g).pon == oid) children.push_back(g);
         if (it->second.group) children.push_back(it->second.group);
         for (const auto& [toid, t] : trxs_)
             if (t.pon == oid) children.push_back(toid);

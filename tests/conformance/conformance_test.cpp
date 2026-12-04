@@ -1376,6 +1376,103 @@ TEST_F(HostPath, InternalTagIsUniquePerPonPort) {
     EXPECT_TRUE(b.set(PAI_GEM_PORT_ATTR_INTERNAL_TAG, std::uint16_t{100}));
 }
 
+class Multicast : public Conformance {
+protected:
+    void SetUp() override {
+        Conformance::SetUp();
+        if (!ctx_->supports_multicast_gem()) GTEST_SKIP() << "driver has no multicast GEM ports";
+        pon_ = pon();
+    }
+
+    pai::GemPort unicast_gem(std::uint16_t onu_id, std::uint16_t gem_id) {
+        auto o = pon_.create_onu({.serial = *pai::SerialNumber::parse(std::format("MCST{:08X}", onu_id)),
+                                  .onu_id = onu_id});
+        EXPECT_TRUE(o) << o.error().describe();
+        auto tc = o->create_tcont({.alloc_id = gem_id, .dba_profile = profile_.id()});
+        EXPECT_TRUE(tc) << tc.error().describe();
+        auto g = tc->create_gem_port({.gem_id = gem_id});
+        EXPECT_TRUE(g) << g.error().describe();
+        return *g;
+    }
+
+    pai::Status create_status(const pai::AttrList& attrs) {
+        auto r = ctx_->create(pai::ObjectType::GemPort, pon_.id(), attrs);
+        return r ? pai::Status::Success : r.error().status;
+    }
+
+    pai::PonPort pon_;
+};
+
+TEST_F(Multicast, CreateValidateAndSend) {
+    CLAUSES("S-5.3 S-5.5 S-8.29");
+    using enum pai::Status;
+    auto mc = pon_.create_multicast_gem_port({.gem_id = 4000});
+    ASSERT_TRUE(mc) << mc.error().describe();
+    EXPECT_EQ(ctx_->type_of(mc->id()), pai::ObjectType::GemPort);
+    EXPECT_TRUE(mc->get_as<pai::ObjectId>(PAI_GEM_PORT_ATTR_TCONT)->is_null());
+    EXPECT_EQ(*mc->get_as<std::uint32_t>(PAI_GEM_PORT_ATTR_DIRECTION), PAI_GEM_DIRECTION_DOWNSTREAM);
+    EXPECT_FALSE(*mc->get_as<bool>(PAI_GEM_PORT_ATTR_ENCRYPTED));
+
+    EXPECT_EQ(create_status({{PAI_GEM_PORT_ATTR_GEM_ID, std::uint16_t{4001}},
+                             {PAI_GEM_PORT_ATTR_DIRECTION, std::uint32_t{PAI_GEM_DIRECTION_BIDIRECTIONAL}}}),
+              InvalidAttrValue);
+    EXPECT_EQ(create_status({{PAI_GEM_PORT_ATTR_GEM_ID, std::uint16_t{4001}}, {PAI_GEM_PORT_ATTR_ENCRYPTED, true}}),
+              InvalidAttrValue);
+    auto enc = mc->set(PAI_GEM_PORT_ATTR_ENCRYPTED, true);
+    ASSERT_FALSE(enc);
+    EXPECT_EQ(enc.error().status, InvalidAttrValue);
+
+    // One GEM port ID space per PON port, multicast or not.
+    EXPECT_EQ(create_status({{PAI_GEM_PORT_ATTR_GEM_ID, std::uint16_t{4000}}}), ItemAlreadyExists);
+    auto onu = pon_.create_onu({.serial = *pai::SerialNumber::parse("MCST00000001"), .onu_id = 1});
+    ASSERT_TRUE(onu) << onu.error().describe();
+    auto tc = onu->create_tcont({.alloc_id = 1100, .dba_profile = profile_.id()});
+    ASSERT_TRUE(tc) << tc.error().describe();
+    auto dup = tc->create_gem_port({.gem_id = 4000});
+    ASSERT_FALSE(dup);
+    EXPECT_EQ(dup.error().status, ItemAlreadyExists);
+
+    // No ONU has to be up: the frame goes onto the PON.
+    if (ctx_->supports_host_path()) {
+        const auto f = frames::dhcp(4000);
+        ASSERT_TRUE(mc->send_packet(f)) << "PON port enabled, no ONU in O5";
+        const pai::StatId ids[] = {PAI_GEM_PORT_STAT_DS_FRAMES};
+        if (auto v = mc->stats(ids)) EXPECT_EQ((*v)[0], 1u);
+    }
+
+    ASSERT_TRUE(tc->remove());
+    ASSERT_TRUE(onu->remove());
+    auto in_use = pon_.remove();
+    ASSERT_FALSE(in_use);
+    EXPECT_EQ(in_use.error().status, ObjectInUse);
+    ASSERT_TRUE(mc->remove());
+    EXPECT_TRUE(pon_.remove());
+}
+
+TEST_F(Multicast, FlowsAreDownstreamAndCompeteOnThePonPort) {
+    CLAUSES("S-8.12 S-8.14 S-8.29");
+    if (!ctx_->supports(pai::ObjectType::Flow)) GTEST_SKIP() << "driver has no flows";
+    using enum pai::Status;
+    const auto status = [](const pai::Expected<pai::Flow>& r) { return r ? Success : r.error().status; };
+    auto mc = pon_.create_multicast_gem_port({.gem_id = 4000});
+    ASSERT_TRUE(mc) << mc.error().describe();
+    const pai::FlowSpec down{.direction = pai::FlowDirection::Downstream,
+                             .match_outer_vid = 4000,
+                             .action = pai::VlanAction::Pop};
+    EXPECT_EQ(status(mc->create_flow({.direction = pai::FlowDirection::Upstream})), InvalidAttrValue);
+    auto f = mc->create_flow(down);
+    ASSERT_TRUE(f) << f.error().describe();
+    auto g = unicast_gem(1, 1025);
+    EXPECT_EQ(status(g.create_flow(down)), ItemAlreadyExists);
+
+    auto in_use = mc->remove();
+    ASSERT_FALSE(in_use);
+    EXPECT_EQ(in_use.error().status, ObjectInUse);
+    ASSERT_TRUE(f->remove());
+    ASSERT_TRUE(mc->remove());
+    EXPECT_EQ(status(g.create_flow(down)), Success);
+}
+
 // The PON has to outlive the driver instance. Hardware does that by itself;
 // vpai's in-process loopback needs its persist mode.
 class WarmRestart : public Conformance {
@@ -1523,6 +1620,33 @@ TEST_F(WarmRestart, ReconcilesChannelGroups) {
     ASSERT_TRUE(removed);
     EXPECT_EQ(*removed, 0u);
     EXPECT_TRUE(run(onu2->tune(ct0->id(), 10s)));
+}
+
+TEST_F(WarmRestart, ReconcilesMulticastGemPorts) {
+    CLAUSES("S-3.9 S-3.10 S-8.29");
+    if (!ctx_->supports_multicast_gem()) GTEST_SKIP() << "driver has no multicast GEM ports";
+    auto p = pon();
+    auto kept = p.create_multicast_gem_port({.gem_id = 4000});
+    auto dropped = p.create_multicast_gem_port({.gem_id = 4001});
+    ASSERT_TRUE(kept && dropped);
+
+    ASSERT_TRUE(ctx_->shutdown_warm());
+    auto next = open(true);
+    ASSERT_TRUE(next);
+    ctx_ = std::move(next);
+    auto p2 = pon();
+    EXPECT_EQ(p2.id(), p.id());
+    auto kept2 = p2.create_multicast_gem_port({.gem_id = 4000});
+    ASSERT_TRUE(kept2) << kept2.error().describe();
+    EXPECT_EQ(kept2->id(), kept->id());
+    auto removed = ctx_->end_reconcile();
+    ASSERT_TRUE(removed);
+    EXPECT_EQ(*removed, 1u);
+    EXPECT_EQ(ctx_->type_of(dropped->id()), pai::ObjectType::Null);
+    EXPECT_EQ(*kept2->get_as<std::uint32_t>(PAI_GEM_PORT_ATTR_DIRECTION), PAI_GEM_DIRECTION_DOWNSTREAM);
+    auto in_use = p2.remove();
+    ASSERT_FALSE(in_use);
+    EXPECT_EQ(in_use.error().status, pai::Status::ObjectInUse);
 }
 
 TEST_F(WarmRestart, ReconcilesFlowsAndBridgePorts) {

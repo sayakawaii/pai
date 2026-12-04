@@ -138,6 +138,7 @@ struct TcontObj {
 struct GemObj {
     pai_object_id_t oid = 0;
     pai_object_id_t tcont = 0;
+    pai_object_id_t pon = 0;  // a multicast GEM port's parent; tcont is then 0
     std::uint16_t gem_id = 0;
     pai_gem_direction_t direction = PAI_GEM_DIRECTION_BIDIRECTIONAL;
     bool encrypted = false;
@@ -304,7 +305,7 @@ private:
     pai_status_t create_pon(std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
     pai_status_t create_onu(PonObj& pon, pai_object_id_t parent, std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
     pai_status_t create_tcont(OnuObj& onu, std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
-    pai_status_t create_gem(TcontObj& t, std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
+    pai_status_t create_gem(PonObj& pon, TcontObj* t, std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
     pai_status_t create_profile(std::uint32_t count, const pai_attribute_t* attrs, pai_object_id_t* oid);
     pai_status_t get_one(pai_object_id_t oid, pai_attribute_t& a);
     pai_status_t set_pon(PonObj& pon, const pai_attribute_t& a);
@@ -438,6 +439,9 @@ private:
 
     PonObj* pon_by_index(std::uint32_t index);
     OnuObj* onu_on(PonObj& pon, std::uint16_t id);
+    pai_object_id_t gem_pon(const GemObj& g) const {
+        return g.tcont ? onus_.at(tconts_.at(g.tcont).onu).pon : g.pon;
+    }
     void notify(const pai_notification_t& n, std::string payload = {});
 
     Settings cfg_;

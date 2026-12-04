@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.30)
 
 project(pai
-  VERSION 0.4.0
+  VERSION 0.5.0
   DESCRIPTION "PAI - PON Abstraction Interface"
   LANGUAGES C CXX)
 

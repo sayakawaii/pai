@@ -1,4 +1,4 @@
-# PAI driver specification (API 0.4)
+# PAI driver specification (API 0.5)
 
 This document is normative. It states what a PAI driver has to do so that any
 PAI application can drive it. [object-model.md](object-model.md) lists every
@@ -145,7 +145,8 @@ both non-NULL. It MUST provide either both or neither.
   and Trap are OPTIONAL. `query_object_support` MUST report support exactly.
   `create_object` for an unsupported type MUST fail with
   `PAI_STATUS_NOT_SUPPORTED`.
-- **S-5.3** The parent of each type is fixed (object-model.md). Create with a
+- **S-5.3** The parent of each type is fixed (object-model.md); a GEM port's
+  is a T-CONT, or a PON port for a multicast GEM port (S-8.29). Create with a
   parent of the wrong type, or with a parent that does not exist, MUST fail
   with `PAI_STATUS_INVALID_OBJECT_ID`.
 - **S-5.4** `remove_object` MUST fail with `PAI_STATUS_OBJECT_IN_USE`, changing
@@ -310,6 +311,20 @@ both non-NULL. It MUST provide either both or neither.
   per ONU for upstream flows and per PON port for downstream flows. A
   downstream flow on a GEM port with an internal tag (S-8.28) only needs to
   be unique on that GEM port, since the tag selects the GEM port first.
+- **S-8.29** Multicast GEM ports (0.5) are OPTIONAL. A multicast GEM port
+  is created on a PON port instead of a T-CONT; a driver without them MUST
+  fail the create with `PAI_STATUS_NOT_SUPPORTED`, and
+  `PAI_OLT_ATTR_MULTICAST_GEM` MUST read true exactly when it has them. It
+  is downstream-only:
+  `direction` defaults to DOWNSTREAM, and BIDIRECTIONAL or `encrypted` true
+  MUST be rejected with `INVALID_ATTR_VALUE`. Its GEM port ID is in the PON
+  port's GEM port ID space (S-5.5), and its `tcont` reads as null. A frame
+  sent on it, by a downstream flow or `packet_send`, MUST go onto the PON
+  once, for every ONU of the port; the ONUs that pass it on to a UNI are the
+  ones configured for it through OMCI (multicast GEM interworking
+  termination point, G.988), which is the application's. `packet_send` on
+  it needs only the PON port enabled. Its downstream flows are among the PON
+  port's for S-8.14, unless it has an internal tag.
 
 ### Protection group (optional)
 

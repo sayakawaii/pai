@@ -275,11 +275,12 @@ pai_status_t Driver::create_locked(pai_object_type_t type, pai_object_id_t paren
         rc = it == onus_.end() ? PAI_STATUS_INVALID_OBJECT_ID : create_tcont(it->second, count, attrs, oid);
         break;
     }
-    case PAI_OBJECT_TYPE_GEM_PORT: {
-        auto it = tconts_.find(parent);
-        rc = it == tconts_.end() ? PAI_STATUS_INVALID_OBJECT_ID : create_gem(it->second, count, attrs, oid);
+    case PAI_OBJECT_TYPE_GEM_PORT:
+        if (auto it = tconts_.find(parent); it != tconts_.end())
+            rc = create_gem(pons_.at(onus_.at(it->second.onu).pon), &it->second, count, attrs, oid);
+        else if (auto p = pons_.find(parent); p != pons_.end())
+            rc = create_gem(p->second, nullptr, count, attrs, oid);
         break;
-    }
     case PAI_OBJECT_TYPE_FLOW: {
         auto it = gems_.find(parent);
         rc = it == gems_.end() ? PAI_STATUS_INVALID_OBJECT_ID : create_flow(it->second, count, attrs, oid);
@@ -399,24 +400,29 @@ pai_status_t Driver::create_tcont(OnuObj& onu, std::uint32_t count, const pai_at
     return PAI_STATUS_SUCCESS;
 }
 
-pai_status_t Driver::create_gem(TcontObj& t, std::uint32_t count, const pai_attribute_t* attrs,
+pai_status_t Driver::create_gem(PonObj& pon, TcontObj* t, std::uint32_t count, const pai_attribute_t* attrs,
                                 pai_object_id_t* oid) {
     const auto* gid = find(count, attrs, PAI_GEM_PORT_ATTR_GEM_ID);
     if (!gid) return PAI_STATUS_MANDATORY_ATTR_MISSING;
-    auto& pon = pons_.at(onus_.at(t.onu).pon);
     const auto r = ranges_for(pon.tech);
     if (gid->value.u16 < r.gem_min || gid->value.u16 > r.gem_max) return PAI_STATUS_INVALID_ATTR_VALUE;
     for (auto* p : group_ports(pon))
         if (p->gem_ids.count(gid->value.u16)) return PAI_STATUS_ITEM_ALREADY_EXISTS;
     GemObj g;
     g.oid = make_oid(PAI_OBJECT_TYPE_GEM_PORT);
-    g.tcont = t.oid;
+    g.tcont = t ? t->oid : 0;
+    g.pon = t ? 0 : pon.oid;
     g.gem_id = gid->value.u16;
+    if (!t) g.direction = PAI_GEM_DIRECTION_DOWNSTREAM;
     if (const auto* d = find(count, attrs, PAI_GEM_PORT_ATTR_DIRECTION)) {
         if (d->value.u32 > PAI_GEM_DIRECTION_DOWNSTREAM) return PAI_STATUS_INVALID_ATTR_VALUE;
+        if (!t && d->value.u32 != PAI_GEM_DIRECTION_DOWNSTREAM) return PAI_STATUS_INVALID_ATTR_VALUE;
         g.direction = static_cast<pai_gem_direction_t>(d->value.u32);
     }
-    if (const auto* e = find(count, attrs, PAI_GEM_PORT_ATTR_ENCRYPTED)) g.encrypted = e->value.booldata;
+    if (const auto* e = find(count, attrs, PAI_GEM_PORT_ATTR_ENCRYPTED)) {
+        if (!t && e->value.booldata) return PAI_STATUS_INVALID_ATTR_VALUE;
+        g.encrypted = e->value.booldata;
+    }
     const auto* bp = find(count, attrs, PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT);
     if (bp && bp->value.u64 && bridge_ports_.count(bp->value.u64)) return PAI_STATUS_ITEM_ALREADY_EXISTS;
     const auto* tag = find(count, attrs, PAI_GEM_PORT_ATTR_INTERNAL_TAG);
@@ -428,7 +434,7 @@ pai_status_t Driver::create_gem(TcontObj& t, std::uint32_t count, const pai_attr
     }
     auto& stored = gems_[g.oid] = g;
     if (bp) set_bridge_port(stored, bp->value.u64);
-    t.gems.push_back(g.oid);
+    if (t) t->gems.push_back(g.oid);
     pon.gem_ids[g.gem_id] = g.oid;
     *oid = g.oid;
     return PAI_STATUS_SUCCESS;
@@ -473,7 +479,9 @@ pai_status_t Driver::remove_locked(pai_object_id_t oid) {
         // The channel group's ODN is addressed by the first member's index.
         const bool wire = p.channel_group && cgroups_.at(p.channel_group).cts.size() > 1 &&
                           cgroups_.at(p.channel_group).cts.front() == oid;
-        if (!p.by_id.empty() || p.group || wire || trap_scoped(oid)) {
+        const bool multicast = std::any_of(p.gem_ids.begin(), p.gem_ids.end(),
+                                           [&](const auto& e) { return gems_.at(e.second).pon == oid; });
+        if (!p.by_id.empty() || multicast || p.group || wire || trap_scoped(oid)) {
             rc = PAI_STATUS_OBJECT_IN_USE;
         } else {
             leave_channel_group(it->second);
@@ -514,9 +522,11 @@ pai_status_t Driver::remove_locked(pai_object_id_t oid) {
         if (!it->second.flows.empty() || trap_scoped(oid)) {
             rc = PAI_STATUS_OBJECT_IN_USE;
         } else {
-            auto& t = tconts_.at(it->second.tcont);
-            pons_.at(onus_.at(t.onu).pon).gem_ids.erase(it->second.gem_id);
-            t.gems.erase(std::remove(t.gems.begin(), t.gems.end(), oid), t.gems.end());
+            pons_.at(gem_pon(it->second)).gem_ids.erase(it->second.gem_id);
+            if (it->second.tcont) {
+                auto& t = tconts_.at(it->second.tcont);
+                t.gems.erase(std::remove(t.gems.begin(), t.gems.end(), oid), t.gems.end());
+            }
             set_bridge_port(it->second, 0);
             gems_.erase(it);
             rc = PAI_STATUS_SUCCESS;
@@ -579,8 +589,8 @@ pai_status_t Driver::set(pai_object_id_t oid, const pai_attribute_t* attr) {
             }
         } else if (auto g = gems_.find(oid); g != gems_.end()) {
             if (attr->id == PAI_GEM_PORT_ATTR_ENCRYPTED) {
-                g->second.encrypted = attr->value.booldata;
-                rc = PAI_STATUS_SUCCESS;
+                rc = g->second.pon && attr->value.booldata ? PAI_STATUS_INVALID_ATTR_VALUE : PAI_STATUS_SUCCESS;
+                if (rc == PAI_STATUS_SUCCESS) g->second.encrypted = attr->value.booldata;
             } else if (attr->id == PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT) {
                 rc = set_bridge_port(g->second, attr->value.u64);
             } else if (attr->id == PAI_GEM_PORT_ATTR_INTERNAL_TAG) {
@@ -728,9 +738,10 @@ pai_status_t Driver::get_one(pai_object_id_t oid, pai_attribute_t& a) {
         case PAI_OLT_ATTR_OMCI_FORMAT:
             v.u32 = cfg_.omci_binary ? PAI_OMCI_FORMAT_G988_BINARY : PAI_OMCI_FORMAT_JSON;
             return PAI_STATUS_SUCCESS;
-        case PAI_OLT_ATTR_DRIVER_VERSION: put_chars(a, "0.4.0"); return PAI_STATUS_SUCCESS;
+        case PAI_OLT_ATTR_DRIVER_VERSION: put_chars(a, "0.5.0"); return PAI_STATUS_SUCCESS;
         case PAI_OLT_ATTR_WARM_BOOT: v.booldata = warm_boot_; return PAI_STATUS_SUCCESS;
         case PAI_OLT_ATTR_RECONCILING: v.booldata = reconciling_; return PAI_STATUS_SUCCESS;
+        case PAI_OLT_ATTR_MULTICAST_GEM: v.booldata = true; return PAI_STATUS_SUCCESS;
         case VPAI_OLT_ATTR_TRANSPORT: put_chars(a, tr_->describe()); return PAI_STATUS_SUCCESS;
         }
         return PAI_STATUS_INVALID_ATTRIBUTE;
@@ -912,7 +923,7 @@ pai_status_t Driver::capability(pai_object_type_t type, pai_attr_id_t attr, pai_
     cap->get_implemented = true;
     switch (type) {
     case PAI_OBJECT_TYPE_OLT:
-        if (attr > PAI_OLT_ATTR_RECONCILING && attr != VPAI_OLT_ATTR_TRANSPORT &&
+        if (attr > PAI_OLT_ATTR_MULTICAST_GEM && attr != VPAI_OLT_ATTR_TRANSPORT &&
             attr != VPAI_OLT_ATTR_INJECT_COMMAND && attr != VPAI_OLT_ATTR_IMPAIR)
             return PAI_STATUS_INVALID_ATTRIBUTE;
         cap->set_implemented = attr == VPAI_OLT_ATTR_INJECT_COMMAND || attr == VPAI_OLT_ATTR_IMPAIR;

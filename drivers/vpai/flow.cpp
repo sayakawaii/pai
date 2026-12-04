@@ -92,21 +92,20 @@ pai_status_t Driver::parse_flow(std::uint32_t count, const pai_attribute_t* attr
 }
 
 const FlowObj* Driver::flow_conflict(const GemObj& gem, const FlowObj& f) const {
-    const auto& onu = onus_.at(tconts_.at(gem.tcont).onu);
     const auto check = [&](const GemObj& g) -> const FlowObj* {
         for (auto oid : g.flows)
             if (const auto& other = flows_.at(oid); other.same_classifier(f)) return &other;
         return nullptr;
     };
     if (f.direction == PAI_FLOW_DIRECTION_UPSTREAM) {
-        for (auto t : onu.tconts)
+        for (auto t : onus_.at(tconts_.at(gem.tcont).onu).tconts)
             for (auto g : tconts_.at(t).gems)
                 if (const auto* c = check(gems_.at(g))) return c;
         return nullptr;
     }
     // The internal tag selects its GEM port before any classifier (S-8.14).
     if (gem.internal_tag) return check(gem);
-    for (const auto& [_, g] : pons_.at(onu.pon).gem_ids)
+    for (const auto& [_, g] : pons_.at(gem_pon(gem)).gem_ids)
         if (!gems_.at(g).internal_tag)
             if (const auto* c = check(gems_.at(g))) return c;
     return nullptr;

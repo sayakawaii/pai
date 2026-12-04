@@ -28,7 +28,7 @@ extern "C" {
 /* ------------------------------------------------------------------------ */
 
 #define PAI_API_VERSION_MAJOR 0
-#define PAI_API_VERSION_MINOR 4
+#define PAI_API_VERSION_MINOR 5
 #define PAI_API_VERSION ((PAI_API_VERSION_MAJOR << 16) | PAI_API_VERSION_MINOR)
 
 /* Minor version that introduced a feature; members of pai_drv_api_t added
@@ -37,6 +37,7 @@ extern "C" {
 #define PAI_API_MINOR_PM 3 /* PHY counters, SD/SF alarms, GEM port stats */
 #define PAI_API_MINOR_TWDM 3 /* NG-PON2 channel groups and ONU tuning */
 #define PAI_API_MINOR_HOST_PATH 4 /* protocol traps and packet I/O */
+#define PAI_API_MINOR_MULTICAST 5 /* multicast GEM ports on a PON port */
 
 /* Symbol every driver library must export. */
 #define PAI_DRV_ENTRY_SYMBOL "pai_drv_get_api"
@@ -142,7 +143,7 @@ typedef enum pai_dba_additional_t {
 
 typedef enum pai_gem_direction_t {
     PAI_GEM_DIRECTION_BIDIRECTIONAL = 0,
-    PAI_GEM_DIRECTION_DOWNSTREAM = 1
+    PAI_GEM_DIRECTION_DOWNSTREAM = 1  /* always, for a multicast GEM port */
 } pai_gem_direction_t;
 
 typedef enum pai_tcont_state_t {
@@ -229,6 +230,7 @@ typedef enum pai_olt_attr_t {
     PAI_OLT_ATTR_DRIVER_VERSION = 4,   /* chardata RO                        */
     PAI_OLT_ATTR_WARM_BOOT = 5,        /* bool RO: started from saved state   (0.2) */
     PAI_OLT_ATTR_RECONCILING = 6,      /* bool RO: reconcile window is open   (0.2) */
+    PAI_OLT_ATTR_MULTICAST_GEM = 7,    /* bool RO: multicast GEM ports        (0.5) */
     PAI_OLT_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
 } pai_olt_attr_t;
 
@@ -290,8 +292,11 @@ typedef enum pai_tcont_attr_t {
     PAI_TCONT_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
 } pai_tcont_attr_t;
 
+/* A GEM port's parent is a T-CONT, or (0.5, optional) a PON port: a
+ * multicast GEM port, downstream only, sent once to every ONU of the port.
+ * Which ONUs pass it on to a UNI is set up through OMCI. */
 typedef enum pai_gem_port_attr_t {
-    PAI_GEM_PORT_ATTR_TCONT = 0,      /* oid RO (parent)                       */
+    PAI_GEM_PORT_ATTR_TCONT = 0,      /* oid RO (parent; null if multicast)    */
     PAI_GEM_PORT_ATTR_GEM_ID = 1,     /* u16 MC CO                             */
     PAI_GEM_PORT_ATTR_DIRECTION = 2,  /* u32 pai_gem_direction_t CO            */
     PAI_GEM_PORT_ATTR_ENCRYPTED = 3,  /* bool CS                               */

@@ -545,11 +545,33 @@ the GEM port changes, undoes the line tag on lifted frames before
 delivering them, and builds it (then the internal tag) on frames sent to
 the subscriber.
 
+## Multicast GEM ports (API 0.5)
+
+A multicast stream crosses the PON once: the OLT sends it on one GEM port
+that every ONU receives, and each ONU passes it to a UNI only when OMCI has
+configured it to (multicast GEM interworking termination point, multicast
+operations profile, G.988). PAI models the GEM port; the ONU side stays the
+application's OMCI.
+
+- A multicast GEM port is a `GemPort` whose parent is a `PonPort`
+  (`PonPort::create_multicast_gem_port`, S-8.29): downstream only, never
+  encrypted, its ID in the PON port's GEM port ID space, `tcont` null. It
+  is optional; `Context::supports_multicast_gem` reads
+  `PAI_OLT_ATTR_MULTICAST_GEM`.
+- Its downstream flows select which frames from the switch go on it, as on
+  any GEM port; replication to the PON ports a group reaches is the
+  switch's (SAI L2MC / IPMC groups).
+- `packet_send` on it needs only the PON port enabled.
+
+vpai sends such a frame on `pkt.downstream` flagged multicast, and gopon's
+simulator delivers it to every O5 ONU of the PON with a GEM port network
+CTP for that GEM port ID.
+
 ## Testing strategy
 
 | Level | What | Where |
 | --- | --- | --- |
 | Unit | serial numbers, metadata tables, run loop, core validation against a mock driver, C99 header compile, vpai G.988 OMCI codec, vpai upstream FEC model and SD / SF detector | `tests/unit` |
-| Conformance | tiered (core, alarms, flow, protection, twdm, host-path, warm-restart): activation, provisioning, ID ranges, dependencies, OMCI passthrough, authentication, admin down, LOS, dying gasp, feeder cut, PHY counters, SD / SF, rogue ONU, deactivation failure, Type-B switchover and commands, NG-PON2 channel groups and tuning, flow rules and conflicts, traps, frame lifting and injection, warm restart (including flows and traps); runs against any driver, with physical stimuli from a test fixture ([conformance](conformance.md)) | `tests/conformance` |
+| Conformance | tiered (core, alarms, flow, protection, twdm, host-path, multicast, warm-restart): activation, provisioning, ID ranges, dependencies, OMCI passthrough, authentication, admin down, LOS, dying gasp, feeder cut, PHY counters, SD / SF, rogue ONU, deactivation failure, Type-B switchover and commands, NG-PON2 channel groups and tuning, flow rules and conflicts, traps, frame lifting and injection, multicast GEM ports, warm restart (including flows, traps and multicast GEM ports); runs against any driver, with physical stimuli from a test fixture ([conformance](conformance.md)) | `tests/conformance` |
 | Tool | `paictl bringup` over vpai's loopback transport with 64 ONUs and G.988 binary OMCI; Type-B switchover and revert plus a warm restart of 32 provisioned ONUs; two OLTs on one run loop | `tests/CMakeLists.txt` |
 | End-to-end | `paictl bringup` over Kafka against gopon's ont-simulator with 1024 ONUs and G.988 binary OMCI (`OMCI_FORMAT=json` for the envelope), plus LOS, dying gasp, deactivation failure, a Type-B switchover of 64 ONUs and a warm restart under the live PON; `OLTS=2` repeats all of it on two OLTs at once | `tests/e2e/run.sh` |

@@ -15,6 +15,7 @@ when every test in that tier passes.
 | protection | `Protection` | Type-B switchover on signal fail, revertive WTR, operator commands (forced switch, clear, lockout) | `PAI_OBJECT_TYPE_PROTECTION_GROUP`; a fixture for the signal-fail test |
 | twdm | `Twdm` | NG-PON2 channel group rules (channel IDs, ID uniqueness across the group, membership), tuning an ONU between channel terminations and back, tuning at creation, recovery on another channel when one goes down | `PAI_OBJECT_TYPE_CHANNEL_GROUP`; NG-PON2 ports 0 and 1 on one ODN |
 | host-path | `HostPath` | trap creation, validation and match uniqueness, frames lifted with their GEM port, ONU and trap, most specific scope winning, rate limiting, downstream injection, internal tag uniqueness per PON port | `PAI_OBJECT_TYPE_TRAP` and `packet_send`; a fixture that sends upstream frames |
+| multicast | `Multicast` | multicast GEM ports on a PON port: downstream only, not encrypted, GEM port ID shared with the ONUs' GEM ports, `packet_send` without an ONU in O5, downstream flows competing with the PON port's, removal order | `PAI_OLT_ATTR_MULTICAST_GEM`; `packet_send` and `PAI_OBJECT_TYPE_FLOW` for some checks |
 | warm-restart | `WarmRestart` | cold start without saved state, ONUs kept in O5 with the same IDs, reconciliation of T-CONTs, GEM ports, flows, bridge ports, channel groups, traps and internal tags | `shutdown_warm`, `reconcile_end` |
 
 Each tier gets one verdict:

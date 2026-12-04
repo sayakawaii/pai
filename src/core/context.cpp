@@ -481,6 +481,12 @@ Expected<void> Context::packet_send(ObjectId gem_port, std::span<const std::uint
                  "packet_send");
 }
 
+bool Context::supports_multicast_gem() const {
+    if (!impl_->has(PAI_API_MINOR_MULTICAST)) return false;
+    auto v = olt_attr(PAI_OLT_ATTR_MULTICAST_GEM);
+    return v && std::get<bool>(*v);
+}
+
 Expected<ObjectId> Context::create_trap(ObjectId scope, const TrapSpec& s) {
     AttrList a{{PAI_TRAP_ATTR_PROTOCOL, static_cast<std::uint32_t>(s.protocol)}};
     if (s.match_outer_vid) a.emplace_back(PAI_TRAP_ATTR_MATCH_OUTER_VID, *s.match_outer_vid);

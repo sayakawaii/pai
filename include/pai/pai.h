@@ -1,5 +1,5 @@
 /*
- * PAI northbound C API (API 0.4).
+ * PAI northbound C API (API 0.5).
  *
  * A C binding of the PAI core for applications that are not written in
  * C++26: Go through cgo, Python through ctypes or cffi, or plain C. It uses
@@ -121,6 +121,10 @@ PAI_C_API pai_status_t pai_omci_send(pai_handle_t *handle, pai_object_id_t onu, 
 PAI_C_API bool pai_supports_host_path(pai_handle_t *handle);
 PAI_C_API pai_status_t pai_packet_send(pai_handle_t *handle, pai_object_id_t gem_port, const uint8_t *data,
                                        uint32_t length);
+
+/* Multicast GEM ports (API 0.5, optional): a GEM port created on a PON port,
+ * downstream only, sent to every ONU of the port. */
+PAI_C_API bool pai_supports_multicast_gem(pai_handle_t *handle);
 
 /* --- Metadata ----------------------------------------------------------- */
 

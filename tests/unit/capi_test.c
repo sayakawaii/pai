@@ -164,6 +164,7 @@ int main(void) {
     /* Host path: an EAPOL-Start from the ONU is lifted, its frame copied into
      * the caller's buffer; a frame goes back down on the GEM port. */
     CHECK(pai_supports_host_path(h));
+    CHECK(pai_supports_multicast_gem(h));
     memset(a, 0, sizeof a);
     a[0].id = PAI_TCONT_ATTR_ALLOC_ID;
     a[0].value.u16 = 1024;

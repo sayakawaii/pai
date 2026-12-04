@@ -358,6 +358,8 @@ PAI_C_API pai_status_t pai_packet_send(pai_handle_t* h, pai_object_id_t gem_port
     return status_of(h->ctx->packet_send(ObjectId{gem_port}, std::span<const std::uint8_t>(data, length)));
 }
 
+PAI_C_API bool pai_supports_multicast_gem(pai_handle_t* h) { return h && h->ctx->supports_multicast_gem(); }
+
 PAI_C_API const char* pai_object_type_name(pai_object_type_t type) {
     const auto name = to_string(static_cast<ObjectType>(type));
     return name == "unknown" ? "" : name.data();

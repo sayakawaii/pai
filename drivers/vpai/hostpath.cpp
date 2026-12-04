@@ -219,7 +219,7 @@ bool Driver::trap_scoped(pai_object_id_t scope) const {
 
 pai_status_t Driver::set_internal_tag(GemObj& g, std::uint16_t tag) {
     if (tag > kMaxVid) return PAI_STATUS_INVALID_ATTR_VALUE;
-    const auto& pon = pons_.at(onus_.at(tconts_.at(g.tcont).onu).pon);
+    const auto& pon = pons_.at(gem_pon(g));
     if (tag) {
         for (const auto& [_, oid] : pon.gem_ids)
             if (oid != g.oid && gems_.at(oid).internal_tag == tag) return PAI_STATUS_ITEM_ALREADY_EXISTS;
@@ -249,14 +249,24 @@ pai_status_t Driver::packet_send(pai_object_id_t gem, const std::uint8_t* data, 
 }
 
 pai_status_t Driver::send_down(GemObj& g, const std::uint8_t* data, std::uint32_t len) {
-    auto& onu = onus_.at(tconts_.at(g.tcont).onu);
-    if (onu.step != Step::Active) return PAI_STATUS_UNINITIALIZED;
-    auto& pon = pons_.at(onu.pon);
-    const auto wire = wire_index(pon);
-    json msg = {{"olt", cfg_.olt_id}, {"pon", wire},           {"onu", onu.id},
-                {"gem", g.gem_id},    {"frame", to_hex(data, len)}, {"ts", now_rfc3339()}};
-    tr_->send(topic::kPacketDs, cfg_.olt_id + "/" + std::to_string(wire) + "/" + std::to_string(onu.id),
-              msg.dump());
+    if (g.pon) {
+        // Once onto the PON; every ONU sees it (S-8.29).
+        auto& pon = pons_.at(g.pon);
+        if (!pon.admin) return PAI_STATUS_UNINITIALIZED;
+        const auto wire = wire_index(pon);
+        json msg = {{"olt", cfg_.olt_id}, {"pon", wire},          {"onu", 0},
+                    {"gem", g.gem_id},    {"multicast", true},     {"frame", to_hex(data, len)},
+                    {"ts", now_rfc3339()}};
+        tr_->send(topic::kPacketDs, cfg_.olt_id + "/" + std::to_string(wire), msg.dump());
+    } else {
+        auto& onu = onus_.at(tconts_.at(g.tcont).onu);
+        if (onu.step != Step::Active) return PAI_STATUS_UNINITIALIZED;
+        const auto wire = wire_index(pons_.at(onu.pon));
+        json msg = {{"olt", cfg_.olt_id}, {"pon", wire},           {"onu", onu.id},
+                    {"gem", g.gem_id},    {"frame", to_hex(data, len)}, {"ts", now_rfc3339()}};
+        tr_->send(topic::kPacketDs, cfg_.olt_id + "/" + std::to_string(wire) + "/" + std::to_string(onu.id),
+                  msg.dump());
+    }
     ++g.ds_frames;
     g.ds_bytes += len;
     return PAI_STATUS_SUCCESS;
@@ -274,7 +284,7 @@ void Driver::on_packet(const std::string& text, Clock::time_point now) {
     const auto gem_it = pon->gem_ids.find(msg.value<std::uint16_t>("gem", 0));
     if (gem_it == pon->gem_ids.end()) return;
     auto& gem = gems_.at(gem_it->second);
-    if (tconts_.at(gem.tcont).onu != onu->oid || gem.direction != PAI_GEM_DIRECTION_BIDIRECTIONAL) return;
+    if (gem.direction != PAI_GEM_DIRECTION_BIDIRECTIONAL || tconts_.at(gem.tcont).onu != onu->oid) return;
     std::vector<std::uint8_t> frame;
     Headers h;
     if (!from_hex(msg.value("frame", ""), frame) || !parse(frame, h)) return;

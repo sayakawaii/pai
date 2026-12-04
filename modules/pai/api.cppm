@@ -459,6 +459,9 @@ public:
     Expected<Onu> create_onu(const OnuSpec& spec);
     std::vector<Expected<Onu>> create_onus(std::span<const OnuSpec> specs);
     Expected<Trap> create_trap(const TrapSpec& spec);
+    // Downstream-only GEM port sent to every ONU of the port (API 0.5,
+    // optional); `spec.direction` is ignored.
+    Expected<GemPort> create_multicast_gem_port(const GemPortSpec& spec);
 
     Expected<void> set_admin_state(bool up);
     Expected<OperStatus> oper_status() const;
@@ -557,6 +560,9 @@ public:
     bool supports_host_path() const;
     Expected<void> packet_send(ObjectId gem_port, std::span<const std::uint8_t> frame);
     Expected<ObjectId> create_trap(ObjectId scope, const TrapSpec& spec);
+
+    // Multicast GEM ports on a PON port (API 0.5, optional).
+    bool supports_multicast_gem() const;
 
     struct Impl;
 

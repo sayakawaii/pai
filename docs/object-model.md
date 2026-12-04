@@ -111,11 +111,13 @@ Stats: granted_bytes, reported_bytes.
 
 ## GemPort
 
-Parent: Tcont.
+Parent: Tcont, or PonPort for a multicast GEM port (0.5, optional):
+downstream-only, sent once to every ONU of the PON port, with the ONUs that
+receive it configured through OMCI.
 
 | Attribute | Type | Flags | Notes |
 | --- | --- | --- | --- |
-| tcont | oid | RO | |
+| tcont | oid | RO | null for a multicast GEM port |
 | gem_id | u16 | MC, CO | unique per PON; 256..4094 GPON, 1024..65534 otherwise |
 | direction | u32 | CO | bidirectional or downstream-only (multicast) |
 | encrypted | bool | CS | |
@@ -234,7 +236,7 @@ most specific scope matching a frame wins. Stats: packets, rate_drops, drops.
 ## Removal rules
 
 An object cannot be removed while it has children or is referenced:
-PonPort with ONUs or in a protection group (or, while other members remain,
+PonPort with ONUs or multicast GEM ports or in a protection group (or, while other members remain,
 the first member of a channel group), ProtectionGroup with ONUs,
 ChannelGroup with member ports, ONU
 with T-CONTs, T-CONT with GEM ports, GEM port with flows, DbaProfile used by

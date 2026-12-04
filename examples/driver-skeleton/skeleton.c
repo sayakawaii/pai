@@ -81,7 +81,8 @@ static pai_status_t get_attribute(pai_drv_ctx_t *ctx, pai_object_id_t oid, uint3
         case PAI_OLT_ATTR_OMCI_FORMAT: a->value.u32 = PAI_OMCI_FORMAT_G988_BINARY; break;
         case PAI_OLT_ATTR_DRIVER_VERSION: put_chars(a, "0.0.1"); break;
         case PAI_OLT_ATTR_WARM_BOOT:
-        case PAI_OLT_ATTR_RECONCILING: a->value.booldata = false; break;
+        case PAI_OLT_ATTR_RECONCILING:
+        case PAI_OLT_ATTR_MULTICAST_GEM: a->value.booldata = false; break;
         default: return PAI_STATUS_INVALID_ATTRIBUTE;
         }
     }
@@ -110,7 +111,7 @@ static pai_status_t query_attr_capability(pai_drv_ctx_t *ctx, pai_object_type_t 
     (void)ctx;
     if (!cap) return PAI_STATUS_INVALID_PARAMETER;
     if (type != PAI_OBJECT_TYPE_OLT) return PAI_STATUS_NOT_SUPPORTED;
-    if (attr > PAI_OLT_ATTR_RECONCILING) return PAI_STATUS_INVALID_ATTRIBUTE;
+    if (attr > PAI_OLT_ATTR_MULTICAST_GEM) return PAI_STATUS_INVALID_ATTRIBUTE;
     memset(cap, 0, sizeof *cap);
     cap->get_implemented = true;
     return PAI_STATUS_SUCCESS;

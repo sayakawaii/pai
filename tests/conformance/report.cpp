@@ -39,11 +39,12 @@ const std::map<std::string, Tier>& tiers() {
         {"WarmRestart", {"warm-restart", "shutdown_warm, reconcile_end"}},
         {"Twdm", {"twdm", "PAI_OBJECT_TYPE_CHANNEL_GROUP, NG-PON2 tuning"}},
         {"HostPath", {"host-path", "PAI_OBJECT_TYPE_TRAP, packet_send, fixture: send_upstream"}},
+        {"Multicast", {"multicast", "PAI_OLT_ATTR_MULTICAST_GEM"}},
     };
     return t;
 }
 
-const char* order[] = {"core", "alarms", "flow", "protection", "twdm", "host-path", "warm-restart"};
+const char* order[] = {"core", "alarms", "flow", "protection", "twdm", "host-path", "multicast", "warm-restart"};
 
 class Report : public ::testing::EmptyTestEventListener {
     void OnTestProgramEnd(const ::testing::UnitTest& unit) override {

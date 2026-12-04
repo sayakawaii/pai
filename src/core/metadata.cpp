@@ -32,6 +32,7 @@ constexpr AttrMeta kAttrs[] = {
     {ObjectType::Olt, PAI_OLT_ATTR_DRIVER_VERSION, "driver_version", Chardata, RO},
     {ObjectType::Olt, PAI_OLT_ATTR_WARM_BOOT, "warm_boot", Bool, RO},
     {ObjectType::Olt, PAI_OLT_ATTR_RECONCILING, "reconciling", Bool, RO},
+    {ObjectType::Olt, PAI_OLT_ATTR_MULTICAST_GEM, "multicast_gem", Bool, RO},
 
     {ObjectType::PonPort, PAI_PON_PORT_ATTR_INDEX, "index", U32, MC | CO},
     {ObjectType::PonPort, PAI_PON_PORT_ATTR_TECH, "tech", U32, MC | CO},

@@ -57,6 +57,8 @@ static_assert(PAI_OBJECT_TYPE_TRAP == 11 && PAI_NOTIFICATION_PACKET_RX == 10);
 static_assert(PAI_GEM_PORT_ATTR_INTERNAL_TAG == 5 && PAI_TRAP_ATTR_ADMIN_STATE == 8);
 static_assert(PAI_TRAP_PROTOCOL_CUSTOM == 64 && PAI_TRAP_STAT_DROPS == 2);
 static_assert(PAI_ATTR_CUSTOM_RANGE_START == 0x10000000u);
+// 0.5
+static_assert(PAI_OLT_ATTR_MULTICAST_GEM == 7 && PAI_API_MINOR_MULTICAST == 5);
 
 TEST(AbiLayout, PinnedAtCompileTime) { SUCCEED(); }
 
