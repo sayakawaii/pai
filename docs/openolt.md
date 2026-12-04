@@ -158,21 +158,28 @@ provisioning through `tests/e2e/voltha/onos.py`:
 - Setup keeps only the apps the olt app needs (the others install trap
   flows VOLTHA cannot place), stops the olt app removing meters (VOLTHA's
   meter statistics count no flows, so it would remove a bandwidth
-  profile's meter still in use) and pushes sadis entries: per OLT its
-  serial number and NNI, per UNI (`<ONU serial>-1`) S-tag 10 + OLT,
-  C-tag 100 + ONU, tech profile 64 and a `Default` bandwidth profile.
+  profile's meter still in use), has it trap DHCP and IGMP on the NNI,
+  and pushes sadis entries: per OLT its serial number and NNI, per UNI
+  (`<ONU serial>-1`) S-tag 10 + OLT, C-tag 100 + ONU, tech profile 64, a
+  `Default` bandwidth profile, and DHCP and IGMP required.
 - Once ONOS sees every UNI it provisions a subscriber on each
   (`POST /onos/olt/oltapp/<device>/<port>`, 4 per second:
-  `ONOS_SUBSCRIBER_PACE`), waits for the olt app's 1 + 5 × ONUs flows per
-  OLT, 1 + 3 × ONUs of them on each OLT and 3 on each ONU in VOLTHA, then
-  removes the subscribers and waits until only the NNI LLDP and each
-  UNI's default EAPOL flow are left.
+  `ONOS_SUBSCRIBER_PACE`). It waits for the olt app's 3 + 7 × ONUs flows
+  per OLT: LLDP, DHCP and IGMP traps on the NNI; per subscriber EAPOL,
+  DHCP and IGMP traps and the data path on the UNI and the NNI. VOLTHA
+  places 3 + 5 × ONUs of them on each OLT and 5 on each ONU (the traps
+  get the subscriber's C-tag there). Then it removes the subscribers and
+  waits until only the NNI traps and each UNI's default EAPOL flow are
+  left.
+- The traps only reach the agent as flows: packet-in and packet-out are
+  not implemented, so no DHCP or IGMP exchange happens and the apps that
+  would relay or proxy them (dhcpl2relay, igmpproxy, mcast) are off.
 
 ```sh
 ONOS=1 CLIENT=voltha OLTS=2 ONUS=128 PONS=4 VOLTCTL=voltctl GOPON_DIR=../gopon tests/e2e/run.sh
 ```
 
-Two OLTs with 256 subscribers take about 6 minutes, 2 × 16 about 75 s.
+Two OLTs with 256 subscribers take about 7 minutes, 2 × 16 about 4.
 Notes on the stack:
 
 - The openonu adapter only serves vendor IDs it is told to
@@ -190,7 +197,9 @@ Notes on the stack:
   9.3.32.1) per UNI and direction; `voltctl device getextval
   ethernet_frame_extended_pm <onu>` reads it. The simulator counts its
   synthetic upstream load there once a T-CONT has an Alloc-ID, so
-  downstream counters and those of unprovisioned ONUs stay at zero.
+  downstream counters and those of unprovisioned ONUs stay at zero. It
+  also creates a GEM port network CTP PM history data ME (9.2.13) per GEM
+  port; the simulator keeps no 15-minute intervals, so it reads zero.
 - rw-core queues logical port events for the SDN controller and blocks
   once 100 are pending. Without ONOS a grpcurl container
   (`change-events`) reads `ReceiveChangeEvents` in its place; without it,

@@ -93,38 +93,41 @@ if [[ -n "${ONOS:-}" ]]; then
   done
   echo "[$((SECONDS - t0))s] ONOS: $OLTS OLTs, $ONUS UNIs each; olt app flows (added, pending) $(olt_flows)"
   onos subscribers add
-  # Per subscriber the olt app installs 5 flows (EAPOL, and the data path
-  # on the UNI and the NNI), VOLTHA places 3 on the OLT and 3 on the ONU.
+  # Per OLT the olt app traps LLDP, DHCP and IGMP on the NNI. Per subscriber
+  # it installs 7 flows (EAPOL, DHCP and IGMP traps, and the data path on
+  # the UNI and the NNI); VOLTHA places 5 on the OLT (the traps and the data
+  # path both ways) and 5 on the ONU.
+  nni=3 app=7 placed=5
   last=""
-  until read -r added other < <(olt_flows) && ((other == 0 && added == OLTS * (1 + 5 * ONUS))); do
+  until read -r added other < <(olt_flows) && ((other == 0 && added == OLTS * (nni + app * ONUS))); do
     now="$(states | awk '$1 != "openolt" {print $4}' | sort | uniq -c | tr -s ' ' | paste -sd ';')"
     [[ "$now" != "$last" ]] && echo "[$((SECONDS - t0))s] olt app flows (added, pending) $added $other; ONUs:${now}" && last="$now"
     ((SECONDS < deadline)) || fail "olt app flows (added, pending): $(olt_flows)"
     sleep 5
   done
   for id in "${olt_ids[@]}"; do
-    until [[ "$(v device flows -q "$id" | wc -l)" == $((1 + 3 * ONUS)) ]]; do
-      ((SECONDS < deadline)) || fail "OLT $id has $(v device flows -q "$id" | wc -l) flows, expected $((1 + 3 * ONUS))"
+    until [[ "$(v device flows -q "$id" | wc -l)" == $((nni + placed * ONUS)) ]]; do
+      ((SECONDS < deadline)) || fail "OLT $id has $(v device flows -q "$id" | wc -l) flows, expected $((nni + placed * ONUS))"
       sleep 3
     done
   done
   short=0
   for id in $(v device list -f Type=brcm_openomci_onu -q); do
-    [[ "$(v device flows -q "$id" | wc -l)" == 3 ]] || short=$((short + 1))
+    [[ "$(v device flows -q "$id" | wc -l)" == "$placed" ]] || short=$((short + 1))
   done
-  ((short == 0)) || fail "$short ONUs without their 3 subscriber flows"
+  ((short == 0)) || fail "$short ONUs without their $placed subscriber flows"
   # The reason is the ONU's last flow operation: removing the default EAPOL
   # flow after the subscriber's leaves some at omci-flows-deleted.
   echo "[$((SECONDS - t0))s] $expect_onus subscribers provisioned: olt app flows $(olt_flows)," \
-    "$((1 + 3 * ONUS)) flows per OLT and 3 per ONU in VOLTHA; ONUs:" \
+    "$((nni + placed * ONUS)) flows per OLT and $placed per ONU in VOLTHA; ONUs:" \
     "$(states | awk '$1 != "openolt" {print $4}' | sort | uniq -c | tr -s ' ' | paste -sd ';')"
   onos subscribers remove
-  # Left per OLT: the NNI LLDP trap and each UNI's default EAPOL trap.
-  until read -r added other < <(olt_flows) && ((other == 0 && added == OLTS * (1 + ONUS))); do
+  # Left per OLT: the NNI traps and each UNI's default EAPOL trap.
+  until read -r added other < <(olt_flows) && ((other == 0 && added == OLTS * (nni + ONUS))); do
     ((SECONDS < deadline)) || fail "after removal olt app flows (added, pending): $(olt_flows)"
     sleep 3
   done
-  echo "[$((SECONDS - t0))s] subscribers removed; olt app flows $(olt_flows) (NNI LLDP and default EAPOL)"
+  echo "[$((SECONDS - t0))s] subscribers removed; olt app flows $(olt_flows) (NNI traps and default EAPOL)"
 fi
 [[ -z "${KEEP_DEVICES:-}" ]] || exit 0
 

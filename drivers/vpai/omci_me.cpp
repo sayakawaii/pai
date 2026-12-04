@@ -295,6 +295,15 @@ const std::vector<MeDef>& table() {
             {11, "broadcast_key_table", Kind::Bytes, 18, kR | kW},
             {12, "effective_key_length", Kind::Uint, 2, kR},
         }},
+        {341, "GEM Port Network CTP PM History Data", {
+            {1, "interval_end_time", Kind::Uint, 1, kR},
+            {2, "threshold_data_1_2_id", Kind::Uint, 2, kR | kW | kSbc},
+            {3, "transmitted_gem_frames", Kind::Uint, 4, kR},
+            {4, "received_gem_frames", Kind::Uint, 4, kR},
+            {5, "received_payload_bytes", Kind::Uint, 8, kR},
+            {6, "transmitted_payload_bytes", Kind::Uint, 8, kR},
+            {7, "encryption_key_errors", Kind::Uint, 4, kR},
+        }},
         {425, "Ethernet Frame Extended PM 64-Bit", {
             {1, "interval_end_time", Kind::Uint, 1, kR},
             {2, "control_block", Kind::Bytes, 16, kR | kW | kSbc},

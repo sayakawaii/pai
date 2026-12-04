@@ -65,6 +65,10 @@ def setup(olts, onus):
     # VOLTHA's meter stats count no flows, so the olt app would remove a
     # bandwidth profile's meter while subscriber flows still use it.
     call("POST", "/onos/v1/configuration/org.opencord.olt.impl.OltMeterService", {"deleteMeters": "false"})
+    # DHCP and IGMP are trapped on the subscriber's UNI (sadis below) and,
+    # for the server's and the multicast router's side, on the NNI.
+    call("POST", "/onos/v1/configuration/org.opencord.olt.impl.OltFlowService",
+         {"enableDhcpOnNni": "true", "enableIgmpOnNni": "true"})
     entries = []
     for o in range(olts):
         entries.append({"id": f"pai-olt-{o + 1}", "uplinkPort": NNI_PORT, "ipAddress": "0.0.0.0",
@@ -75,7 +79,7 @@ def setup(olts, onus):
                             "uniTagList": [{"ponSTag": 10 + o + 1, "ponCTag": 100 + s, "technologyProfileId": 64,
                                             "upstreamBandwidthProfile": "Default",
                                             "downstreamBandwidthProfile": "Default",
-                                            "isDhcpRequired": False, "isIgmpRequired": False}]})
+                                            "isDhcpRequired": True, "isIgmpRequired": True}]})
     nocache = {"cache": {"enabled": False}}
     call("POST", "/onos/v1/network/configuration", {"apps": {"org.opencord.sadis": {
         "sadis": {"integration": nocache, "entries": entries},

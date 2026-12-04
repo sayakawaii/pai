@@ -283,6 +283,18 @@ TEST_F(OpenOlt, ProvisionsTechProfileAndFlows) {
     trap.mutable_classifier()->set_eth_type(0x888e);
     trap.mutable_action()->mutable_cmd()->set_trap_to_host(true);
     ASSERT_TRUE(call(&oo::Openolt::Stub::FlowAdd, trap).ok());
+    auto dhcp = trap;
+    dhcp.set_flow_id(10);
+    dhcp.mutable_classifier()->set_eth_type(0x0800);
+    dhcp.mutable_classifier()->set_ip_proto(17);
+    dhcp.mutable_classifier()->set_src_port(68);
+    dhcp.mutable_classifier()->set_dst_port(67);
+    ASSERT_TRUE(call(&oo::Openolt::Stub::FlowAdd, dhcp).ok());
+    auto igmp = trap;
+    igmp.set_flow_id(11);
+    igmp.mutable_classifier()->set_eth_type(0x0800);
+    igmp.mutable_classifier()->set_ip_proto(2);
+    ASSERT_TRUE(call(&oo::Openolt::Stub::FlowAdd, igmp).ok());
 
     auto up = flow(2, "upstream", gem);
     up.mutable_classifier()->set_o_vid(10);
