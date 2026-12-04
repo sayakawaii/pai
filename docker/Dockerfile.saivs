@@ -1,0 +1,29 @@
+# The PAI toolchain plus SONiC's virtual SAI switch (libsaivs), for the host
+# path's switch backend: tests/saivs and the VOLTHA end-to-end run with an
+# uplink. libsaivs and the libraries it needs that Debian does not ship come
+# from a docker-sonic-vs image; saivs keeps state in redis, so a local
+# redis-server runs next to it (docker/saivs-env.sh).
+#
+#   docker build -t pai-saivs -f docker/Dockerfile.saivs docker
+ARG SAIVS_IMAGE=docker-sonic-vs:latest
+ARG BASE_IMAGE=pai-dev
+
+FROM ${SAIVS_IMAGE} AS saivs
+RUN mkdir /out \
+ && lib=/usr/lib/x86_64-linux-gnu/libsaivs.so.0 \
+ && for f in $lib $(ldd $lib | awk '/=>/ {print $3}'); do cp -L "$f" /out/; done \
+ && cp /etc/default/sonic-db/database_config.json /out/
+
+FROM ${BASE_IMAGE}
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends iproute2 redis-server \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=saivs /out/ /opt/saivs/lib/
+RUN cd /opt/saivs/lib \
+ && mkdir -p /etc/sonic-db && mv database_config.json /etc/sonic-db/ \
+ && for f in *; do \
+      if [ -e /lib/x86_64-linux-gnu/$f ] || [ -e /usr/lib/x86_64-linux-gnu/$f ]; then rm "$f"; fi; \
+    done
+COPY saivs-env.sh /usr/local/bin/saivs-env
+ENV LD_LIBRARY_PATH=/opt/saivs/lib PAI_SAI_LIBRARY=libsaivs.so.0
+ENTRYPOINT ["saivs-env"]

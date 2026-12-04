@@ -26,6 +26,14 @@ OLT_APP = "org.opencord.olt"
 # aaa installs no flows; it answers EAPOL on the UNIs' default EAPOL traps.
 KEEP = {"org.onosproject.drivers", "org.onosproject.openflow-base", "org.onosproject.optical-model",
         "org.opencord.sadis", "org.opencord.aaa", OLT_APP}
+# With UPLINK the OLTs have a DHCP server behind their NNI; dhcpl2relay
+# relays to it through the OLT's own uplink (UplinkPacketOut) and back, and
+# finds the client of a reply through the hosts hostprovider learns from
+# packet-ins.
+DHCP_RELAY = "org.opencord.dhcpl2relay"
+HOST_PROVIDER = "org.onosproject.hostprovider"
+if os.environ.get("UPLINK"):
+    KEEP.update({DHCP_RELAY, HOST_PROVIDER})
 NNI_PORT = 16777216  # OpenOLT NNI 0 as numbered by VOLTHA
 
 
@@ -66,6 +74,10 @@ def setup(olts, onus):
     # VOLTHA's meter stats count no flows, so the olt app would remove a
     # bandwidth profile's meter while subscriber flows still use it.
     call("POST", "/onos/v1/configuration/org.opencord.olt.impl.OltMeterService", {"deleteMeters": "false"})
+    if HOST_PROVIDER in KEEP:
+        # Learn hosts without intercept flows (ARP, NDP) on the OLTs.
+        call("POST", "/onos/v1/configuration/org.onosproject.provider.host.impl.HostLocationProvider",
+             {"requestInterceptsEnabled": "false", "requestArp": "false"}, ok=(200, 204, 207))
     # DHCP and IGMP are trapped on the subscriber's UNI (sadis below) and,
     # for the server's and the multicast router's side, on the NNI.
     call("POST", "/onos/v1/configuration/org.opencord.olt.impl.OltFlowService",
@@ -82,10 +94,13 @@ def setup(olts, onus):
                                             "downstreamBandwidthProfile": "Default",
                                             "isDhcpRequired": True, "isIgmpRequired": True}]})
     nocache = {"cache": {"enabled": False}}
-    call("POST", "/onos/v1/network/configuration", {"apps": {"org.opencord.sadis": {
+    apps = {"org.opencord.sadis": {
         "sadis": {"integration": nocache, "entries": entries},
         "bandwidthprofile": {"integration": nocache, "entries": [
-            {"id": "Default", "cir": 50000, "cbs": 10000, "eir": 100000, "ebs": 10000, "air": 0}]}}}})
+            {"id": "Default", "cir": 50000, "cbs": 10000, "eir": 100000, "ebs": 10000, "air": 0}]}}}
+    if DHCP_RELAY in KEEP:
+        apps[DHCP_RELAY] = {"dhcpl2relay": {"useOltUplinkForServerPktInOut": True}}
+    call("POST", "/onos/v1/network/configuration", {"apps": apps})
     active = [a["name"] for a in call("GET", "/onos/v1/applications")["applications"] if a["state"] == "ACTIVE"]
     print("ONOS apps:", " ".join(sorted(active)))
 

@@ -141,6 +141,43 @@ for r in json.load(sys.stdin).get("last") or []:
   echo "[$((SECONDS - t0))s] $expect_onus subscribers provisioned: olt app flows $(olt_flows)," \
     "$((nni + placed * ONUS)) flows per OLT and $placed per ONU in VOLTHA; ONUs:" \
     "$(states | awk '$1 != "openolt" {print $4}' | sort | uniq -c | tr -s ' ' | paste -sd ';')"
+  if [[ -n "${UPLINK:-}" ]]; then
+    # DHCP through the relay: a DHCPDISCOVER from the first subscriber (C-tag
+    # 101 on the PON) is lifted by its UNI's DHCP trap, dhcpl2relay sends it
+    # out of the OLT's NNI (UplinkPacketOut, the switch's host interface) to
+    # the server behind it; the DHCPOFFER comes in on the NNI, is lifted by
+    # the NNI's DHCP trap in the switch and relayed back down to the ONU.
+    discover="$(python3 -c '
+import struct
+mac = bytes([2, 0, 0, 0, 1, 1])
+bootp = bytes([1, 1, 6, 0]) + struct.pack("!IHH", 0x7A1F0001, 0, 0x8000) + bytes(16) + mac + bytes(10 + 192)
+bootp += bytes([0x63, 0x82, 0x53, 0x63, 53, 1, 1, 255]) + bytes(50)
+udp = struct.pack("!HHHH", 68, 67, 8 + len(bootp), 0) + bootp
+ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 0, 0, 64, 17, 0, bytes(4), b"\xff" * 4)
+s = sum(struct.unpack("!10H", ip))
+s = (s & 0xFFFF) + (s >> 16)
+ip = ip[:10] + struct.pack("!H", ~s & 0xFFFF) + ip[12:]
+print((b"\xff" * 6 + mac + bytes([0x81, 0, 0, 101, 8, 0]) + ip + udp).hex())')"
+    dhcp_offer() { curl -s "$sim/api/packets/sn/$sn" | python3 -c '
+import json, sys
+for r in json.load(sys.stdin).get("last") or []:
+    f = bytes.fromhex(r["frame"])
+    i = 12
+    while f[i:i + 2] in (b"\x81\x00", b"\x88\xa8"):
+        i += 4
+    u = i + 2 + (f[i + 2] & 15) * 4
+    b = u + 8
+    if f[i:i + 2] == b"\x08\x00" and f[u:u + 4] == b"\x00\x43\x00\x44" and f[b] == 2 and f[b + 240:b + 243] == b"\x35\x01\x02":
+        print(r["gem"], f[12:i].hex() or "untagged"); break'; }
+    until [[ -n "$(dhcp_offer)" ]]; do
+      ((SECONDS < deadline)) || fail "no DHCPOFFER back at $sn; uplink: $(docker exec pai-olt-1 cat /tmp/uplink.json 2>&1)"
+      curl -s -X POST -d "{\"frame\":\"$discover\"}" "$sim/api/packets/sn/$sn" >/dev/null
+      sleep 3
+    done
+    read -r gem tags < <(dhcp_offer)
+    echo "[$((SECONDS - t0))s] DHCP relay: DISCOVER from $sn out of the NNI to the server" \
+      "($(docker exec pai-olt-1 cat /tmp/uplink.json)), OFFER back on GEM $gem, tags $tags"
+  fi
   onos subscribers remove
   # Left per OLT: the NNI traps and each UNI's default EAPOL trap.
   until read -r added other < <(olt_flows) && ((other == 0 && added == OLTS * (nni + ONUS))); do

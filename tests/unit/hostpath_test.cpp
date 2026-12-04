@@ -42,9 +42,10 @@ public:
         std::erase(installed, h);
         return PAI_STATUS_SUCCESS;
     }
-    pai_status_t send_to_subscriber(pai_object_id_t gem, std::span<const uint8_t>) override {
+    pai_status_t send_to_subscriber(const Downstream& to, std::span<const uint8_t>) override {
         if (!sub_) return PAI_STATUS_NOT_SUPPORTED;
-        sent_to.push_back(gem);
+        sent_to.push_back(to.gem_port);
+        downstream.push_back(to);
         return PAI_STATUS_SUCCESS;
     }
     pai_status_t send_to_uplink(uint32_t port, std::span<const uint8_t>) override {
@@ -58,6 +59,7 @@ public:
     pai_status_t fail_next = PAI_STATUS_SUCCESS;
     std::vector<uint64_t> installed;
     std::vector<uint64_t> sent_to;
+    std::vector<Downstream> downstream;
 
 private:
     const char* name_;
@@ -179,10 +181,48 @@ TEST(HostPathIdentity, SwitchFramesResolveByInternalTagOrUniqueLineVid) {
     ASSERT_EQ(got.size(), 2u);
     EXPECT_EQ(got[0].subscriber.gem_port, 3u);
     EXPECT_EQ(got[0].subscriber.onu, 2u);
+    EXPECT_EQ(got[0].outer_vid, 101);
     EXPECT_EQ(got[1].subscriber.gem_port, 5u);
     EXPECT_EQ(got[1].subscriber.gem_id, 1040);
     EXPECT_EQ(got[1].subscriber.uni, 1u);
+    // The internal tag is taken off before delivery.
+    EXPECT_EQ(got[1].outer_vid, PAI_VLAN_UNTAGGED);
+    EXPECT_EQ(got[1].frame, frame(PAI_VLAN_UNTAGGED, 0x8863));
     EXPECT_EQ(hp.counters().unresolved, 2u);
+
+    // Sending tells the backend how the switch reaches the GEM port.
+    ASSERT_EQ(hp.send_to_subscriber(5, frame(PAI_VLAN_UNTAGGED, 0x8863)), PAI_STATUS_SUCCESS);
+    ASSERT_EQ(hp.send_to_subscriber(3, frame(PAI_VLAN_UNTAGGED, 0x8863)), PAI_STATUS_SUCCESS);
+    ASSERT_EQ(sw.downstream.size(), 2u);
+    EXPECT_EQ(sw.downstream[0].pon_port, 1u);
+    EXPECT_EQ(sw.downstream[0].internal_tag, 4002);
+    EXPECT_EQ(sw.downstream[1].line_vid, 101);
+    EXPECT_EQ(sw.downstream[1].internal_tag, 0);
+}
+
+TEST(HostPathMatch, ProtocolsAsDefinedForPaiTraps) {
+    auto udp = [](uint16_t vid, uint16_t src, uint16_t dst) {
+        auto f = frame(vid, 0x0800);
+        const std::size_t ip = vid == PAI_VLAN_UNTAGGED ? 14 : 18;
+        f[ip] = 0x45;
+        f[ip + 9] = 17;
+        f[ip + 20] = static_cast<uint8_t>(src >> 8);
+        f[ip + 21] = static_cast<uint8_t>(src);
+        f[ip + 22] = static_cast<uint8_t>(dst >> 8);
+        f[ip + 23] = static_cast<uint8_t>(dst);
+        return f;
+    };
+    EXPECT_TRUE(matches({.protocol = Protocol::Dhcpv4}, udp(10, 68, 67)));
+    EXPECT_TRUE(matches({.protocol = Protocol::Dhcpv4, .outer_vid = 10}, udp(10, 67, 68)));
+    EXPECT_FALSE(matches({.protocol = Protocol::Dhcpv4, .outer_vid = 11}, udp(10, 68, 67)));
+    EXPECT_FALSE(matches({.protocol = Protocol::Dhcpv4, .outer_vid = PAI_VLAN_UNTAGGED}, udp(10, 68, 67)));
+    EXPECT_FALSE(matches({.protocol = Protocol::Dhcpv4}, udp(10, 53, 1234)));
+    EXPECT_TRUE(matches({.protocol = Protocol::Custom, .ethertype = 0x0800, .ip_protocol = 17, .l4_port = 53},
+                        udp(PAI_VLAN_UNTAGGED, 1234, 53)));
+    EXPECT_FALSE(matches({.protocol = Protocol::Custom, .ip_protocol = 17}, udp(PAI_VLAN_UNTAGGED, 1234, 53)));
+    EXPECT_TRUE(matches({.protocol = Protocol::Eapol, .outer_vid = 4091}, frame(4091, 0x888E)));
+    EXPECT_TRUE(matches({.protocol = Protocol::PppoeDiscovery}, frame(PAI_VLAN_UNTAGGED, 0x8863)));
+    EXPECT_FALSE(matches({.protocol = Protocol::Arp}, frame(7, 0x8863)));
 }
 
 TEST(HostPathIdentity, UplinkFramesCarryTheirPort) {

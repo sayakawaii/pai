@@ -54,9 +54,9 @@ pai_status_t PonBackend::add(const Rule& rule, uint64_t* handle) {
 
 pai_status_t PonBackend::remove(uint64_t handle) { return pai_remove(h_, handle); }
 
-pai_status_t PonBackend::send_to_subscriber(pai_object_id_t gem_port, std::span<const uint8_t> frame) {
+pai_status_t PonBackend::send_to_subscriber(const Downstream& to, std::span<const uint8_t> frame) {
     if (!pai_supports_host_path(h_)) return PAI_STATUS_NOT_SUPPORTED;
-    return pai_packet_send(h_, gem_port, frame.data(), static_cast<uint32_t>(frame.size()));
+    return pai_packet_send(h_, to.gem_port, frame.data(), static_cast<uint32_t>(frame.size()));
 }
 
 uint16_t PonBackend::gem_id(pai_object_id_t gem_port) {

@@ -12,6 +12,85 @@ uint16_t outer_vid(std::span<const uint8_t> frame) {
     return static_cast<uint16_t>((frame[14] << 8 | frame[15]) & 0x0FFF);
 }
 
+namespace {
+
+struct Headers {
+    uint16_t outer_vid = PAI_VLAN_UNTAGGED;
+    uint16_t ethertype = 0;
+    int ip_protocol = -1;  // IPv4 protocol / IPv6 next header after hop-by-hop options
+    int src_port = -1;
+    int dst_port = -1;
+    int icmp6_type = -1;
+};
+
+uint16_t be16(const uint8_t* p) { return static_cast<uint16_t>(p[0] << 8 | p[1]); }
+
+bool is_tpid(uint16_t t) { return t == 0x8100 || t == 0x88A8 || t == 0x9100; }
+
+bool parse(std::span<const uint8_t> f, Headers& h) {
+    if (f.size() < 14) return false;
+    std::size_t off = 12;
+    bool outer = true;
+    while (off + 4 <= f.size() && is_tpid(be16(&f[off]))) {
+        if (outer) h.outer_vid = be16(&f[off + 2]) & 0x0FFF;
+        outer = false;
+        off += 4;
+    }
+    if (off + 2 > f.size()) return false;
+    h.ethertype = be16(&f[off]);
+    off += 2;
+    std::size_t l4 = 0;
+    if (h.ethertype == 0x0800 && off + 20 <= f.size()) {
+        const std::size_t ihl = (f[off] & 0x0F) * 4u;
+        h.ip_protocol = f[off + 9];
+        if (ihl >= 20 && (be16(&f[off + 6]) & 0x1FFF) == 0) l4 = off + ihl;
+    } else if (h.ethertype == 0x86DD && off + 40 <= f.size()) {
+        int next = f[off + 6];
+        l4 = off + 40;
+        if (next == 0 && l4 + 8 <= f.size()) {  // hop-by-hop options, as on MLD reports
+            next = f[l4];
+            l4 += (f[l4 + 1] + 1u) * 8u;
+        }
+        h.ip_protocol = next;
+    }
+    if (l4 && (h.ip_protocol == 6 || h.ip_protocol == 17) && l4 + 4 <= f.size()) {
+        h.src_port = be16(&f[l4]);
+        h.dst_port = be16(&f[l4 + 2]);
+    } else if (l4 && h.ethertype == 0x86DD && h.ip_protocol == 58 && l4 < f.size()) {
+        h.icmp6_type = f[l4];
+    }
+    return true;
+}
+
+bool port_is(const Headers& h, int a, int b) {
+    return h.src_port == a || h.src_port == b || h.dst_port == a || h.dst_port == b;
+}
+
+}  // namespace
+
+bool matches(const Match& m, std::span<const uint8_t> frame) {
+    Headers h;
+    if (!parse(frame, h)) return false;
+    if (m.outer_vid != PAI_VLAN_ANY && m.outer_vid != h.outer_vid) return false;
+    switch (m.protocol) {
+    case Protocol::Eapol: return h.ethertype == 0x888E;
+    case Protocol::Dhcpv4: return h.ethertype == 0x0800 && h.ip_protocol == 17 && port_is(h, 67, 68);
+    case Protocol::Dhcpv6: return h.ethertype == 0x86DD && h.ip_protocol == 17 && port_is(h, 546, 547);
+    case Protocol::Igmp: return h.ethertype == 0x0800 && h.ip_protocol == 2;
+    case Protocol::Mld:
+        return h.icmp6_type == 130 || h.icmp6_type == 131 || h.icmp6_type == 132 || h.icmp6_type == 143;
+    case Protocol::PppoeDiscovery: return h.ethertype == 0x8863;
+    case Protocol::Arp: return h.ethertype == 0x0806;
+    case Protocol::Nd: return h.icmp6_type >= 133 && h.icmp6_type <= 137;
+    case Protocol::Cfm: return h.ethertype == 0x8902;
+    case Protocol::Custom:
+        return m.ethertype && h.ethertype == *m.ethertype &&
+               (!m.ip_protocol || !*m.ip_protocol || h.ip_protocol == *m.ip_protocol) &&
+               (!m.l4_port || h.src_port == *m.l4_port || h.dst_port == *m.l4_port);
+    }
+    return false;
+}
+
 HostPath::HostPath(std::vector<Backend*> backends) : backends_(std::move(backends)) {
     for (auto* b : backends_) b->set_sink([this, b](Lifted&& l) { deliver(b, std::move(l)); });
 }
@@ -133,21 +212,24 @@ void HostPath::deliver(Backend* from, Lifted&& l) {
         }
         p.side = l.side;
         p.rule = it->first;
-        p.outer_vid = outer_vid(l.frame);
         if (l.side == Side::Uplink) {
             p.uplink_port = l.uplink_port;
         } else {
             auto& s = p.subscriber;
             if (l.gem_port) {
                 s = {l.pon_port, l.onu, l.gem_port, l.gem_id, std::nullopt};
-                if (const auto* b = by_gem(l.gem_port, p.outer_vid)) s.uni = b->uni;
+                if (const auto* b = by_gem(l.gem_port, outer_vid(l.frame))) s.uni = b->uni;
             } else if (const auto* b = by_line(l.pon_port, l.line_vid)) {
                 s = {b->pon_port, b->onu, b->gem_port, b->gem_id, b->uni};
+                // The internal tag is the PON MAC's, not part of the frame.
+                if (b->internal_tag && b->internal_tag == l.line_vid && outer_vid(l.frame) == l.line_vid)
+                    l.frame.erase(l.frame.begin() + 12, l.frame.begin() + 16);
             } else {
                 ++counters_.unresolved;
                 return;
             }
         }
+        p.outer_vid = outer_vid(l.frame);
         p.frame = std::move(l.frame);
         ++counters_.delivered;
         cb = callback_;
@@ -157,10 +239,22 @@ void HostPath::deliver(Backend* from, Lifted&& l) {
 
 pai_status_t HostPath::send_to_subscriber(pai_object_id_t gem_port, std::span<const uint8_t> frame) {
     if (frame.size() < 14) return PAI_STATUS_INVALID_PARAMETER;
+    Downstream to;
+    to.gem_port = gem_port;
+    {
+        std::lock_guard lk(m_);
+        for (const auto& b : bindings_) {
+            if (b.gem_port != gem_port) continue;
+            to.pon_port = b.pon_port;
+            to.line_vid = b.line_vid;
+            to.internal_tag = b.internal_tag;
+            break;
+        }
+    }
     pai_status_t rc = PAI_STATUS_NOT_SUPPORTED;
     for (auto* b : backends_) {
         if (!b->lifts(Side::Subscriber)) continue;
-        rc = b->send_to_subscriber(gem_port, frame);
+        rc = b->send_to_subscriber(to, frame);
         if (rc != PAI_STATUS_NOT_SUPPORTED) return rc;
     }
     return rc;

@@ -25,6 +25,9 @@
 #                 subscriber on every UNI and remove them again
 #   KEEP_DEVICES  with CLIENT=voltha: stop before disabling and deleting the
 #                 OLTs in VOLTHA
+#   UPLINK        with CLIENT=voltha ONOS=1: give each OLT a switch (SONiC's
+#                 virtual SAI switch, pai-saivs image) with a DHCP server
+#                 behind its NNI, and relay DHCP through ONOS's dhcpl2relay
 #   VOLTHA_OPENONU_IMAGE, OPENONU_MIB_AUDIT_INTERVAL
 #                 openonu adapter image and its MIB audit interval (default
 #                 0s: off, see docs/openolt.md)
@@ -52,6 +55,13 @@ fi
 if [[ "$CLIENT" == voltha ]]; then
   [[ -x "$REPO/$BUILD_DIR/adapters/openolt/pai-openolt-agent" ]] || { echo "build $BUILD_DIR with gRPC first"; exit 1; }
   command -v "${VOLTCTL:-voltctl}" >/dev/null || { echo "voltctl not found (set VOLTCTL)"; exit 1; }
+fi
+AGENT_IMAGE="$IMAGE"
+if [[ -n "${UPLINK:-}" ]]; then
+  [[ "$CLIENT" == voltha && -n "${ONOS:-}" ]] || { echo "UPLINK needs CLIENT=voltha ONOS=1"; exit 1; }
+  AGENT_IMAGE="${PAI_SAIVS_IMAGE:-pai-saivs}"
+  docker image inspect "$AGENT_IMAGE" >/dev/null 2>&1 ||
+    { echo "build $AGENT_IMAGE first: docker build -t pai-saivs -f docker/Dockerfile.saivs docker"; exit 1; }
 fi
 
 WORK="$(mktemp -d)"
@@ -101,7 +111,8 @@ vcompose() {
   local profile=()
   [[ "$OLTS" == 2 ]] && profile=(--profile multi-olt)
   if [[ -n "${ONOS:-}" ]]; then profile+=(--profile onos); else profile+=(--profile no-controller); fi
-  PAI_REPO="$REPO" PONS="$PONS" BUILD_DIR="$BUILD_DIR" PAI_DEV_IMAGE="$IMAGE" GOPON_NETWORK="${NETWORK:-gopon_default}" \
+  PAI_REPO="$REPO" PONS="$PONS" BUILD_DIR="$BUILD_DIR" GOPON_NETWORK="${NETWORK:-gopon_default}" \
+    PAI_AGENT_IMAGE="$AGENT_IMAGE" UPLINK="${UPLINK:-}" \
     docker compose -f "$REPO/tests/e2e/voltha/docker-compose.yml" "${profile[@]}" "$@"
 }
 

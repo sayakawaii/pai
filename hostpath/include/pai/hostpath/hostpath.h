@@ -3,8 +3,8 @@
 // (docs/adr/0005-host-path.md).
 //
 // A Backend is one piece of hardware that can lift frames: the PON MAC
-// through PAI traps (PonBackend), or the switch behind it through SAI host
-// interface traps. HostPath routes each rule to a backend, adds the
+// through PAI traps (PonBackend), or the switch behind it through SAI ACL
+// traps (SaiBackend, pai/hostpath/sai.h). HostPath routes each rule to a backend, adds the
 // subscriber's identity to every lifted frame and sends frames to a
 // subscriber or an uplink port. Optional: PAI itself does not need it.
 //
@@ -120,6 +120,16 @@ struct Lifted {
     uint32_t uplink_port = 0;
 };
 
+// Where a frame for a subscriber goes. A backend that sends into the GEM
+// port uses gem_port; one that sends into the switch towards the PON port
+// needs the line VID or internal tag the PON MAC selects the GEM port by.
+struct Downstream {
+    pai_object_id_t pon_port = PAI_NULL_OBJECT_ID;
+    pai_object_id_t gem_port = PAI_NULL_OBJECT_ID;
+    uint16_t line_vid = PAI_VLAN_ANY;  // PAI_VLAN_ANY: not unique to the GEM port
+    uint16_t internal_tag = 0;
+};
+
 class Backend {
 public:
     using Sink = std::function<void(Lifted&&)>;
@@ -130,7 +140,7 @@ public:
     // asked; it must not install a wider one.
     virtual pai_status_t add(const Rule& rule, uint64_t* handle) = 0;
     virtual pai_status_t remove(uint64_t handle) = 0;
-    virtual pai_status_t send_to_subscriber(pai_object_id_t gem_port, std::span<const uint8_t> frame) = 0;
+    virtual pai_status_t send_to_subscriber(const Downstream& to, std::span<const uint8_t> frame) = 0;
     virtual pai_status_t send_to_uplink(uint32_t port, std::span<const uint8_t> frame) = 0;
     // HostPath installs itself here.
     void set_sink(Sink sink) { sink_ = std::move(sink); }
@@ -153,7 +163,7 @@ public:
     bool lifts(Side side) const override;
     pai_status_t add(const Rule& rule, uint64_t* handle) override;
     pai_status_t remove(uint64_t handle) override;
-    pai_status_t send_to_subscriber(pai_object_id_t gem_port, std::span<const uint8_t> frame) override;
+    pai_status_t send_to_subscriber(const Downstream& to, std::span<const uint8_t> frame) override;
     pai_status_t send_to_uplink(uint32_t, std::span<const uint8_t>) override { return PAI_STATUS_NOT_SUPPORTED; }
     // true when the notification was a lifted frame (consumed).
     bool handle(const pai_notification_t& ev);
@@ -223,5 +233,9 @@ private:
 // Outer VID of an Ethernet frame (802.1Q, 802.1ad or 0x9100 tag), or
 // PAI_VLAN_UNTAGGED.
 uint16_t outer_vid(std::span<const uint8_t> frame);
+
+// Whether a frame is one `match` lifts, by the definitions of
+// pai_trap_protocol_t (a custom L4 port matches source or destination).
+bool matches(const Match& match, std::span<const uint8_t> frame);
 
 }  // namespace pai::hostpath

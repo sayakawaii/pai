@@ -1,0 +1,128 @@
+// Host path backend in the Ethernet switch, through SAI.
+//
+// SaiSwitch loads a SAI implementation at run time (sai_api_initialize,
+// sai_api_query) and creates its switch. SaiBackend lifts frames there: each
+// rule becomes ingress ACL entries that trap to a user-defined host
+// interface trap (one trap group and packet policer per rated rule), and
+// frames go to and from the host through one netdev host interface per
+// switch port. Lifted frames are checked against the rules again before they
+// are delivered, so the host only sees what the rules ask for even where the
+// switch hands the netdev more.
+//
+// Linux only (AF_PACKET); bringing the netdevs up needs CAP_NET_ADMIN.
+//
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <pai/hostpath/hostpath.h>
+
+namespace pai::hostpath {
+
+class SaiSwitch {
+public:
+    struct Options {
+        std::string library = "libsai.so";
+        // Values for the SAI service method table (profile_get_value).
+        std::map<std::string, std::string> profile;
+    };
+    // One per process, as SAI itself. nullptr and `error` set on failure.
+    static std::unique_ptr<SaiSwitch> open(const Options& options, std::string* error);
+    ~SaiSwitch();
+    SaiSwitch(const SaiSwitch&) = delete;
+    SaiSwitch& operator=(const SaiSwitch&) = delete;
+
+    uint64_t id() const { return switch_; }
+    // SAI API method table (sai_api_t), nullptr if not provided.
+    void* api(int sai_api) const;
+    // The switch's ports and their hardware lanes.
+    std::vector<uint64_t> ports() const;
+    std::vector<uint32_t> lanes(uint64_t port) const;
+    // The port whose lanes include `lane`, 0 if none.
+    uint64_t port_by_lane(uint32_t lane) const;
+
+private:
+    SaiSwitch() = default;
+    void* lib_ = nullptr;
+    void* query_ = nullptr;
+    void* uninit_ = nullptr;
+    uint64_t switch_ = 0;
+};
+
+class SaiBackend final : public Backend {
+public:
+    struct Port {
+        uint64_t sai_port = 0;
+        std::string netdev;  // name of the host interface created for the port
+    };
+    struct Config {
+        // Uplink ports by the index rules and packets use (an OpenOLT NNI
+        // intf_id, say).
+        std::map<uint32_t, Port> uplinks;
+        // The switch port facing each PAI PON port, for subscriber rules.
+        std::map<pai_object_id_t, Port> pon_ports;
+        uint32_t cpu_queue = 7;  // trap groups' CPU queue
+    };
+
+    SaiBackend(SaiSwitch& sw, Config config);
+    ~SaiBackend() override;
+    // Creates the host interfaces, the ACL table and the default trap, and
+    // starts reading the netdevs.
+    pai_status_t start();
+    void stop();
+
+    const char* name() const override { return "sai"; }
+    bool lifts(Side side) const override;
+    // Subscriber rules scoped to the OLT or to a configured PON port (the
+    // switch cannot tell ONUs or GEM ports apart by itself); uplink rules on
+    // a configured uplink or all of them.
+    pai_status_t add(const Rule& rule, uint64_t* handle) override;
+    pai_status_t remove(uint64_t handle) override;
+    // Into the switch towards the PON port, outer tag set to the GEM port's
+    // internal tag (pushed) or line VID (rewritten or pushed); NOT_SUPPORTED
+    // without either.
+    pai_status_t send_to_subscriber(const Downstream& to, std::span<const uint8_t> frame) override;
+    pai_status_t send_to_uplink(uint32_t port, std::span<const uint8_t> frame) override;
+
+private:
+    struct Installed {
+        Rule rule;
+        std::vector<uint64_t> entries;  // ACL entries
+        uint64_t policer = 0, group = 0, trap = 0;
+    };
+    struct Netdev {
+        int fd = -1;
+        Side side = Side::Uplink;
+        uint32_t uplink = 0;
+        pai_object_id_t pon_port = PAI_NULL_OBJECT_ID;
+        uint64_t hostif = 0;
+        std::string name;
+    };
+    pai_status_t open_netdev(const Port& port, Netdev& nd);
+    pai_status_t entries(const Rule& rule, uint64_t trap, std::vector<uint64_t>& out);
+    void release(Installed& in);
+    void run();
+    void received(const Netdev& nd, std::vector<uint8_t>&& frame);
+    pai_status_t write(int fd, std::span<const uint8_t> frame);
+
+    SaiSwitch& sw_;
+    Config cfg_;
+    std::mutex m_;
+    std::map<uint64_t, Installed> rules_;
+    uint64_t next_ = 1;
+    std::vector<Netdev> netdevs_;
+    uint64_t table_ = 0, table_entry_ = 0, default_group_ = 0, default_trap_ = 0;
+    int stop_fd_ = -1;
+    std::atomic<bool> running_{false};
+    std::thread reader_;
+};
+
+}  // namespace pai::hostpath

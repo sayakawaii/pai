@@ -16,6 +16,7 @@
 #include <tuple>
 
 #include <pai/hostpath/hostpath.h>
+#include <pai/hostpath/sai.h>
 
 namespace pai::openolt {
 namespace {
@@ -264,8 +265,11 @@ struct Agent::Impl {
     std::map<std::pair<uint32_t, uint32_t>, GemRec> gems;  // (intf, gem id)
     std::map<FlowKey, std::vector<pai_object_id_t>> flows;
     std::map<std::pair<uint32_t, uint32_t>, std::set<FlowKey>> onu_flows;  // (intf, ONU-ID)
-    // Host path: absent when the driver cannot lift frames, and trap flows
-    // are then accepted with nothing programmed, as the switch's.
+    // Host path: subscriber traps need the driver's (pon_backend), NNI traps
+    // the switch's (sai_backend). Without one, trap flows of that side are
+    // accepted with nothing programmed.
+    std::unique_ptr<hostpath::SaiSwitch> sai_switch;
+    std::unique_ptr<hostpath::SaiBackend> sai_backend;
     std::unique_ptr<hostpath::PonBackend> pon_backend;
     std::unique_ptr<hostpath::HostPath> host;
     std::map<FlowKey, TrapRec> traps;
@@ -291,6 +295,7 @@ struct Agent::Impl {
         if (stopping.exchange(true)) return;
         qcv.notify_all();
         if (pump.joinable()) pump.join();
+        if (sai_backend) sai_backend->stop();
     }
 
     void push(oo::Indication ind) {
@@ -687,9 +692,43 @@ std::unique_ptr<Agent> Agent::create(const Options& options, std::string* error)
     s->heartbeat = static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
     auto* raw = s.get();
+    std::vector<hostpath::Backend*> backends;
     if (pai_supports_host_path(s->h)) {
         s->pon_backend = std::make_unique<hostpath::PonBackend>(s->h);
-        s->host = std::make_unique<hostpath::HostPath>(std::vector<hostpath::Backend*>{s->pon_backend.get()});
+        backends.push_back(s->pon_backend.get());
+    }
+    if (!s->opt.sai.library.empty()) {
+#ifdef PAI_HOSTPATH_HAS_SAI
+        hostpath::SaiSwitch::Options so{.library = s->opt.sai.library, .profile = {}};
+        for (const auto& [k, v] : s->opt.sai.profile) so.profile[k] = v;
+        std::string why;
+        s->sai_switch = hostpath::SaiSwitch::open(so, &why);
+        if (!s->sai_switch) {
+            if (error) *error = "SAI: " + why;
+            return nullptr;
+        }
+        hostpath::SaiBackend::Config cfg;
+        for (const auto& n : s->opt.sai.nni) {
+            const auto port = s->sai_switch->port_by_lane(n.lane);
+            if (!port) {
+                if (error) *error = "SAI: no port with lane " + std::to_string(n.lane);
+                return nullptr;
+            }
+            cfg.uplinks[n.intf] = {port, n.netdev.empty() ? "nni" + std::to_string(n.intf) : n.netdev};
+        }
+        s->sai_backend = std::make_unique<hostpath::SaiBackend>(*s->sai_switch, std::move(cfg));
+        if (auto rc = s->sai_backend->start(); rc != PAI_STATUS_SUCCESS) {
+            if (error) *error = std::string("SAI host path: ") + pai_status_name(rc);
+            return nullptr;
+        }
+        backends.push_back(s->sai_backend.get());
+#else
+        if (error) *error = "built without the SAI host path backend";
+        return nullptr;
+#endif
+    }
+    if (!backends.empty()) {
+        s->host = std::make_unique<hostpath::HostPath>(std::move(backends));
         s->host->on_packet([raw](const hostpath::Packet& p) { raw->packet_in(p); });
     }
     s->pump = std::thread([raw] { raw->run_pump(); });
@@ -1258,8 +1297,8 @@ Status Agent::FlowRemove(Ctx*, const oo::Flow* in, Empty*) {
 
 // A trap_to_host flow. From a subscriber (upstream with an access
 // interface) it becomes a trap on its GEM port, else its ONU, else its PON
-// port; from the NNI it needs a backend that lifts uplink frames, and
-// without one it is the switch's, accepted with nothing programmed.
+// port; from the NNI a trap in the switch. Without a backend for its side it
+// is accepted with nothing programmed.
 Status Agent::Impl::add_trap(const oo::Flow& f, const FlowKey& key) {
     if (!host) {
         flows[key] = {};
@@ -1282,6 +1321,10 @@ Status Agent::Impl::add_trap(const oo::Flow& f, const FlowKey& key) {
             traps.erase(key);
             if (rc != PAI_STATUS_NOT_SUPPORTED) return to_status(rc, "trap flow " + std::to_string(f.flow_id()));
         }
+        flows[key] = {};
+        return Status::OK;
+    }
+    if (!pon_backend) {
         flows[key] = {};
         return Status::OK;
     }

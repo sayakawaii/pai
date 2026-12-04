@@ -10,6 +10,9 @@ option(PAI_BUILD_TOOLS "Build paictl" ON)
 option(PAI_BUILD_TESTS "Build unit and conformance tests" ON)
 option(PAI_BUILD_OPENOLT "Build the OpenOLT gRPC agent when gRPC C++ is available" ON)
 option(PAI_BUILD_HOSTPATH "Build the host path component (traps and packet I/O)" ON)
+include(CMakeDependentOption)
+cmake_dependent_option(PAI_HOSTPATH_SAI "Build the host path's SAI switch backend" ON
+  "PAI_BUILD_HOSTPATH;CMAKE_SYSTEM_NAME STREQUAL Linux" OFF)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_EXTENSIONS OFF)

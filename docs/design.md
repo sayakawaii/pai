@@ -410,8 +410,9 @@ OpenOLT gRPC service (the API VOLTHA's openolt adapter speaks to a BAL-based
 agent) with the C API as its only dependency on PAI. Tech profile objects
 become DBA profiles, T-CONTs and GEM ports; OpenOLT flows become PAI flows;
 PAI notifications become indications. What OpenOLT expects from the OLT's
-switch side (packet in/out, NNI, trap-to-host flows) is acknowledged or
-reported unimplemented, keeping the PAI / SAI split. The full mapping is in
+switch side (NNI traps, uplink packet out) goes to a SAI switch through the
+host path when one is configured, and is otherwise acknowledged or reported
+unimplemented, keeping the PAI / SAI split. The full mapping is in
 [openolt.md](openolt.md). It is built when gRPC C++ is found
 (`PAI_BUILD_OPENOLT`).
 
@@ -510,9 +511,14 @@ first and leaves the second to SAI host interface traps
 `hostpath/` (`pai::hostpath`, C++20 over the C API, `PAI_BUILD_HOSTPATH`)
 puts one API over both kinds of hardware. A `Backend` lifts frames from
 subscribers, from uplinks or both; `PonBackend` is the PON MAC through PAI
-traps, and a switch backend through SAI host interface traps implements the
-same interface. `HostPath` sends a subscriber rule to the first backend
-that lifts subscriber frames and accepts it (a backend that cannot honour a
+traps, and `SaiBackend` (`pai/hostpath/sai.h`, `PAI_HOSTPATH_SAI`, Linux)
+is the switch: it loads a SAI library at run time, turns each rule into an
+ACL entry with a user-defined trap (and its own trap group and policer when
+rated) on the port's ingress ACL, reads and writes frames on per-port
+hostif netdevs, and matches each frame read again against its rules to know
+which one lifted it. Its tests run against the SAI virtual switch
+(`tests/saivs`, image `docker/Dockerfile.saivs`). `HostPath` sends a
+subscriber rule to the first backend that lifts subscriber frames and accepts it (a backend that cannot honour a
 rule answers `NOT_SUPPORTED` and the next one is tried; nothing is widened),
 an uplink rule to a backend that lifts uplink frames, and installs a set of
 rules all or nothing. Applications bind GEM ports to UNIs

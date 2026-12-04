@@ -76,6 +76,17 @@ if(PAI_BUILD_VPAI)
       ENVIRONMENT "PAI_DRIVER_PATH=$<TARGET_FILE_DIR:pai_drv_vpai>")
   endif()
 
+  # Against libsaivs in the pai-saivs image, as root:
+  #   docker run --rm --cap-add NET_ADMIN --device /dev/net/tun -v $PWD:/src -w /src pai-saivs \
+  #     ctest --preset dev -L saivs
+  if(PAI_HOSTPATH_SAI)
+    add_executable(pai_saivs_tests saivs/sai_backend_test.cpp)
+    set_target_properties(pai_saivs_tests PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+    target_link_libraries(pai_saivs_tests PRIVATE pai::hostpath GTest::gtest_main)
+    gtest_discover_tests(pai_saivs_tests PROPERTIES LABELS saivs RUN_SERIAL TRUE
+      SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]")
+  endif()
+
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
     add_test(NAME capi_python_example

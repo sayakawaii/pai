@@ -89,6 +89,25 @@ gem->create_flow({.direction = pai::FlowDirection::Downstream,
 Tear-down runs in reverse: PAI flows, GEM port (which drops the binding),
 T-CONT, then the SAI bridge port.
 
+## Host path on the switch
+
+When the switch lifts protocol frames (an uplink's DHCP replies and IGMP
+queries always, a subscriber's when the PON MAC has no traps), `hostpath`'s
+`SaiBackend` programs it ([ADR 0005](adr/0005-host-path.md)):
+
+| Host path | SAI |
+| --- | --- |
+| a port's frame I/O | `HOSTIF` type `NETDEV` on the port, and one `HOSTIF_TABLE_ENTRY` `WILDCARD` with channel `NETDEV_PHYSICAL_PORT` |
+| rule (protocol, optional outer VID, on one port or every port of a side) | `ACL_ENTRY` per classifier in an ingress `ACL_TABLE` bound to the ports (`PORT_ATTR_INGRESS_ACL`): EtherType, IP protocol, L4 port, ICMPv6 type, `OUTER_VLAN_ID`, `IN_PORTS`; action `PACKET_ACTION` TRAP / COPY / DROP with `USER_TRAP_ID` |
+| priority | ACL priority grows with the rule's specificity (a VID, a port) |
+| rate limit | per rule `POLICER` (`PACKETS`, `SR_TCM`, CIR = CBS = rate) on its own `HOSTIF_TRAP_GROUP` |
+| send to the uplink or a subscriber | write the frame to the port's netdev; to a subscriber with its internal tag pushed, or its outer VID set to the GEM port's line VID |
+
+The netdev does not say which trap lifted a frame, so the backend matches
+the frame again against its rules for that port. A rule it cannot express
+(a scope that is not one of its ports, a custom match with no EtherType) is
+refused with `NOT_SUPPORTED`; it is never widened.
+
 ## Rules
 
 - `sai_bridge_port` is opaque to the PAI driver, unique per OLT, and 0 means

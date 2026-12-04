@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -28,8 +29,36 @@ void usage(const char* argv0) {
                  "  --tech T            gpon | xgpon | xgspon | ngpon2 | 50gpon (default xgspon)\n"
                  "  --nni-ports N       NNI ports to report (default 1)\n"
                  "  --device-id MAC     DeviceInfo.device_id (default: derived from the configuration)\n"
-                 "  --serial-number SN  DeviceInfo.device_serial_number (default: the device ID)\n",
+                 "  --serial-number SN  DeviceInfo.device_serial_number (default: the device ID)\n"
+                 "  --sai-library LIB   SAI implementation for NNI traps and UplinkPacketOut\n"
+                 "  --sai-profile K=V[,K=V]  SAI profile values, repeatable\n"
+                 "  --sai-nni I=LANE[:NETDEV]  NNI I is the SAI port with hardware lane LANE, its\n"
+                 "                      host interface NETDEV (default nni<I>); repeatable\n",
                  argv0);
+}
+
+void split_kv(const std::string& list, std::vector<std::pair<std::string, std::string>>& out) {
+    for (std::size_t pos = 0; pos <= list.size();) {
+        auto end = list.find(',', pos);
+        if (end == std::string::npos) end = list.size();
+        auto item = list.substr(pos, end - pos);
+        if (auto eq = item.find('='); eq != std::string::npos) out.emplace_back(item.substr(0, eq), item.substr(eq + 1));
+        pos = end + 1;
+    }
+}
+
+bool parse_nni(const std::string& s, pai::openolt::Options::SaiNni& out) {
+    const auto eq = s.find('=');
+    if (eq == std::string::npos) return false;
+    const auto colon = s.find(':', eq);
+    try {
+        out.intf = static_cast<uint32_t>(std::stoul(s.substr(0, eq)));
+        out.lane = static_cast<uint32_t>(std::stoul(s.substr(eq + 1, colon - eq - 1)));
+    } catch (const std::exception&) {
+        return false;
+    }
+    if (colon != std::string::npos) out.netdev = s.substr(colon + 1);
+    return true;
 }
 
 bool parse_tech(const std::string& s, pai_pon_tech_t* out) {
@@ -70,15 +99,18 @@ int main(int argc, char** argv) {
         } else if (arg == "--driver") {
             opt.driver = value();
         } else if (arg == "--config") {
-            std::string list = value();
-            for (std::size_t pos = 0; pos <= list.size();) {
-                auto end = list.find(',', pos);
-                if (end == std::string::npos) end = list.size();
-                auto item = list.substr(pos, end - pos);
-                if (auto eq = item.find('='); eq != std::string::npos)
-                    opt.config.emplace_back(item.substr(0, eq), item.substr(eq + 1));
-                pos = end + 1;
+            split_kv(value(), opt.config);
+        } else if (arg == "--sai-library") {
+            opt.sai.library = value();
+        } else if (arg == "--sai-profile") {
+            split_kv(value(), opt.sai.profile);
+        } else if (arg == "--sai-nni") {
+            pai::openolt::Options::SaiNni n;
+            if (!parse_nni(value(), n)) {
+                usage(argv[0]);
+                return 2;
             }
+            opt.sai.nni.push_back(n);
         } else if (arg == "--pon-ports") {
             opt.pon_ports = static_cast<uint32_t>(std::stoul(value()));
         } else if (arg == "--nni-ports") {

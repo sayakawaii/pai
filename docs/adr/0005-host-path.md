@@ -74,8 +74,16 @@ One host-path API for applications, with two backends below it.
      VID a UNI uses (the OpenOLT flow carries `uni_id`), and the component
      adds it.
 
-   Backend A is implemented first: vpai and gopon can exercise it end to
-   end. Backend B follows, tested against a virtual SAI switch.
+   Backend A was implemented first: vpai and gopon exercise it end to end.
+   Backend B (`pai/hostpath/sai.h`) loads a SAI library at run time and
+   uses ACL user-defined traps for every rule, since one mechanism covers
+   both directions and the custom matches; each rated rule gets its own
+   trap group and packet policer. Frames are read and sent on per-port
+   hostif netdevs. A frame read from a netdev does not say which trap
+   lifted it, so the backend matches it again in software against its
+   rules for that port. Only `hostpath/` sees the SAI headers (vendored in
+   `third_party/sai`); PAI itself still does not depend on SAI. It is
+   tested against the SAI virtual switch (`docker/Dockerfile.saivs`).
 
 ## Consequences
 

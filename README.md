@@ -68,6 +68,16 @@ docker run --rm -v "$PWD:/src" pai-dev sh -c \
   'cmake --preset dev && cmake --build --preset dev && ctest --preset dev'
 ```
 
+The host path's SAI switch backend is tested against the SAI virtual switch
+(its library comes from the `docker-sonic-vs` image); those tests are
+skipped in the dev image:
+
+```sh
+docker build -t pai-saivs -f docker/Dockerfile.saivs docker
+docker run --rm --cap-add NET_ADMIN --device /dev/net/tun -v "$PWD:/src" -w /src \
+  pai-saivs build/dev/tests/pai_saivs_tests
+```
+
 ## Try it
 
 ```sh

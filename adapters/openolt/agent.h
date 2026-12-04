@@ -27,6 +27,18 @@ struct Options {
     // derived from the driver and its configuration.
     std::string device_id;
     std::string serial_number;  // DeviceInfo.device_serial_number; device_id if empty
+    // The switch behind the PON MAC, through SAI, for NNI traps and
+    // UplinkPacketOut; none when `library` is empty.
+    struct SaiNni {
+        uint32_t intf = 0;  // OpenOLT NNI intf_id
+        uint32_t lane = 0;  // a hardware lane of its SAI port
+        std::string netdev; // host interface name; "nni<intf>" if empty
+    };
+    struct Sai {
+        std::string library;
+        std::vector<std::pair<std::string, std::string>> profile;
+        std::vector<SaiNni> nni;
+    } sai;
 };
 
 class Agent final : public ::openolt::Openolt::Service {

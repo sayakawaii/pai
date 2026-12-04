@@ -21,6 +21,9 @@ pai-openolt-agent --listen 0.0.0.0:9191 --driver vpai \
 | `--nni-ports N` | 1 | NNI ports reported (forwarding is SAI's) |
 | `--device-id MAC` | derived | `DeviceInfo.device_id`; VOLTHA turns it into the logical device's datapath ID, so it must be a MAC. By default it is a locally administered MAC hashed from driver and configuration, stable across restarts |
 | `--serial-number` | device ID | `DeviceInfo.device_serial_number`, the OLT's name in VOLTHA |
+| `--sai-library` | | SAI library (`.so`) of the switch behind the PON ports; enables the switch side of the host path |
+| `--sai-profile K=V[,K=V]` | | SAI service profile (key / value pairs the library reads at switch creation), repeatable |
+| `--sai-nni I=LANE[:NETDEV]` | | NNI `I` is the SAI port with lane `LANE`, its host interface netdev `NETDEV` (default `nni<I>`), repeatable |
 
 The driver must carry G.988 binary OMCI (`PAI_OLT_ATTR_OMCI_FORMAT`); the
 agent refuses to start otherwise, since OpenOLT passes OMCI through
@@ -64,11 +67,12 @@ untouched.
 | `GetGemPortStatistics` | GEM port counters |
 | `FlowAdd` / `FlowRemove` | PAI flows on the GEM port, or host-path traps, below |
 | `OnuPacketOut` | host path to the GEM port (`pai_packet_send`); NOT_FOUND for an unknown GEM port, INVALID_ARGUMENT if it belongs to another ONU |
+| `UplinkPacketOut` | host path to the NNI's SAI port (its hostif netdev); NOT_FOUND for an NNI not given with `--sai-nni` |
 
-Not implemented (gRPC UNIMPLEMENTED): `UplinkPacketOut` (needs a
-switch-side host-path backend), multicast groups, `CollectStatistics`, NNI
-statistics, `GetExtValue` and the other optional calls. The NNI belongs to
-the switch side (SAI), which PAI does not cover.
+Not implemented (gRPC UNIMPLEMENTED): `UplinkPacketOut` without a SAI
+switch, multicast groups, `CollectStatistics`, NNI statistics,
+`GetExtValue` and the other optional calls. The NNI belongs to the switch
+side (SAI), which PAI does not cover.
 
 ## Indications
 
@@ -87,6 +91,7 @@ the switch side (SAI), which PAI does not cover.
 | `ONU_ALARM` AUTH_FAIL | `OnuActivationFailureIndication` (password) |
 | `ONU_ALARM` SD / SF | `OnuSignalDegradeIndication` / `OnuSignalsFailureIndication`, with the port's threshold exponent |
 | `PACKET_RX` of a trap (through the host path) | `PacketIndication` `pon`: PON, ONU, UNI, GEM port, and the trap flow's `flow_id`, `port_no` and `cookie` |
+| frame lifted by an NNI trap on the SAI switch | `PacketIndication` `nni`: the NNI and the trap flow's `flow_id` and `cookie` |
 
 Key rotation, T-CONT state, protection switch and NG-PON2 tuning
 notifications have no OpenOLT counterpart and are not forwarded.
@@ -103,9 +108,10 @@ host path (`hostpath/`), when the driver supports it:
   ARP, CFM by EtherType, IP protocol and UDP port; anything else as a
   custom match) and the outer VID. A trap whose GEM port is not created
   yet waits for it. A classifier with no protocol is UNIMPLEMENTED.
-- On the NNI it is asked of the host path's uplink side; without a
-  switch-side backend it is acknowledged with nothing programmed, as is
-  every trap when the driver has no host path.
+- On the NNI it becomes an ACL user-defined trap on the NNI's SAI port
+  (the same protocol match, any outer VID for OpenOLT's `o_vid` 0);
+  without a SAI switch it is acknowledged with nothing programmed, as is a
+  subscriber trap when the driver has no host path.
 
 Each GEM port is bound to its UNI on the host path, so a lifted frame
 resolves to the subscriber. A flow with no GEM port is an NNI function:
@@ -193,11 +199,22 @@ provisioning through `tests/e2e/voltha/onos.py`:
   by the OLT's EAPOL trap, reaches aaa through VOLTHA as packet-in, and
   aaa's EAP-Request/Identity has to come back to that ONU through
   `OnuPacketOut`.
-- The NNI traps have no switch-side backend yet, so DHCP and IGMP are not
-  relayed or proxied (dhcpl2relay, igmpproxy and mcast are off).
+- With `UPLINK=1` each agent runs in the `pai-saivs` image
+  (`docker/Dockerfile.saivs`) over the SAI virtual switch, its NNI a veth
+  pair whose far end is a DHCP server (`tests/e2e/voltha/uplink.py`), and
+  setup also keeps dhcpl2relay (relaying through the OLT's uplink) and
+  hostprovider (dhcpl2relay finds the client of a reply among the hosts it
+  learns; its ARP / NDP intercepts are off). A DHCPDISCOVER from the first
+  ONU's UNI on the subscriber's C-tag is lifted by the UNI trap, relayed
+  by dhcpl2relay through `UplinkPacketOut` to the server with S- and
+  C-tag, and the server's OFFER, lifted by the NNI trap, has to come back
+  to that ONU. Without it DHCP is not relayed and IGMP is never proxied
+  (igmpproxy and mcast are off).
 
 ```sh
 ONOS=1 CLIENT=voltha OLTS=2 ONUS=128 PONS=4 VOLTCTL=voltctl GOPON_DIR=../gopon tests/e2e/run.sh
+docker build -t pai-saivs -f docker/Dockerfile.saivs docker   # once, for UPLINK=1
+UPLINK=1 ONOS=1 CLIENT=voltha OLTS=1 ONUS=4 PONS=2 GOPON_DIR=../gopon tests/e2e/run.sh
 ```
 
 Two OLTs with 256 subscribers take about 7 minutes, 2 × 16 about 4.

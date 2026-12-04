@@ -4,12 +4,18 @@
 name: pai-voltha
 
 x-pai-agent: &pai-agent
-  image: ${PAI_DEV_IMAGE:-pai-dev}
+  # pai-saivs (docker/Dockerfile.saivs) with UPLINK set.
+  image: ${PAI_AGENT_IMAGE:-pai-dev}
   working_dir: /src
   volumes:
     - ${PAI_REPO}:/src:ro
   environment:
     PAI_DRIVER_PATH: /src/${BUILD_DIR:-build/dev}/drivers/vpai
+    BUILD_DIR: ${BUILD_DIR:-build/dev}
+    PONS: ${PONS:-16}
+    UPLINK: ${UPLINK:-}
+  cap_add: [NET_ADMIN]
+  devices: ["/dev/net/tun:/dev/net/tun"]
   networks: [gopon]
 
 services:
@@ -126,23 +132,13 @@ services:
   pai-olt-1:
     <<: *pai-agent
     container_name: pai-olt-1
-    command:
-      - sh
-      - -c
-      - exec ${BUILD_DIR:-build/dev}/adapters/openolt/pai-openolt-agent --listen 0.0.0.0:9191
-        --pon-ports ${PONS:-16} --serial-number pai-olt-1
-        --config transport=kafka,brokers=redpanda:9092,olt_id=olt-1,max_pon_ports=32,omci.format=g988
+    command: [sh, tests/e2e/voltha/agent.sh, "1"]
 
   pai-olt-2:
     <<: *pai-agent
     container_name: pai-olt-2
     profiles: [multi-olt]
-    command:
-      - sh
-      - -c
-      - exec ${BUILD_DIR:-build/dev}/adapters/openolt/pai-openolt-agent --listen 0.0.0.0:9191
-        --pon-ports ${PONS:-16} --serial-number pai-olt-2
-        --config transport=kafka,brokers=redpanda:9092,olt_id=olt-2,max_pon_ports=32,omci.format=g988
+    command: [sh, tests/e2e/voltha/agent.sh, "2"]
 
 networks:
   gopon:
