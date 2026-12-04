@@ -168,6 +168,17 @@ struct TrapRec {
     std::vector<hostpath::RuleId> rules;
 };
 
+// (outer, inner) VID match of an OpenOLT classifier.
+std::pair<uint16_t, uint16_t> vlan_match(const oo::Classifier& c) {
+    uint16_t outer = PAI_VLAN_ANY, inner = PAI_VLAN_ANY;
+    if (c.pkt_tag_type() == "untagged")
+        outer = PAI_VLAN_UNTAGGED;
+    else if (c.pkt_tag_type() == "single_tag" || c.pkt_tag_type() == "double_tag" || c.o_vid())
+        outer = static_cast<uint16_t>(c.o_vid());
+    if (c.pkt_tag_type() == "double_tag" && c.i_vid()) inner = static_cast<uint16_t>(c.i_vid());
+    return {outer, inner};
+}
+
 bool either_port(const oo::Classifier& c, uint32_t a, uint32_t b) {
     return (c.src_port() == a || c.src_port() == b) && (c.dst_port() == a || c.dst_port() == b) &&
            (c.src_port() || c.dst_port());
@@ -280,6 +291,23 @@ struct Agent::Impl {
     std::map<hostpath::RuleId, FlowKey> rule_flow;
     // Subscriber VIDs each upstream flow takes across the switch (GEM port, VID).
     std::map<FlowKey, std::vector<std::pair<pai_object_id_t, uint16_t>>> line_bindings;
+    // Multicast: a group member is a PON interface with the multicast GEM
+    // port the adapter picked for it; a multicast flow becomes a downstream
+    // flow on that GEM port for every PON its group reaches. PAI flows match
+    // VLANs only, so the flows of groups sharing a VLAN share one PAI flow.
+    // Without multicast GEM ports in the driver nothing is programmed.
+    bool multicast = false;
+    std::map<uint32_t, std::map<uint32_t, uint32_t>> groups;  // group -> PON intf -> GEM ID
+    struct McastFlow {
+        uint32_t group = 0;
+        uint16_t outer = PAI_VLAN_ANY, inner = PAI_VLAN_ANY;
+        uint32_t priority = 0;
+    };
+    std::map<FlowKey, McastFlow> mcast_flows;
+    std::map<std::pair<uint32_t, uint32_t>, pai_object_id_t> mcast_gems;  // (intf, GEM ID)
+    // PON intf, GEM ID, outer VID, inner VID, priority
+    using McastRule = std::tuple<uint32_t, uint32_t, uint16_t, uint16_t, uint32_t>;
+    std::map<McastRule, pai_object_id_t> mcast_rules;
     bool enabled = false;  // PON ports brought up by the first EnableIndication
     bool disabled = false; // DisableOlt in force
     bool connected = false;
@@ -500,6 +528,65 @@ struct Agent::Impl {
                 if (auto rc = install_trap(fk, rule); rc != PAI_STATUS_SUCCESS) return rc;
             }
             gem.pending_traps.clear();
+        }
+        return PAI_STATUS_SUCCESS;
+    }
+
+    // Brings the multicast GEM ports and their flows in line with groups and
+    // mcast_flows: stale flows and GEM ports go first, then new ones come.
+    pai_status_t sync_multicast() {
+        if (!multicast) return PAI_STATUS_SUCCESS;
+        std::set<std::pair<uint32_t, uint32_t>> want_gems;
+        std::set<McastRule> want_rules;
+        for (const auto& [_, members] : groups)
+            for (const auto& [intf, gem] : members) want_gems.insert({intf, gem});
+        for (const auto& [_, f] : mcast_flows)
+            if (auto g = groups.find(f.group); g != groups.end())
+                for (const auto& [intf, gem] : g->second)
+                    want_rules.insert({intf, gem, f.outer, f.inner, f.priority});
+        for (auto it = mcast_rules.begin(); it != mcast_rules.end();) {
+            if (want_rules.contains(it->first)) {
+                ++it;
+                continue;
+            }
+            if (auto rc = pai_remove(h, it->second); rc != PAI_STATUS_SUCCESS) return rc;
+            it = mcast_rules.erase(it);
+        }
+        for (auto it = mcast_gems.begin(); it != mcast_gems.end();) {
+            if (want_gems.contains(it->first)) {
+                ++it;
+                continue;
+            }
+            if (auto rc = pai_remove(h, it->second); rc != PAI_STATUS_SUCCESS) return rc;
+            it = mcast_gems.erase(it);
+        }
+        for (const auto& key : want_gems) {
+            if (mcast_gems.contains(key)) continue;
+            const auto port = pon(key.first);
+            if (!port) return PAI_STATUS_INVALID_OBJECT_ID;
+            pai_attribute_t g[2] = {attr_u16(PAI_GEM_PORT_ATTR_GEM_ID, static_cast<uint16_t>(key.second)),
+                                    attr_u32(PAI_GEM_PORT_ATTR_DIRECTION, PAI_GEM_DIRECTION_DOWNSTREAM)};
+            pai_object_id_t oid{};
+            if (auto rc = pai_create(h, PAI_OBJECT_TYPE_GEM_PORT, port, 2, g, &oid); rc != PAI_STATUS_SUCCESS)
+                return rc;
+            mcast_gems[key] = oid;
+        }
+        for (const auto& rule : want_rules) {
+            if (mcast_rules.contains(rule)) continue;
+            const auto [intf, gem, outer, inner, priority] = rule;
+            // The group pops the multicast VLAN (OpenOLT Group.action).
+            pai_attribute_t a[5] = {
+                attr_u32(PAI_FLOW_ATTR_DIRECTION, PAI_FLOW_DIRECTION_DOWNSTREAM),
+                attr_u16(PAI_FLOW_ATTR_MATCH_OUTER_VID, outer),
+                attr_u16(PAI_FLOW_ATTR_MATCH_INNER_VID, inner),
+                attr_u32(PAI_FLOW_ATTR_VLAN_ACTION,
+                         outer == PAI_VLAN_UNTAGGED ? PAI_FLOW_VLAN_ACTION_NONE : PAI_FLOW_VLAN_ACTION_POP),
+                attr_u32(PAI_FLOW_ATTR_PRIORITY, priority)};
+            pai_object_id_t oid{};
+            if (auto rc = pai_create(h, PAI_OBJECT_TYPE_FLOW, mcast_gems.at({intf, gem}), 5, a, &oid);
+                rc != PAI_STATUS_SUCCESS)
+                return rc;
+            mcast_rules[rule] = oid;
         }
         return PAI_STATUS_SUCCESS;
     }
@@ -754,6 +841,7 @@ std::unique_ptr<Agent> Agent::create(const Options& options, std::string* error)
     auto* raw = s.get();
     std::vector<hostpath::Backend*> backends;
     using Where = Options::SubscriberTraps;
+    s->multicast = pai_supports_multicast_gem(s->h);
     const bool pon_traps = pai_supports_host_path(s->h);
     s->subscriber_switch = s->opt.subscriber_traps == Where::Switch ||
                            (s->opt.subscriber_traps == Where::Auto && !pon_traps && !s->opt.sai.pon.empty());
@@ -1267,7 +1355,15 @@ Status Agent::FlowAdd(Ctx*, const oo::Flow* in, Empty*) {
     auto& s = *impl_;
     std::lock_guard lk(s.m);
     std::pair<uint64_t, std::string> key{in->flow_id(), in->flow_type()};
-    if (s.flows.contains(key)) return Status::OK;
+    if (s.flows.contains(key) || s.mcast_flows.contains(key)) return Status::OK;
+    if (in->flow_type() == "multicast") {
+        const auto [outer, inner] = vlan_match(in->classifier());
+        s.mcast_flows[key] = {.group = in->group_id(),
+                              .outer = outer,
+                              .inner = inner,
+                              .priority = in->priority() > 0 ? static_cast<uint32_t>(in->priority()) : 0};
+        return to_status(s.sync_multicast(), "multicast flow " + std::to_string(in->flow_id()));
+    }
 
     uint32_t dir;
     if (in->flow_type() == "upstream")
@@ -1288,12 +1384,7 @@ Status Agent::FlowAdd(Ctx*, const oo::Flow* in, Empty*) {
     if (cmd.add_inner_tag() || cmd.remove_inner_tag() || cmd.translate_inner_tag())
         return Status(StatusCode::UNIMPLEMENTED, "inner tag operations belong to the switch (SAI)");
 
-    uint16_t outer = PAI_VLAN_ANY, inner = PAI_VLAN_ANY;
-    if (c.pkt_tag_type() == "untagged")
-        outer = PAI_VLAN_UNTAGGED;
-    else if (c.pkt_tag_type() == "single_tag" || c.pkt_tag_type() == "double_tag" || c.o_vid())
-        outer = static_cast<uint16_t>(c.o_vid());
-    if (c.pkt_tag_type() == "double_tag" && c.i_vid()) inner = static_cast<uint16_t>(c.i_vid());
+    const auto [outer, inner] = vlan_match(c);
 
     uint32_t action = PAI_FLOW_VLAN_ACTION_NONE;
     if (cmd.translate_outer_tag() || (cmd.add_outer_tag() && cmd.remove_outer_tag()))
@@ -1367,6 +1458,8 @@ Status Agent::FlowRemove(Ctx*, const oo::Flow* in, Empty*) {
     std::lock_guard lk(s.m);
     if (auto rc = s.remove_trap({in->flow_id(), in->flow_type()}); rc != PAI_STATUS_SUCCESS)
         return to_status(rc, "remove trap");
+    if (s.mcast_flows.erase({in->flow_id(), in->flow_type()}))
+        return to_status(s.sync_multicast(), "remove multicast flow " + std::to_string(in->flow_id()));
     auto it = s.flows.find({in->flow_id(), in->flow_type()});
     if (it == s.flows.end()) return Status::OK;
     if (s.host) s.unbind_lines(it->first);
@@ -1383,6 +1476,31 @@ Status Agent::FlowRemove(Ctx*, const oo::Flow* in, Empty*) {
     return Status::OK;
 }
 
+// --- Multicast groups ----------------------------------------------------
+
+Status Agent::PerformGroupOperation(Ctx*, const oo::Group* in, Empty*) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    for (const auto& m : in->members())
+        if (m.interface_type() != oo::GroupMember::PON)
+            return Status(StatusCode::UNIMPLEMENTED, "group members on EPON paths");
+    auto& members = s.groups[in->group_id()];
+    if (in->command() == oo::Group::SET_MEMBERS) members.clear();
+    for (const auto& m : in->members()) {
+        if (in->command() == oo::Group::REMOVE_MEMBERS)
+            members.erase(m.interface_id());
+        else
+            members[m.interface_id()] = m.gem_port_id();
+    }
+    return to_status(s.sync_multicast(), "multicast group " + std::to_string(in->group_id()));
+}
+
+Status Agent::DeleteGroup(Ctx*, const oo::Group* in, Empty*) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    s.groups.erase(in->group_id());
+    return to_status(s.sync_multicast(), "delete multicast group " + std::to_string(in->group_id()));
+}
 
 // --- Host path -----------------------------------------------------------
 

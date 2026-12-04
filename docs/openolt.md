@@ -70,9 +70,10 @@ untouched.
 | `FlowAdd` / `FlowRemove` | PAI flows on the GEM port, or host-path traps, below |
 | `OnuPacketOut` | host path to the GEM port (`pai_packet_send`); NOT_FOUND for an unknown GEM port, INVALID_ARGUMENT if it belongs to another ONU |
 | `UplinkPacketOut` | host path to the NNI's SAI port (its hostif netdev); NOT_FOUND for an NNI not given with `--sai-nni` |
+| `PerformGroupOperation` / `DeleteGroup` | multicast group members: per PON interface its multicast GEM port (below); EPON members are UNIMPLEMENTED |
 
 Not implemented (gRPC UNIMPLEMENTED): `UplinkPacketOut` without a SAI
-switch, multicast groups, `CollectStatistics`, NNI statistics,
+switch, `CollectStatistics`, NNI statistics,
 `GetExtValue` and the other optional calls. The NNI belongs to the switch
 side (SAI), which PAI does not cover.
 
@@ -100,8 +101,8 @@ notifications have no OpenOLT counterpart and are not forwarded.
 
 ## Flows
 
-OpenOLT flows are keyed by `(flow_id, flow_type)`. Only `upstream` and
-`downstream` are supported. A flow that traps to the host goes to the
+OpenOLT flows are keyed by `(flow_id, flow_type)`: `upstream`,
+`downstream` and `multicast` (below). A flow that traps to the host goes to the
 host path (`hostpath/`), when the driver supports it:
 
 - On a subscriber interface it becomes one PAI trap per GEM port (each
@@ -141,6 +142,25 @@ one outer tag operation is the switch's, as in [the SAI mapping](sai-mapping.md)
 So is a `classifier.dst_mac`, except on a downstream flow with
 `--subscriber-traps switch`: there the switch has already picked the GEM
 port through its internal tag, and the PAI flow does not match the MAC.
+
+### Multicast
+
+VOLTHA's adapter gives each PON interface one multicast GEM port, the
+tech profile's multicast GEM port ID, and never sends it in
+`CreateTrafficQueues`. A group member is that PON interface with that
+GEM port; a `multicast` flow names a group and classifies on the
+multicast VLAN. The agent keeps a multicast GEM port (S-8.29) on every
+PON port some group has as a member, and on it one downstream flow per
+multicast flow of those groups: the flow's VLAN match and priority, and
+POP (the group's `remove_outer_tag`) unless untagged. A frame matching it
+goes onto the PON once for all ONUs; those configured for the GEM port
+through OMCI (by the openonu adapter, from the tech profile) pass it on.
+PAI flows do not match IP addresses, so groups on the same VLAN share
+one flow per PON port, and an ONU filters by its multicast operations
+profile. Groups, flows and GEM ports are diffed and synced after every
+change: flows and GEM ports nobody needs go first. Without multicast GEM
+ports in the driver (`pai_supports_multicast_gem`) groups and multicast
+flows are accepted with nothing programmed.
 
 ## Testing
 
@@ -220,9 +240,11 @@ provisioning through `tests/e2e/voltha/onos.py`:
   ONU's UNI is lifted by the UNI's IGMP trap, igmpproxy reports the group
   out of the NNI on its multicast VLAN (4000), and the router's IGMPv3
   general query, lifted by the NNI's IGMP trap, has to be answered with
-  another report. Without `UPLINK` DHCP is not relayed and IGMP is never
-  proxied (igmpproxy and mcast are off). Multicast data (groups, multicast
-  flows) is not programmed yet.
+  another report. The tech profile (`tests/e2e/voltha/tech-profile-64.json`,
+  written to etcd) has a multicast GEM port, 4069, so the mcast app's group
+  for the join has to reach the first OLT with that PON's multicast GEM port
+  as member. Without `UPLINK` DHCP is not relayed and IGMP is never proxied
+  (igmpproxy and the mcast apps are off).
 - With `N1=1` as well the VLANs are N:1: every subscriber of an OLT gets
   C-tag 100 under the OLT's S-tag, and its own MAC (sadis
   `configuredMacAddress`, so ONOS's downstream flows differ). Each PON
@@ -230,7 +252,10 @@ provisioning through `tests/e2e/voltha/onos.py`:
   switch (`switch.netdev.<index>`), and the agent runs with
   `--subscriber-traps switch`. EAPOL, DHCP and IGMP are lifted in the switch.
   The DHCP check runs for the first ONU and the next one on the same PON
-  port, and each OFFER has to come back to its own ONU.
+  port, and each OFFER has to come back to its own ONU. A frame for
+  239.1.1.1 on VLAN 4000, put on the joined ONU's PON port link in place
+  of the switch replicating the router's stream, has to reach that ONU on
+  GEM 4069 untagged, and no ONU on another PON port.
 
 ```sh
 ONOS=1 CLIENT=voltha OLTS=2 ONUS=128 PONS=4 VOLTCTL=voltctl GOPON_DIR=../gopon tests/e2e/run.sh

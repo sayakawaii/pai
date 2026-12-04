@@ -94,6 +94,9 @@ public:
     ::grpc::Status FlowAdd(Ctx*, const ::openolt::Flow*, Empty*) override;
     ::grpc::Status FlowRemove(Ctx*, const ::openolt::Flow*, Empty*) override;
 
+    ::grpc::Status PerformGroupOperation(Ctx*, const ::openolt::Group*, Empty*) override;
+    ::grpc::Status DeleteGroup(Ctx*, const ::openolt::Group*, Empty*) override;
+
 private:
     struct Impl;
     explicit Agent(std::unique_ptr<Impl> impl);

@@ -1,0 +1,28 @@
+{
+  "name": "pai-e2e-multicast",
+  "version": 1,
+  "profile_type": "XGS-PON",
+  "num_gem_ports": 1,
+  "instance_control": {"onu": "multi-instance", "uni": "single-instance", "max_gem_payload_size": "auto"},
+  "us_scheduler": {"direction": "UPSTREAM", "additional_bw": "AdditionalBW_BestEffort", "priority": 0, "weight": 0,
+                   "q_sched_policy": "Hybrid"},
+  "ds_scheduler": {"direction": "DOWNSTREAM", "additional_bw": "AdditionalBW_BestEffort", "priority": 0, "weight": 0,
+                   "q_sched_policy": "Hybrid"},
+  "upstream_gem_port_attribute_list": [
+    {"max_q_size": "auto", "pbit_map": "0b11111111", "aes_encryption": "True", "scheduling_policy": "WRR",
+     "priority_q": 0, "weight": 0, "discard_policy": "TailDrop",
+     "discard_config": {"min_threshold": 0, "max_threshold": 0, "max_probability": 0}}
+  ],
+  "downstream_gem_port_attribute_list": [
+    {"max_q_size": "auto", "pbit_map": "0b11111111", "aes_encryption": "True", "scheduling_policy": "WRR",
+     "priority_q": 0, "weight": 0, "discard_policy": "TailDrop",
+     "discard_config": {"min_threshold": 0, "max_threshold": 0, "max_probability": 0},
+     "is_multicast": "False"},
+    {"max_q_size": "auto", "pbit_map": "0b11111111", "aes_encryption": "False", "scheduling_policy": "WRR",
+     "priority_q": 0, "weight": 0, "discard_policy": "TailDrop",
+     "discard_config": {"min_threshold": 0, "max_threshold": 0, "max_probability": 0},
+     "is_multicast": "True", "multicast_gem_id": 4069,
+     "dynamic_access_control_list": "224.0.0.0-239.255.255.255",
+     "static_access_control_list": "224.0.0.0-239.255.255.255"}
+  ]
+}

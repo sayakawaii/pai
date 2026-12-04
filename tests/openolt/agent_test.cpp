@@ -329,8 +329,6 @@ TEST_F(OpenOlt, ProvisionsTechProfileAndFlows) {
     mac.mutable_classifier()->set_dst_mac(std::string("\x02\x00\x00\x00\x00\x01", 6));
     EXPECT_EQ(call(&oo::Openolt::Stub::FlowAdd, mac).error_code(), grpc::StatusCode::UNIMPLEMENTED);
 
-    auto mc = flow(3, "multicast", gem);
-    EXPECT_EQ(call(&oo::Openolt::Stub::FlowAdd, mc).error_code(), grpc::StatusCode::UNIMPLEMENTED);
     auto bad = flow(4, "upstream", gem + 100);
     EXPECT_EQ(call(&oo::Openolt::Stub::FlowAdd, bad).error_code(), grpc::StatusCode::NOT_FOUND);
 
@@ -399,6 +397,66 @@ TEST_F(OpenOlt, DownstreamQueuesAndFlowsWaitForTheTcont) {
     ASSERT_TRUE(call(&oo::Openolt::Stub::FlowRemove, down).ok());
     ASSERT_TRUE(call(&oo::Openolt::Stub::CreateTrafficSchedulers, schedulers(alloc)).ok());
     ASSERT_TRUE(call(&oo::Openolt::Stub::RemoveTrafficQueues, queues(gem)).ok());
+    ASSERT_TRUE(call(&oo::Openolt::Stub::DeleteOnu, onu).ok());
+}
+
+// A group member is a PON interface and its multicast GEM port; a multicast
+// flow on the group puts a downstream flow on that GEM port.
+TEST_F(OpenOlt, MulticastGroupsUseTheMulticastGemPortOfEachPon) {
+    auto onu = bring_up_onu();
+    const uint32_t alloc = 1024, gem = 1024, mc_gem = 4069;
+    ASSERT_TRUE(call(&oo::Openolt::Stub::CreateTrafficSchedulers, schedulers(alloc)).ok());
+    ASSERT_TRUE(call(&oo::Openolt::Stub::CreateTrafficQueues, queues(gem)).ok());
+    const auto group = [](oo::Group::GroupMembersCommand cmd, bool member) {
+        oo::Group g;
+        g.set_group_id(1);
+        g.set_command(cmd);
+        g.mutable_action()->mutable_cmd()->set_remove_outer_tag(true);
+        if (member) {
+            auto* m = g.add_members();
+            m->set_interface_id(0);
+            m->set_interface_type(oo::GroupMember::PON);
+            m->set_gem_port_id(mc_gem);
+        }
+        return g;
+    };
+    ASSERT_TRUE(call(&oo::Openolt::Stub::PerformGroupOperation, group(oo::Group::SET_MEMBERS, false)).ok());
+    oo::Flow mc;
+    mc.set_flow_id(7);
+    mc.set_flow_type("multicast");
+    mc.set_group_id(1);
+    mc.set_priority(1000);
+    mc.mutable_classifier()->set_o_vid(4000);
+    mc.mutable_classifier()->set_pkt_tag_type("single_tag");
+    auto st = call(&oo::Openolt::Stub::FlowAdd, mc);
+    ASSERT_TRUE(st.ok()) << st.error_message();
+    st = call(&oo::Openolt::Stub::PerformGroupOperation, group(oo::Group::ADD_MEMBERS, true));
+    ASSERT_TRUE(st.ok()) << st.error_message();
+
+    // The multicast GEM port holds its ID on the PON, its flow VID 4000.
+    auto down = flow(8, "downstream", gem);
+    down.mutable_classifier()->set_o_vid(4000);
+    down.mutable_classifier()->set_pkt_tag_type("single_tag");
+    down.mutable_action()->mutable_cmd()->set_remove_outer_tag(true);
+    EXPECT_EQ(call(&oo::Openolt::Stub::FlowAdd, down).error_code(), grpc::StatusCode::ALREADY_EXISTS);
+    EXPECT_EQ(call(&oo::Openolt::Stub::CreateTrafficQueues, queues(mc_gem)).error_code(),
+              grpc::StatusCode::ALREADY_EXISTS);
+
+    // Without members the PON has neither.
+    ASSERT_TRUE(call(&oo::Openolt::Stub::PerformGroupOperation, group(oo::Group::REMOVE_MEMBERS, true)).ok());
+    ASSERT_TRUE(call(&oo::Openolt::Stub::FlowAdd, down).ok());
+    ASSERT_TRUE(call(&oo::Openolt::Stub::FlowRemove, down).ok());
+
+    // DeleteGroup and FlowRemove release them too.
+    ASSERT_TRUE(call(&oo::Openolt::Stub::PerformGroupOperation, group(oo::Group::SET_MEMBERS, true)).ok());
+    EXPECT_EQ(call(&oo::Openolt::Stub::FlowAdd, down).error_code(), grpc::StatusCode::ALREADY_EXISTS);
+    ASSERT_TRUE(call(&oo::Openolt::Stub::FlowRemove, mc).ok());
+    ASSERT_TRUE(call(&oo::Openolt::Stub::FlowAdd, down).ok());
+    ASSERT_TRUE(call(&oo::Openolt::Stub::FlowRemove, down).ok());
+    oo::Group del;
+    del.set_group_id(1);
+    ASSERT_TRUE(call(&oo::Openolt::Stub::DeleteGroup, del).ok());
+    ASSERT_TRUE(call(&oo::Openolt::Stub::CreateTrafficQueues, queues(mc_gem)).ok());
     ASSERT_TRUE(call(&oo::Openolt::Stub::DeleteOnu, onu).ok());
 }
 

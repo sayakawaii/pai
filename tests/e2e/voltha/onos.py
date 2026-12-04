@@ -35,10 +35,12 @@ KEEP = {"org.onosproject.drivers", "org.onosproject.openflow-base", "org.onospro
 DHCP_RELAY = "org.opencord.dhcpl2relay"
 HOST_PROVIDER = "org.onosproject.hostprovider"
 # igmpproxy proxies the subscribers' joins out of the OLT's uplink and
-# answers the router's queries; its routes are kept by the mcast service.
+# answers the router's queries; its routes are kept by the mcast service,
+# from which the mcast app makes the OLTs' multicast groups and flows.
 IGMP_PROXY = "org.opencord.igmpproxy"
+MCAST = "org.opencord.mcast"
 if os.environ.get("UPLINK"):
-    KEEP.update({DHCP_RELAY, HOST_PROVIDER, IGMP_PROXY, "org.onosproject.mcast"})
+    KEEP.update({DHCP_RELAY, HOST_PROVIDER, IGMP_PROXY, "org.onosproject.mcast", MCAST})
 NNI_PORT = 16777216  # OpenOLT NNI 0 as numbered by VOLTHA
 # N:1: every subscriber of an OLT shares C-tag 100 under the OLT's S-tag.
 N1 = bool(os.environ.get("N1"))

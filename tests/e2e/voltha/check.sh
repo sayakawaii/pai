@@ -30,6 +30,13 @@ until [[ "$(v adapter list -q 2>/dev/null | wc -l)" -ge 2 ]]; do
 done
 v adapter list
 
+# With UPLINK tech profile 64 has a multicast GEM port (4069) as well, for
+# the groups the subscribers join.
+if [[ -n "${UPLINK:-}" ]]; then
+  docker exec -i pai-voltha-etcd etcdctl put service/voltha/technology_profiles/XGS-PON/64 \
+    <"$(dirname "$0")/tech-profile-64.json" >/dev/null
+fi
+
 onos() { python3 "$(dirname "$0")/onos.py" "$@"; }
 # sadis must know the OLTs and subscribers before their ports show up.
 [[ -z "${ONOS:-}" ]] || onos setup "$OLTS" "$ONUS"
@@ -219,6 +226,47 @@ print(s["groups"].get("239.1.1.1", 0), s["sent"].get("igmp_query", 0), s.get("re
     echo "[$((SECONDS - t0))s] IGMP proxy: join from $dsn reported out of the NNI (tags $igmp_tags)," \
       "$reports reports for 239.1.1.1, the router's query answered $answers times" \
       "($(docker exec pai-olt-1 cat /tmp/uplink.json))"
+    # Multicast: with the join the mcast app gives the first OLT a group
+    # whose member is that subscriber's PON with its multicast GEM port, and
+    # a flow for the multicast VLAN to it.
+    mcast_groups() { v device groups -o json "${olt_ids[0]}" | python3 -c '
+import json, sys
+print(sum(1 for g in json.load(sys.stdin) or [] if g.get("buckets")))'; }
+    until (($(mcast_groups) > 0)); do
+      ((SECONDS < deadline)) || fail "no multicast group with members on ${olt_ids[0]}: $(v device groups "${olt_ids[0]}")"
+      sleep 3
+    done
+    echo "[$((SECONDS - t0))s] multicast: $(mcast_groups) group(s) with members on pai-olt-1"
+    if [[ -n "${N1:-}" ]]; then
+      # The switch would replicate the router's stream to the PON port; a
+      # frame for 239.1.1.1 on the multicast VLAN put on that link in its
+      # place goes onto the PON once, on GEM 4069 without the VLAN, to every
+      # ONU with that GEM port: the joined one and not one on another PON.
+      pon=$(((16#${dsn:4} - 1) % PONS))
+      stream="$(python3 -c '
+import struct
+udp = struct.pack("!HHHH", 5000, 5000, 8 + 32, 0) + bytes(32)
+ip = bytearray(struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 0, 0, 8, 17, 0, bytes([10, 250, 0, 9]), bytes([239, 1, 1, 1])))
+c = sum(struct.unpack("!10H", ip))
+ip[10:12] = struct.pack("!H", ~((c & 0xFFFF) + (c >> 16)) & 0xFFFF)
+print((bytes([1, 0, 0x5E, 1, 1, 1, 2, 0xFA, 0, 0, 0, 9]) + struct.pack("!HH", 0x8100, 4000) + b"\x08\x00" + bytes(ip) + udp).hex())')"
+      mcast_rx() { curl -s "$sim/api/packets/sn/$1" | python3 -c '
+import json, sys
+print(sum(1 for r in json.load(sys.stdin).get("last") or [] if r["gem"] == 4069 and r["frame"].startswith("01005e010101") and r["frame"][24:28] == "0800"))'; }
+      other="$(printf 'SIMS%08x' $((pon == 0 ? 2 : 1)))"
+      until (($(mcast_rx "$dsn") > 0)); do
+        ((SECONDS < deadline)) || fail "no multicast frame at $dsn on GEM 4069"
+        docker exec pai-olt-1 python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+s.bind((sys.argv[1], 0))
+s.send(bytes.fromhex(sys.argv[2]))' "swpon$pon" "$stream"
+        sleep 2
+      done
+      ((PONS == 1 || $(mcast_rx "$other") == 0)) || fail "multicast frame for PON $pon at $other"
+      echo "[$((SECONDS - t0))s] multicast: a frame for 239.1.1.1 on VLAN 4000 into PON $pon reached $dsn" \
+        "on GEM 4069 untagged, not $other"
+    fi
   fi
   onos subscribers remove
   # Left per OLT: the NNI traps and each UNI's default EAPOL trap.

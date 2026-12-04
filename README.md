@@ -38,6 +38,13 @@ suite (the Kafka end-to-end test adds what the simulator models):
   API on any PAI driver ([mapping](docs/openolt.md)), tested against VOLTHA
   (rw-core, openolt and openonu adapters) with two OLTs, and with ONOS
   provisioning a subscriber on each of 256 ONUs.
+- Host path (0.4): traps that lift subscriber protocols (EAPOL, DHCP, IGMP,
+  PPPoE...) to the host and frame injection on a GEM port; `hostpath/` puts
+  PAI traps and SAI host interface traps behind one API, for 1:1 and N:1
+  VLANs ([design](docs/design.md#host-path-api-04)).
+- Multicast GEM ports (0.5, optional): a downstream-only GEM port on a PON
+  port, sent once for all ONUs; the OpenOLT agent maps multicast groups and
+  flows onto them.
 
 ## Layout
 
@@ -148,7 +155,7 @@ This installs the driver header, the `pai` module interfaces and core
 library, a CMake package and `pai-drv.pc`. A driver needs only the header:
 
 ```cmake
-find_package(pai 0.4 REQUIRED)
+find_package(pai 0.5 REQUIRED)
 add_library(pai_drv_mychip SHARED mychip.c)
 target_link_libraries(pai_drv_mychip PRIVATE pai::drv_abi)
 install(TARGETS pai_drv_mychip DESTINATION ${PAI_DRIVER_DIR})

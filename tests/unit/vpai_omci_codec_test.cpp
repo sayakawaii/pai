@@ -91,6 +91,30 @@ TEST(VpaiOmciCodec, DecodesCreateFromSetByCreateAttributes) {
         if ((a.flags & kSbc) && a.kind == Kind::Uint) EXPECT_EQ(r->envelope["attrs"][a.name], a.index) << a.name;
 }
 
+TEST(VpaiOmciCodec, DecodesMulticastOperationsProfile) {
+    // Multicast operations profile (309): eleven set-by-create attributes in
+    // 26 octets, then a dynamic access control list row of 24 octets.
+    std::vector<std::uint8_t> c{2, 0, 0, 0x00, 0x00, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0,
+                                0, 0, 0, 125, 0, 0, 0, 100, 0x00, 0x00, 0x00};
+    auto f = frame(4, 0x40 | kCreate, 309, 0x0201, c);
+    auto r = decode_request(f.data(), f.size());
+    ASSERT_TRUE(r);
+    EXPECT_EQ(r->envelope["attrs"].size(), 11u);
+    EXPECT_EQ(r->envelope["attrs"]["igmp_version"], 2);
+    EXPECT_EQ(r->envelope["attrs"]["robustness"], 2);
+    EXPECT_EQ(r->envelope["attrs"]["query_interval"], 125);
+    EXPECT_EQ(r->envelope["attrs"]["query_max_response_time"], 100);
+    EXPECT_EQ(r->envelope["attrs"]["downstream_igmp_and_multicast_tci"], "000000");
+
+    std::vector<std::uint8_t> s{0x02, 0x00, 0x40, 0x00, 0x0F, 0xE5, 0x0F, 0xA0};
+    s.resize(2 + 24, 0);
+    f = frame(5, 0x40 | kSet, 309, 0x0201, s);
+    r = decode_request(f.data(), f.size());
+    ASSERT_TRUE(r);
+    EXPECT_EQ(r->envelope["attrs"]["dynamic_access_control_list_table"],
+              "40000fe50fa0" + std::string(36, '0'));
+}
+
 TEST(VpaiOmciCodec, CarriesEthernetFrameExtendedPm64) {
     // Create carries the 16-octet control block: parent PPTP Ethernet UNI 0x0101, upstream.
     auto f = frame(4, 0x40 | kCreate, 425, 0x0201,
