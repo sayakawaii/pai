@@ -324,6 +324,11 @@ TEST_F(OpenOlt, ProvisionsTechProfileAndFlows) {
     st = call(&oo::Openolt::Stub::FlowAdd, down);
     ASSERT_TRUE(st.ok()) << st.error_message();
 
+    auto mac = down;  // MAC forwarding is the switch's
+    mac.set_flow_id(5);
+    mac.mutable_classifier()->set_dst_mac(std::string("\x02\x00\x00\x00\x00\x01", 6));
+    EXPECT_EQ(call(&oo::Openolt::Stub::FlowAdd, mac).error_code(), grpc::StatusCode::UNIMPLEMENTED);
+
     auto mc = flow(3, "multicast", gem);
     EXPECT_EQ(call(&oo::Openolt::Stub::FlowAdd, mc).error_code(), grpc::StatusCode::UNIMPLEMENTED);
     auto bad = flow(4, "upstream", gem + 100);

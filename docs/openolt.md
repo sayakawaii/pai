@@ -136,6 +136,9 @@ rest:
 
 Inner tag operations are rejected (UNIMPLEMENTED): double tagging beyond
 one outer tag operation is the switch's, as in [the SAI mapping](sai-mapping.md).
+So is a `classifier.dst_mac`, except on a downstream flow with
+`--subscriber-traps switch`: there the switch has already picked the GEM
+port through its internal tag, and the PAI flow does not match the MAC.
 
 ## Testing
 
@@ -212,11 +215,20 @@ provisioning through `tests/e2e/voltha/onos.py`:
   C-tag, and the server's OFFER, lifted by the NNI trap, has to come back
   to that ONU. Without it DHCP is not relayed and IGMP is never proxied
   (igmpproxy and mcast are off).
+- With `N1=1` as well the VLANs are N:1: every subscriber of an OLT gets
+  C-tag 100 under the OLT's S-tag, and its own MAC (sadis
+  `configuredMacAddress`, so ONOS's downstream flows differ). Each PON
+  port is a port of the virtual switch, wired to vpai's port towards the
+  switch (`switch.netdev.<index>`), and the agent runs with
+  `--subscriber-traps switch`. EAPOL and DHCP are lifted in the switch.
+  The DHCP check runs for the first ONU and the next one on the same PON
+  port, and each OFFER has to come back to its own ONU.
 
 ```sh
 ONOS=1 CLIENT=voltha OLTS=2 ONUS=128 PONS=4 VOLTCTL=voltctl GOPON_DIR=../gopon tests/e2e/run.sh
 docker build -t pai-saivs -f docker/Dockerfile.saivs docker   # once, for UPLINK=1
 UPLINK=1 ONOS=1 CLIENT=voltha OLTS=1 ONUS=4 PONS=2 GOPON_DIR=../gopon tests/e2e/run.sh
+N1=1 UPLINK=1 ONOS=1 CLIENT=voltha OLTS=1 ONUS=4 PONS=2 GOPON_DIR=../gopon tests/e2e/run.sh
 ```
 
 Two OLTs with 256 subscribers take about 7 minutes, 2 × 16 about 4.

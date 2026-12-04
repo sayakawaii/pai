@@ -9,7 +9,8 @@
   onos.py devices                   per device: "<id> <available> <UNIs enabled>"
 
 Subscriber s of OLT o (both from 1) uses S-tag 10 + o, C-tag 100 + s, tech
-profile 64 and the "Default" bandwidth profile.
+profile 64 and the "Default" bandwidth profile. With N1 set the C-tag is
+100 for all of them and each has MAC 02:00:00:<o - 1>:<s>.
 """
 import base64
 import json
@@ -35,6 +36,8 @@ HOST_PROVIDER = "org.onosproject.hostprovider"
 if os.environ.get("UPLINK"):
     KEEP.update({DHCP_RELAY, HOST_PROVIDER})
 NNI_PORT = 16777216  # OpenOLT NNI 0 as numbered by VOLTHA
+# N:1: every subscriber of an OLT shares C-tag 100 under the OLT's S-tag.
+N1 = bool(os.environ.get("N1"))
 
 
 def call(method, path, body=None, ok=(200, 204)):
@@ -88,11 +91,14 @@ def setup(olts, onus):
                         "nasId": f"pai-olt-{o + 1}"})
         for s in range(1, onus + 1):
             port = f"{VENDORS[o]}{s:08x}-1"
+            tags = {"ponSTag": 10 + o + 1, "ponCTag": 100 + s, "technologyProfileId": 64,
+                    "upstreamBandwidthProfile": "Default", "downstreamBandwidthProfile": "Default",
+                    "isDhcpRequired": True, "isIgmpRequired": True}
+            if N1:
+                # The subscriber's MAC tells its downstream flows apart.
+                tags.update(ponCTag=100, configuredMacAddress=f"02:00:00:{o:02x}:{s >> 8 & 255:02x}:{s & 255:02x}")
             entries.append({"id": port, "nasPortId": port, "circuitId": port, "remoteId": port[:-2],
-                            "uniTagList": [{"ponSTag": 10 + o + 1, "ponCTag": 100 + s, "technologyProfileId": 64,
-                                            "upstreamBandwidthProfile": "Default",
-                                            "downstreamBandwidthProfile": "Default",
-                                            "isDhcpRequired": True, "isIgmpRequired": True}]})
+                            "uniTagList": [tags]})
     nocache = {"cache": {"enabled": False}}
     apps = {"org.opencord.sadis": {
         "sadis": {"integration": nocache, "entries": entries},

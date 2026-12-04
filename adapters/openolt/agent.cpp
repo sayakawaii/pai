@@ -1322,6 +1322,12 @@ Status Agent::FlowAdd(Ctx*, const oo::Flow* in, Empty*) {
             undo();
             return not_found("GEM port " + std::to_string(gem_id));
         }
+        // MAC forwarding is the switch's; it has picked the GEM port when it
+        // tags the frame with the GEM port's internal tag.
+        if (!c.dst_mac().empty() && !(dir == PAI_FLOW_DIRECTION_DOWNSTREAM && s.subscriber_switch)) {
+            undo();
+            return Status(StatusCode::UNIMPLEMENTED, "MAC matches belong to the switch (SAI)");
+        }
         std::vector<pai_attribute_t> a = {
             attr_u32(PAI_FLOW_ATTR_DIRECTION, dir),
             attr_u16(PAI_FLOW_ATTR_MATCH_OUTER_VID, outer),

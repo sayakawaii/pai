@@ -28,6 +28,9 @@
 #   UPLINK        with CLIENT=voltha ONOS=1: give each OLT a switch (SONiC's
 #                 virtual SAI switch, pai-saivs image) with a DHCP server
 #                 behind its NNI, and relay DHCP through ONOS's dhcpl2relay
+#   N1            with UPLINK: N:1 VLANs (one S-tag and C-tag for every
+#                 subscriber of an OLT); subscriber frames are lifted in the
+#                 switch, which tells GEM ports apart by their internal tag
 #   VOLTHA_OPENONU_IMAGE, OPENONU_MIB_AUDIT_INTERVAL
 #                 openonu adapter image and its MIB audit interval (default
 #                 0s: off, see docs/openolt.md)
@@ -60,6 +63,10 @@ AGENT_IMAGE="$IMAGE"
 if [[ -n "${UPLINK:-}" ]]; then
   [[ "$CLIENT" == voltha && -n "${ONOS:-}" ]] || { echo "UPLINK needs CLIENT=voltha ONOS=1"; exit 1; }
   AGENT_IMAGE="${PAI_SAIVS_IMAGE:-pai-saivs}"
+  [[ -z "${N1:-}" ]] || ((PONS <= 24)) || { echo "N1 takes at most 24 PON ports (switch ports)"; exit 1; }
+fi
+if [[ -n "${N1:-}" && -z "${UPLINK:-}" ]]; then
+  echo "N1 needs UPLINK"; exit 1
   docker image inspect "$AGENT_IMAGE" >/dev/null 2>&1 ||
     { echo "build $AGENT_IMAGE first: docker build -t pai-saivs -f docker/Dockerfile.saivs docker"; exit 1; }
 fi
@@ -112,7 +119,7 @@ vcompose() {
   [[ "$OLTS" == 2 ]] && profile=(--profile multi-olt)
   if [[ -n "${ONOS:-}" ]]; then profile+=(--profile onos); else profile+=(--profile no-controller); fi
   PAI_REPO="$REPO" PONS="$PONS" BUILD_DIR="$BUILD_DIR" GOPON_NETWORK="${NETWORK:-gopon_default}" \
-    PAI_AGENT_IMAGE="$AGENT_IMAGE" UPLINK="${UPLINK:-}" \
+    PAI_AGENT_IMAGE="$AGENT_IMAGE" UPLINK="${UPLINK:-}" N1="${N1:-}" \
     docker compose -f "$REPO/tests/e2e/voltha/docker-compose.yml" "${profile[@]}" "$@"
 }
 
