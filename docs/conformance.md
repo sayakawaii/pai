@@ -14,7 +14,8 @@ when every test in that tier passes.
 | flow | `Flows` | flow creation and read-back, rule validation, classifier conflicts per scope, GEM port dependencies, SAI bridge port binding | `PAI_OBJECT_TYPE_FLOW` |
 | protection | `Protection` | Type-B switchover on signal fail, revertive WTR, operator commands (forced switch, clear, lockout) | `PAI_OBJECT_TYPE_PROTECTION_GROUP`; a fixture for the signal-fail test |
 | twdm | `Twdm` | NG-PON2 channel group rules (channel IDs, ID uniqueness across the group, membership), tuning an ONU between channel terminations and back, tuning at creation, recovery on another channel when one goes down | `PAI_OBJECT_TYPE_CHANNEL_GROUP`; NG-PON2 ports 0 and 1 on one ODN |
-| warm-restart | `WarmRestart` | cold start without saved state, ONUs kept in O5 with the same IDs, reconciliation of T-CONTs, GEM ports, flows, bridge ports and channel groups | `shutdown_warm`, `reconcile_end` |
+| host-path | `HostPath` | trap creation, validation and match uniqueness, frames lifted with their GEM port, ONU and trap, most specific scope winning, rate limiting, downstream injection, internal tag uniqueness per PON port | `PAI_OBJECT_TYPE_TRAP` and `packet_send`; a fixture that sends upstream frames |
+| warm-restart | `WarmRestart` | cold start without saved state, ONUs kept in O5 with the same IDs, reconciliation of T-CONTs, GEM ports, flows, bridge ports, channel groups, traps and internal tags | `shutdown_warm`, `reconcile_end` |
 
 Each tier gets one verdict:
 
@@ -72,6 +73,10 @@ fixture, a shared library implementing `include/pai/test/pai_fixture.h`:
 | `PAI_FIXTURE_ONU_ROGUE_START` / `_STOP` | the ONU transmits outside its grants / stops |
 | `PAI_FIXTURE_ONU_IGNORE_DEACTIVATE` / `_OBEY_DEACTIVATE` | the ONU stops / resumes acting on Deactivate_ONU-ID |
 
+The host-path tests also need subscriber frames sent upstream from an ONU's
+UNI. Fixture version 2 adds an optional `send_upstream(target, gem_id,
+frame)`; a fixture without it (or a version 1 fixture) skips those tests.
+
 Each action names its target by PON port index and object, and for ONU
 actions by ONU-ID and serial number. A lab fixture typically maps the serial
 number to a power relay and the PON index to an optical switch, and the
@@ -87,13 +92,14 @@ need the others. `close` undoes whatever is still in effect.
 The summary is printed at the end of every run:
 
 ```text
-PAI conformance: PAI vpai virtual OLT (driver vpai 0.3.0)
+PAI conformance: PAI vpai virtual OLT (driver vpai 0.4.0)
   core          PASS       11 passed, 0 failed, 0 skipped
   alarms        PASS       6 passed, 0 failed, 0 skipped
   flow          PASS       4 passed, 0 failed, 0 skipped
   protection    PASS       2 passed, 0 failed, 0 skipped
   twdm          PASS       2 passed, 0 failed, 0 skipped
-  warm-restart  PASS       4 passed, 0 failed, 0 skipped
+  host-path     PASS       6 passed, 0 failed, 0 skipped
+  warm-restart  PASS       5 passed, 0 failed, 0 skipped
 ```
 
 With `PAI_CONFORMANCE_REPORT`, the same summary is written as JSON, with the

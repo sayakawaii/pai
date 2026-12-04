@@ -107,6 +107,7 @@ public:
         std::lock_guard lk(mu_);
         if (t == topic::kPloamDs) on_ploam(value);
         else if (t == topic::kOmciDs) on_omci(value);
+        else if (t == topic::kPacketDs) on_packet(value);
         else if (t == topic::kCommands) {
             inbox_.push_back({t, {}, value});
             on_command(value);
@@ -388,8 +389,26 @@ private:
         } else if (kind == "onu_power_on") {
             u->powered = true;
             downstream_seen(*u, Clock::now());
+        } else if (kind == "onu_send_packet" && u->state == 5) {
+            const json params = cmd.value("params", json::object());
+            json pkt = {{"olt", olt_},
+                        {"pon", u->pon},
+                        {"onu", u->onu_id},
+                        {"gem", params.value("gem", 0)},
+                        {"frame", params.value("frame", "")},
+                        {"ts", now_rfc3339()}};
+            inbox_.push_back({topic::kPacketUs, olt_, pkt.dump()});
         }
     }
+
+    // Downstream frames are only counted: the emulated ONUs have no UNIs.
+    void on_packet(const std::string& text) {
+        json pkt = json::parse(text, nullptr, false);
+        auto r = routing_of(pkt);
+        if (!r || (!r->olt.empty() && r->olt != olt_)) return;
+        if (by_id(r->pon, r->onu)) ++ds_packets_;
+    }
+    std::uint64_t ds_packets_ = 0;
 
     std::mutex mu_;
     std::condition_variable cv_;

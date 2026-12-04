@@ -2,6 +2,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <thread>
@@ -58,6 +59,18 @@ public:
             }
             for (int p = 0; p < count; ++p)
                 parts.push_back(RdKafka::TopicPartition::create(t, p, RdKafka::Topic::OFFSET_END));
+        }
+        // Created together with the topics above by simulators that have a
+        // packet path; without it traps never fire.
+        if (const int count = partition_count(topic::kPacketUs); count > 0) {
+            for (int p = 0; p < count; ++p)
+                parts.push_back(RdKafka::TopicPartition::create(topic::kPacketUs, p, RdKafka::Topic::OFFSET_END));
+            // Downstream frames are rare; without cached metadata the first
+            // one waits about a second for a lookup.
+            partition_count(topic::kPacketDs);
+        } else {
+            std::fprintf(stderr, "vpai: no topic %s on %s, packet path disabled\n", topic::kPacketUs.c_str(),
+                         brokers_.c_str());
         }
         const auto rc = consumer_->assign(parts);
         RdKafka::TopicPartition::destroy(parts);

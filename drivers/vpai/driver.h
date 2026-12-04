@@ -142,8 +142,12 @@ struct GemObj {
     pai_gem_direction_t direction = PAI_GEM_DIRECTION_BIDIRECTIONAL;
     bool encrypted = false;
     std::uint64_t sai_bridge_port = 0;
+    std::uint16_t internal_tag = 0;
     std::vector<pai_object_id_t> flows;
     std::uint64_t us_bytes = 0;
+    std::uint64_t us_frames = 0;  // frames on the packet path
+    std::uint64_t ds_frames = 0;
+    std::uint64_t ds_bytes = 0;
 };
 
 // Optical impairments of one physical ONU (VPAI_OLT_ATTR_IMPAIR).
@@ -176,6 +180,27 @@ struct FlowObj {
     bool same_classifier(const FlowObj& o) const {
         return direction == o.direction && outer_vid == o.outer_vid && inner_vid == o.inner_vid &&
                outer_pcp == o.outer_pcp && ethertype == o.ethertype && priority == o.priority;
+    }
+};
+
+struct TrapObj {
+    pai_object_id_t oid = 0;
+    pai_object_id_t scope = 0;  // OLT, PON port, ONU or GEM port
+    pai_trap_protocol_t protocol = PAI_TRAP_PROTOCOL_EAPOL;
+    std::uint16_t outer_vid = PAI_VLAN_ANY;
+    std::uint16_t ethertype = 0;
+    std::uint8_t ip_protocol = 0;
+    std::uint16_t l4_port = 0;
+    pai_trap_action_t action = PAI_TRAP_ACTION_TRAP;
+    std::uint32_t rate_pps = 0;
+    bool admin = true;
+    std::array<std::uint64_t, 3> stats{};
+    double tokens = 0;
+    Clock::time_point refilled{};
+
+    bool same_match(const TrapObj& o) const {
+        return scope == o.scope && protocol == o.protocol && outer_vid == o.outer_vid &&
+               ethertype == o.ethertype && ip_protocol == o.ip_protocol && l4_port == o.l4_port;
     }
 };
 
@@ -341,6 +366,21 @@ private:
     pai_status_t get_flow(const FlowObj& f, pai_attribute_t& a) const;
     pai_status_t set_bridge_port(GemObj& g, std::uint64_t port);
 
+    // Host path (hostpath.cpp).
+public:
+    pai_status_t packet_send(pai_object_id_t gem, const std::uint8_t* data, std::uint32_t len);
+
+private:
+    pai_status_t parse_trap(pai_object_id_t scope, std::uint32_t count, const pai_attribute_t* attrs,
+                            TrapObj& t) const;
+    pai_status_t create_trap(pai_object_id_t scope, std::uint32_t count, const pai_attribute_t* attrs,
+                             pai_object_id_t* oid);
+    pai_status_t set_trap(TrapObj& t, const pai_attribute_t& a);
+    pai_status_t get_trap(const TrapObj& t, pai_attribute_t& a) const;
+    bool trap_scoped(pai_object_id_t scope) const;
+    pai_status_t set_internal_tag(GemObj& g, std::uint16_t tag);
+    void on_packet(const std::string& text, Clock::time_point now);
+
     void worker();
     bool foreign_key(const std::string& key) const;
     void handle(const Message& m, Clock::time_point now);
@@ -406,6 +446,7 @@ private:
     std::unordered_map<pai_object_id_t, GroupObj> groups_;
     std::unordered_map<pai_object_id_t, ChannelGroupObj> cgroups_;
     std::unordered_map<pai_object_id_t, FlowObj> flows_;
+    std::unordered_map<pai_object_id_t, TrapObj> traps_;
     std::map<std::uint64_t, pai_object_id_t> bridge_ports_;  // SAI bridge port -> GEM port
 
     bool warm_boot_ = false;

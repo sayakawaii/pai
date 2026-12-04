@@ -47,6 +47,7 @@ enum class EventKind : std::uint32_t {
     TcontStateChanged = PAI_NOTIFICATION_TCONT_STATE_CHANGE,
     ProtectionSwitched = PAI_NOTIFICATION_PROTECTION_SWITCH,
     OnuTuned = PAI_NOTIFICATION_ONU_TUNED,
+    PacketReceived = PAI_NOTIFICATION_PACKET_RX,
 };
 
 enum class ProtectionCommand : std::uint32_t {
@@ -101,14 +102,20 @@ struct OnuTuned {
     ObjectId from;
     bool success = false;
 };
+// Event::object is the GEM port the frame arrived on (API 0.4).
+struct PacketReceived {
+    std::vector<std::uint8_t> data;
+    ObjectId onu;
+    ObjectId trap;
+};
 
 struct Event {
     EventKind kind;
     ObjectId pon;
     ObjectId object;
     Clock::time_point at;
-    std::variant<OnuDiscovered, OnuStateChanged, OnuActivationFailed, OnuAlarmChanged,
-                 OmciReceived, KeyRotated, PonStateChanged, TcontStateChanged, ProtectionSwitched, OnuTuned>
+    std::variant<OnuDiscovered, OnuStateChanged, OnuActivationFailed, OnuAlarmChanged, OmciReceived,
+                 KeyRotated, PonStateChanged, TcontStateChanged, ProtectionSwitched, OnuTuned, PacketReceived>
         data;
 
     template <class T>
@@ -281,6 +288,22 @@ struct GemPortSpec {
     bool encrypted = false;
     // sai_object_id_t of the SAI bridge port for this GEM port (API 0.2).
     std::optional<std::uint64_t> sai_bridge_port;
+    // Tag the PON MAC adds towards the switch (API 0.4, optional).
+    std::optional<std::uint16_t> internal_tag;
+    AttrList extra;
+};
+
+// Frames from ONUs lifted to the host (API 0.4); see pai_trap_attr_t. The
+// custom match fields apply to TrapProtocol::Custom only.
+struct TrapSpec {
+    TrapProtocol protocol = TrapProtocol::Eapol;
+    std::optional<std::uint16_t> match_outer_vid;
+    std::optional<std::uint16_t> match_ethertype;
+    std::optional<std::uint8_t> match_ip_protocol;
+    std::optional<std::uint16_t> match_l4_port;
+    std::optional<TrapAction> action;        // driver default: Trap
+    std::optional<std::uint32_t> rate_pps;   // driver default: unlimited
+    std::optional<bool> admin_up;            // driver default: true
     AttrList extra;
 };
 
@@ -353,6 +376,15 @@ public:
     Expected<void> set_admin_state(bool up);
 };
 
+class Trap : public ObjectHandle {
+public:
+    Trap() = default;
+    Trap(Context* c, ObjectId id) : ObjectHandle(c, ObjectType::Trap, id) {}
+
+    Expected<void> set_admin_state(bool up);
+    Expected<void> set_rate_pps(std::uint32_t pps);
+};
+
 class GemPort : public ObjectHandle {
 public:
     GemPort() = default;
@@ -361,6 +393,10 @@ public:
     Expected<Flow> create_flow(const FlowSpec& spec);
     Expected<void> set_sai_bridge_port(std::uint64_t sai_oid);
     Expected<std::uint64_t> sai_bridge_port() const;
+
+    // API 0.4
+    Expected<Trap> create_trap(const TrapSpec& spec);
+    Expected<void> send_packet(std::span<const std::uint8_t> frame);
 };
 
 class Tcont : public ObjectHandle {
@@ -406,6 +442,7 @@ public:
     Expected<std::uint16_t> onu_id() const;
 
     Expected<Tcont> create_tcont(const TcontSpec& spec);
+    Expected<Trap> create_trap(const TrapSpec& spec);
     OmciChannel open_omci(std::size_t queue_depth = 256);
 
     // NG-PON2 (API 0.3): moves an ONU of a channel group to another channel
@@ -421,6 +458,7 @@ public:
 
     Expected<Onu> create_onu(const OnuSpec& spec);
     std::vector<Expected<Onu>> create_onus(std::span<const OnuSpec> specs);
+    Expected<Trap> create_trap(const TrapSpec& spec);
 
     Expected<void> set_admin_state(bool up);
     Expected<OperStatus> oper_status() const;
@@ -493,6 +531,8 @@ public:
     Expected<DbaProfile> create_dba_profile(const DbaProfileSpec& spec);
     Expected<ProtectionGroup> create_protection_group(const ProtectionGroupSpec& spec);
     Expected<ChannelGroup> create_channel_group(const AttrList& extra = {});
+    // A trap for every PON port of the OLT (API 0.4).
+    Expected<Trap> create_trap(const TrapSpec& spec);
 
     Subscription subscribe(EventFilter filter = {}, std::size_t capacity = 8192);
 
@@ -511,6 +551,12 @@ public:
     Expected<pai_attr_capability_t> capability(ObjectType type, AttrId attr) const;
 
     Expected<void> omci_send(ObjectId onu, std::span<const std::uint8_t> frame);
+
+    // Host path (API 0.4): traps deliver EventKind::PacketReceived;
+    // packet_send transmits one frame downstream on a GEM port.
+    bool supports_host_path() const;
+    Expected<void> packet_send(ObjectId gem_port, std::span<const std::uint8_t> frame);
+    Expected<ObjectId> create_trap(ObjectId scope, const TrapSpec& spec);
 
     struct Impl;
 

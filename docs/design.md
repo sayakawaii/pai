@@ -476,7 +476,8 @@ bridge-port bindings survive a warm restart like every other object; a
 replayed flow with the same classifier but a different action replaces the
 restored one.
 
-vpai has no data plane, so flows are validated and stored but move no frames.
+vpai has no data plane, so flows are validated and stored but move no frames
+(the host path below is the exception).
 `paictl bringup` gives every ONU a 1:1 VLAN service (C-VID 10 translated to a
 per-ONU line VID upstream and back downstream) and a bridge-port binding, and
 its warm-restart check verifies that all flow IDs survive the restart.
@@ -484,11 +485,39 @@ its warm-restart check verifies that all flow IDs survive the restart.
 The full object correspondence and a worked example are in
 [sai-mapping.md](sai-mapping.md).
 
+## Host path (API 0.4)
+
+Subscriber protocols an OLT terminates or relays itself (EAPOL, DHCP relay
+with option 82 / LDRA, IGMP / MLD proxy, PPPoE intermediate agent, TR-101 /
+TR-156) need their frames lifted to the host and frames injected back. Some
+OLTs lift them in the PON MAC, some in the switch behind it; PAI covers the
+first and leaves the second to SAI host interface traps
+([ADR 0005](adr/0005-host-path.md)):
+
+- A `Trap` matches a protocol (or a custom EtherType / IP protocol / L4 port)
+  and optionally an outer VID, in a scope: the OLT, a PON port, an ONU or a
+  GEM port. The most specific scope wins. Its action is trap, copy or drop,
+  with an optional rate limit in frames per second.
+- Lifted frames arrive as `PacketReceived` on the GEM port they came in on,
+  with the ONU and the trap, exactly as received (before the flow's tag
+  operation). `GemPort::send_packet` sends a frame as it is to appear on the
+  PON.
+- `GemPort.internal_tag` is an optional VID, unique per PON port, that a
+  driver whose PON MAC cannot lift frames itself pushes on frames it hands
+  to the switch, so a switch-side trap can still name the GEM port when
+  several share one VLAN (N:1).
+
+Both are optional (`Context::supports_host_path`). vpai matches traps
+against frames that gopon's simulated ONUs send on `pkt.upstream` and sends
+downstream frames on `pkt.downstream`; frames no trap lifts are counted on
+the GEM port and dropped. A frame sent on a GEM port reaches the simulated
+ONU only while the ONU is in O5.
+
 ## Testing strategy
 
 | Level | What | Where |
 | --- | --- | --- |
 | Unit | serial numbers, metadata tables, run loop, core validation against a mock driver, C99 header compile, vpai G.988 OMCI codec, vpai upstream FEC model and SD / SF detector | `tests/unit` |
-| Conformance | tiered (core, alarms, flow, protection, twdm, warm-restart): activation, provisioning, ID ranges, dependencies, OMCI passthrough, authentication, admin down, LOS, dying gasp, feeder cut, PHY counters, SD / SF, rogue ONU, deactivation failure, Type-B switchover and commands, NG-PON2 channel groups and tuning, flow rules and conflicts, warm restart (including flows); runs against any driver, with physical stimuli from a test fixture ([conformance](conformance.md)) | `tests/conformance` |
+| Conformance | tiered (core, alarms, flow, protection, twdm, host-path, warm-restart): activation, provisioning, ID ranges, dependencies, OMCI passthrough, authentication, admin down, LOS, dying gasp, feeder cut, PHY counters, SD / SF, rogue ONU, deactivation failure, Type-B switchover and commands, NG-PON2 channel groups and tuning, flow rules and conflicts, traps, frame lifting and injection, warm restart (including flows and traps); runs against any driver, with physical stimuli from a test fixture ([conformance](conformance.md)) | `tests/conformance` |
 | Tool | `paictl bringup` over vpai's loopback transport with 64 ONUs and G.988 binary OMCI; Type-B switchover and revert plus a warm restart of 32 provisioned ONUs; two OLTs on one run loop | `tests/CMakeLists.txt` |
 | End-to-end | `paictl bringup` over Kafka against gopon's ont-simulator with 1024 ONUs and G.988 binary OMCI (`OMCI_FORMAT=json` for the envelope), plus LOS, dying gasp, deactivation failure, a Type-B switchover of 64 ONUs and a warm restart under the live PON; `OLTS=2` repeats all of it on two OLTs at once | `tests/e2e/run.sh` |

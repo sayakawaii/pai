@@ -11,7 +11,9 @@
  * OLT, set-only, u8list: a gopon `commands` envelope (JSON) to publish, e.g.
  *   {"kind":"onu_power_off","pon":0,"onu":3}
  * vpai fills in olt/id/ts. This is a test hook for injecting physical-layer
- * events (power loss, fibre cut) into the simulated ONUs.
+ * events (power loss, fibre cut) into the simulated ONUs, and subscriber
+ * frames (the frame hex-encoded, on the ONU's GEM port `gem`):
+ *   {"kind":"onu_send_packet","pon":0,"onu":3,"params":{"gem":1024,"frame":"ffff..."}}
  */
 #define VPAI_OLT_ATTR_INJECT_COMMAND (PAI_OLT_ATTR_CUSTOM_RANGE_START + 1)
 

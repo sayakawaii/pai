@@ -1,4 +1,4 @@
-# PAI object model (API 0.2)
+# PAI object model (API 0.4)
 
 Every object has a type, a 64-bit object ID assigned by the driver, a parent,
 and attributes. Attribute flags follow SAI:
@@ -29,6 +29,7 @@ flowchart TB
   TC --> GEM[GemPort]
   TC -.uses.-> PROF
   GEM --> FLOW[Flow]
+  OLT & PON & ONU & GEM -.scope.-> TRAP[Trap]
 ```
 
 ## Olt (implicit, created by `initialize`)
@@ -119,6 +120,9 @@ Parent: Tcont.
 | direction | u32 | CO | bidirectional or downstream-only (multicast) |
 | encrypted | bool | CS | |
 | sai_bridge_port | u64 | CS | 0.2: SAI bridge port OID for this GEM port, 0 = none; opaque, unique per OLT |
+| internal_tag | u16 | CS | 0.4, optional: VID the PON MAC pushes upstream towards the switch and removes downstream, 0 = none; unique per PON port |
+
+Stats: us_frames, us_bytes, ds_frames, ds_bytes, key_errors (0.3).
 
 ## DbaProfile
 
@@ -190,6 +194,27 @@ Parent: GemPort. An IEEE 802.1Q classifier and outer-tag operation; see
 Classifier (direction, match fields, priority) is unique per ONU for upstream
 and per PON port for downstream (`ITEM_ALREADY_EXISTS`).
 
+## Trap (0.4)
+
+Parent: OLT, PonPort, Onu or GemPort, the scope. Lifts frames arriving from
+ONUs to the host as PACKET_RX; see [ADR 0005](adr/0005-host-path.md) and
+spec S-8.25.
+
+| Attribute | Type | Flags | Notes |
+| --- | --- | --- | --- |
+| scope | oid | RO | the parent |
+| protocol | u32 | MC, CO | EAPOL, DHCPv4, DHCPv6, IGMP, MLD, PPPoE discovery, ARP, ND, CFM, custom |
+| match_outer_vid | u16 | CO | 0..4094, `PAI_VLAN_ANY` (default) or `PAI_VLAN_UNTAGGED` |
+| match_ethertype | u16 | CO | custom only, mandatory there; ≥ 0x0600 |
+| match_ip_protocol | u8 | CO | custom only, 0 = any |
+| match_l4_port | u16 | CO | custom only, UDP / TCP source or destination port, 0 = any; needs IP protocol 6 or 17 |
+| action | u32 | CS | trap (default), copy, drop |
+| rate_pps | u32 | CS | frames per second to the host, 0 = unlimited |
+| admin_state | bool | CS | default true |
+
+Scope, protocol and match attributes are unique (`ITEM_ALREADY_EXISTS`). The
+most specific scope matching a frame wins. Stats: packets, rate_drops, drops.
+
 ## Notifications
 
 | Notification | Object | Payload |
@@ -204,6 +229,7 @@ and per PON port for downstream (`ITEM_ALREADY_EXISTS`).
 | TCONT_STATE_CHANGE | T-CONT | pending / assigned |
 | PROTECTION_SWITCH (0.2) | ProtectionGroup | previously active port, reason (signal fail, WTR expired, command); `pon_port` is the new active port |
 | ONU_TUNED (0.3) | ONU | previous channel termination, success; `pon_port` is the port the ONU is on |
+| PACKET_RX (0.4) | GEM port | the frame, its ONU and the trap that lifted it |
 
 ## Removal rules
 
@@ -212,4 +238,4 @@ PonPort with ONUs or in a protection group (or, while other members remain,
 the first member of a channel group), ProtectionGroup with ONUs,
 ChannelGroup with member ports, ONU
 with T-CONTs, T-CONT with GEM ports, GEM port with flows, DbaProfile used by
-a T-CONT. The driver returns `PAI_STATUS_OBJECT_IN_USE`.
+a T-CONT, and a PonPort, ONU or GEM port that is the scope of a trap. The driver returns `PAI_STATUS_OBJECT_IN_USE`.

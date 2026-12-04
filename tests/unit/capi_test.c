@@ -55,7 +55,7 @@ int main(void) {
     pai_handle_t *h = NULL;
     pai_attr_info_t info;
     pai_attribute_t a[3];
-    pai_object_id_t pon = 0, onu = 0, bad = 0;
+    pai_object_id_t pon = 0, onu = 0, bad = 0, tcont = 0, gem = 0, trap = 0;
     pai_notification_t ev;
     pai_serial_number_t sn;
     uint8_t buf[64];
@@ -160,6 +160,41 @@ int main(void) {
             break;
         }
     }
+
+    /* Host path: an EAPOL-Start from the ONU is lifted, its frame copied into
+     * the caller's buffer; a frame goes back down on the GEM port. */
+    CHECK(pai_supports_host_path(h));
+    memset(a, 0, sizeof a);
+    a[0].id = PAI_TCONT_ATTR_ALLOC_ID;
+    a[0].value.u16 = 1024;
+    REQUIRE(pai_create(h, PAI_OBJECT_TYPE_TCONT, onu, 1, a, &tcont) == PAI_STATUS_SUCCESS);
+    a[0].id = PAI_GEM_PORT_ATTR_GEM_ID;
+    a[0].value.u16 = 1024;
+    REQUIRE(pai_create(h, PAI_OBJECT_TYPE_GEM_PORT, tcont, 1, a, &gem) == PAI_STATUS_SUCCESS);
+    a[0].id = PAI_TRAP_ATTR_PROTOCOL;
+    a[0].value.u32 = PAI_TRAP_PROTOCOL_EAPOL;
+    REQUIRE(pai_create(h, PAI_OBJECT_TYPE_TRAP, pai_olt(h), 1, a, &trap) == PAI_STATUS_SUCCESS);
+    {
+        static const char inject[] =
+            "{\"kind\":\"onu_send_packet\",\"pon\":0,\"onu\":1,\"params\":{\"gem\":1024,"
+            "\"frame\":\"0180c2000003025e00000001888e01010000\"}}";
+        a[0].id = VPAI_OLT_ATTR_INJECT_COMMAND;
+        a[0].value.u8list.count = sizeof inject - 1;
+        a[0].value.u8list.list = (uint8_t *)inject;
+        CHECK(pai_set_custom(h, pai_olt(h), &a[0], PAI_VALUE_U8LIST) == PAI_STATUS_SUCCESS);
+    }
+    if (wait_for(h, PAI_NOTIFICATION_PACKET_RX, gem, &ev, buf, sizeof buf, 5000)) {
+        CHECK(ev.pon_port == pon && ev.data.packet_rx.onu == onu && ev.data.packet_rx.trap == trap);
+        CHECK(ev.data.packet_rx.data == buf && ev.data.packet_rx.length == 18);
+        CHECK(buf[12] == 0x88 && buf[13] == 0x8e);
+    } else {
+        CHECK(!"no PACKET_RX");
+    }
+    CHECK(pai_packet_send(h, gem, buf, 18) == PAI_STATUS_SUCCESS);
+    CHECK(pai_packet_send(h, gem, buf, 4) == PAI_STATUS_INVALID_PARAMETER);
+    CHECK(pai_remove(h, gem) == PAI_STATUS_SUCCESS);
+    CHECK(pai_remove(h, tcont) == PAI_STATUS_SUCCESS);
+    CHECK(pai_remove(h, trap) == PAI_STATUS_SUCCESS);
 
     /* A driver extension attribute needs its kind spelled out. */
     memset(a, 0, sizeof a);

@@ -39,7 +39,8 @@ static_assert(offsetof(pai_drv_api_t, omci_send) == 12 * kPtr);
 static_assert(offsetof(pai_drv_api_t, create_objects_bulk) == 13 * kPtr);
 static_assert(offsetof(pai_drv_api_t, shutdown_warm) == 14 * kPtr);
 static_assert(offsetof(pai_drv_api_t, reconcile_end) == 15 * kPtr);
-static_assert(sizeof(pai_drv_api_t) == 16 * kPtr);
+static_assert(offsetof(pai_drv_api_t, packet_send) == 16 * kPtr);
+static_assert(sizeof(pai_drv_api_t) == 17 * kPtr);
 
 // Enumerator values are part of the ABI and are never renumbered.
 static_assert(PAI_OBJECT_TYPE_FLOW == 8 && PAI_OBJECT_TYPE_PROTECTION_GROUP == 9);
@@ -51,6 +52,10 @@ static_assert(PAI_ONU_STAT_US_BITS == 6 && PAI_ONU_STAT_HEC_ERRORS == 12);
 static_assert(PAI_PON_PORT_STAT_US_BITS == 6 && PAI_PON_PORT_STAT_US_HEC_ERRORS == 11);
 static_assert(PAI_PON_PORT_ATTR_SF_THRESHOLD == 16 && PAI_PON_PORT_ATTR_CHANNEL_ID == 19);
 static_assert(PAI_ONU_ATTR_CHANNEL_TERMINATION == 10 && PAI_ONU_ATTR_ACTIVE_CHANNEL_TERMINATION == 11);
+// 0.4
+static_assert(PAI_OBJECT_TYPE_TRAP == 11 && PAI_NOTIFICATION_PACKET_RX == 10);
+static_assert(PAI_GEM_PORT_ATTR_INTERNAL_TAG == 5 && PAI_TRAP_ATTR_ADMIN_STATE == 8);
+static_assert(PAI_TRAP_PROTOCOL_CUSTOM == 64 && PAI_TRAP_STAT_DROPS == 2);
 static_assert(PAI_ATTR_CUSTOM_RANGE_START == 0x10000000u);
 
 TEST(AbiLayout, PinnedAtCompileTime) { SUCCEED(); }

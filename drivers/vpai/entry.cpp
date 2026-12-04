@@ -96,6 +96,10 @@ pai_status_t shutdown_warm(pai_drv_ctx_t* ctx) {
 
 pai_status_t reconcile_end(pai_drv_ctx_t* ctx, uint32_t* removed) { return drv(ctx).reconcile_end(removed); }
 
+pai_status_t packet_send(pai_drv_ctx_t* ctx, pai_object_id_t gem, const uint8_t* data, uint32_t length) {
+    return drv(ctx).packet_send(gem, data, length);
+}
+
 const pai_drv_api_t kApi = {
     PAI_API_VERSION,
     "vpai",
@@ -113,6 +117,7 @@ const pai_drv_api_t kApi = {
     create_objects_bulk,
     shutdown_warm,
     reconcile_end,
+    packet_send,
 };
 
 }  // namespace

@@ -28,7 +28,7 @@ extern "C" {
 /* ------------------------------------------------------------------------ */
 
 #define PAI_API_VERSION_MAJOR 0
-#define PAI_API_VERSION_MINOR 3
+#define PAI_API_VERSION_MINOR 4
 #define PAI_API_VERSION ((PAI_API_VERSION_MAJOR << 16) | PAI_API_VERSION_MINOR)
 
 /* Minor version that introduced a feature; members of pai_drv_api_t added
@@ -36,6 +36,7 @@ extern "C" {
 #define PAI_API_MINOR_WARM_RESTART 2
 #define PAI_API_MINOR_PM 3 /* PHY counters, SD/SF alarms, GEM port stats */
 #define PAI_API_MINOR_TWDM 3 /* NG-PON2 channel groups and ONU tuning */
+#define PAI_API_MINOR_HOST_PATH 4 /* protocol traps and packet I/O */
 
 /* Symbol every driver library must export. */
 #define PAI_DRV_ENTRY_SYMBOL "pai_drv_get_api"
@@ -90,6 +91,7 @@ typedef enum pai_object_type_t {
     PAI_OBJECT_TYPE_FLOW = 8,        /* classifier + VLAN action (0.2)        */
     PAI_OBJECT_TYPE_PROTECTION_GROUP = 9, /* Type-B pair of PON ports (0.2)   */
     PAI_OBJECT_TYPE_CHANNEL_GROUP = 10,   /* NG-PON2 TWDM channels on one ODN (0.3) */
+    PAI_OBJECT_TYPE_TRAP = 11,            /* frames from ONUs lifted to the host (0.4) */
     PAI_OBJECT_TYPE_MAX
 } pai_object_type_t;
 
@@ -296,6 +298,12 @@ typedef enum pai_gem_port_attr_t {
     /* u64 CS: sai_object_id_t of the SAI bridge port standing for this GEM
      * port, 0 = none. Opaque to the driver; unique per OLT.            (0.2) */
     PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT = 4,
+    /* u16 CS: VID of a tag the PON MAC pushes as the outermost tag on every
+     * upstream frame of this GEM port towards the switch, and expects and
+     * removes downstream; identifies the GEM port to the switch when several
+     * share a line VID. 0 = none, else 1..4094, unique per PON port. Optional
+     * (query_attr_capability).                                       (0.4) */
+    PAI_GEM_PORT_ATTR_INTERNAL_TAG = 5,
     PAI_GEM_PORT_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
 } pai_gem_port_attr_t;
 
@@ -401,6 +409,52 @@ typedef enum pai_flow_attr_t {
     PAI_FLOW_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
 } pai_flow_attr_t;
 
+/*
+ * Trap (0.4): which frames arriving from ONUs are lifted to the host, as
+ * PAI_NOTIFICATION_PACKET_RX. The parent sets the scope: the OLT (every PON
+ * port), a PON port, an ONU or a GEM port; for a frame the trap with the most
+ * specific scope matching it applies (GEM port, ONU, PON port, OLT). Frames
+ * are matched as received on the GEM port, before any flow's tag operation.
+ * The switch side of an OLT (uplink traps) is SAI's; see docs/adr/0005.
+ *
+ * (scope, protocol, outer VID and the custom match) is unique.
+ */
+typedef enum pai_trap_protocol_t {
+    PAI_TRAP_PROTOCOL_EAPOL = 0,           /* EtherType 0x888E                  */
+    PAI_TRAP_PROTOCOL_DHCPV4 = 1,          /* IPv4 UDP port 67 or 68            */
+    PAI_TRAP_PROTOCOL_DHCPV6 = 2,          /* IPv6 UDP port 546 or 547          */
+    PAI_TRAP_PROTOCOL_IGMP = 3,            /* IPv4 protocol 2                   */
+    PAI_TRAP_PROTOCOL_MLD = 4,             /* ICMPv6 types 130, 131, 132, 143   */
+    PAI_TRAP_PROTOCOL_PPPOE_DISCOVERY = 5, /* EtherType 0x8863                  */
+    PAI_TRAP_PROTOCOL_ARP = 6,             /* EtherType 0x0806                  */
+    PAI_TRAP_PROTOCOL_ND = 7,              /* ICMPv6 types 133 to 137           */
+    PAI_TRAP_PROTOCOL_CFM = 8,             /* EtherType 0x8902                  */
+    PAI_TRAP_PROTOCOL_CUSTOM = 64          /* MATCH_ETHERTYPE / _IP_PROTOCOL / _L4_PORT */
+} pai_trap_protocol_t;
+
+typedef enum pai_trap_action_t {
+    PAI_TRAP_ACTION_TRAP = 0, /* to the host only                       */
+    PAI_TRAP_ACTION_COPY = 1, /* to the host and on through the flows   */
+    PAI_TRAP_ACTION_DROP = 2  /* discarded, e.g. a protocol a UNI may not use */
+} pai_trap_action_t;
+
+typedef enum pai_trap_attr_t {
+    PAI_TRAP_ATTR_SCOPE = 0,            /* oid RO (parent)                     */
+    PAI_TRAP_ATTR_PROTOCOL = 1,         /* u32 pai_trap_protocol_t MC CO       */
+    PAI_TRAP_ATTR_MATCH_OUTER_VID = 2,  /* u16 CO, default PAI_VLAN_ANY        */
+    /* CUSTOM only: u16 CO, EtherType after any VLAN tags, mandatory with
+     * CUSTOM; u8 CO, IPv4 protocol / IPv6 next header, 0 = any; u16 CO, UDP
+     * or TCP source or destination port, 0 = any (needs an IP protocol). */
+    PAI_TRAP_ATTR_MATCH_ETHERTYPE = 3,
+    PAI_TRAP_ATTR_MATCH_IP_PROTOCOL = 4,
+    PAI_TRAP_ATTR_MATCH_L4_PORT = 5,
+    PAI_TRAP_ATTR_ACTION = 6,           /* u32 pai_trap_action_t CS, default TRAP */
+    PAI_TRAP_ATTR_RATE_PPS = 7,         /* u32 CS: frames per second to the host,
+                                           0 = unlimited; beyond it they are dropped */
+    PAI_TRAP_ATTR_ADMIN_STATE = 8,      /* bool CS, default true               */
+    PAI_TRAP_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
+} pai_trap_attr_t;
+
 /* ------------------------------------------------------------------------ */
 /* Statistics                                                               */
 /* ------------------------------------------------------------------------ */
@@ -454,6 +508,13 @@ typedef enum pai_gem_port_stat_t {
     PAI_GEM_PORT_STAT_KEY_ERRORS = 4  /* frames with an unknown key index */
 } pai_gem_port_stat_t;
 
+/* 0.4 */
+typedef enum pai_trap_stat_t {
+    PAI_TRAP_STAT_PACKETS = 0,    /* frames lifted to the host              */
+    PAI_TRAP_STAT_RATE_DROPS = 1, /* frames matched but over RATE_PPS        */
+    PAI_TRAP_STAT_DROPS = 2       /* frames discarded by ACTION DROP         */
+} pai_trap_stat_t;
+
 /* ------------------------------------------------------------------------ */
 /* Capabilities                                                             */
 /* ------------------------------------------------------------------------ */
@@ -481,7 +542,8 @@ typedef enum pai_notification_type_t {
     PAI_NOTIFICATION_PON_STATE_CHANGE = 6,
     PAI_NOTIFICATION_TCONT_STATE_CHANGE = 7,
     PAI_NOTIFICATION_PROTECTION_SWITCH = 8,  /* 0.2; pon_port = new active  */
-    PAI_NOTIFICATION_ONU_TUNED = 9           /* 0.3; pon_port = CT now used */
+    PAI_NOTIFICATION_ONU_TUNED = 9,          /* 0.3; pon_port = CT now used */
+    PAI_NOTIFICATION_PACKET_RX = 10          /* 0.4; object = GEM port      */
 } pai_notification_type_t;
 
 typedef struct pai_notification_t {
@@ -527,6 +589,15 @@ typedef struct pai_notification_t {
             pai_object_id_t from; /* channel termination before tuning */
             bool success;         /* false: rolled back to `from`       */
         } onu_tuned;
+        struct {
+            const uint8_t *data;  /* the frame as received on the GEM port, from
+                                     the destination MAC address to the end of
+                                     the payload; valid only for the duration
+                                     of the callback */
+            uint32_t length;
+            pai_object_id_t onu;
+            pai_object_id_t trap; /* the trap that lifted it */
+        } packet_rx;
         /* Fixes the union's size so new notification payloads fit without
          * changing sizeof(pai_notification_t). */
         uint8_t reserved[64];
@@ -624,6 +695,14 @@ typedef struct pai_drv_api_t {
     /* Close the reconcile window; `removed` (may be NULL) receives the number
      * of unconfirmed objects that were deleted. */
     pai_status_t (*reconcile_end)(pai_drv_ctx_t *ctx, uint32_t *removed);
+
+    /* ---- 0.4 (PAI_API_MINOR_HOST_PATH); optional, may be NULL ---- */
+
+    /* Transmit one frame downstream on a GEM port, from the destination MAC
+     * address to the end of the payload, tagged as it should appear on the
+     * PON (no flow's tag operation is applied). */
+    pai_status_t (*packet_send)(pai_drv_ctx_t *ctx, pai_object_id_t gem_port,
+                                const uint8_t *data, uint32_t length);
 } pai_drv_api_t;
 
 typedef const pai_drv_api_t *(*pai_drv_get_api_fn)(void);

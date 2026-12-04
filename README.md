@@ -138,7 +138,7 @@ This installs the driver header, the `pai` module interfaces and core
 library, a CMake package and `pai-drv.pc`. A driver needs only the header:
 
 ```cmake
-find_package(pai 0.3 REQUIRED)
+find_package(pai 0.4 REQUIRED)
 add_library(pai_drv_mychip SHARED mychip.c)
 target_link_libraries(pai_drv_mychip PRIVATE pai::drv_abi)
 install(TARGETS pai_drv_mychip DESTINATION ${PAI_DRIVER_DIR})
@@ -199,7 +199,7 @@ PAI_CONFORMANCE_DRIVER=/path/libpai_drv_mychip.so PAI_CONFORMANCE_CONFIG="k=v,k=
 ```
 
 It reports a verdict per tier (core, alarms, flow, protection, twdm,
-warm-restart). Tests that need a physical stimulus (an ONU losing power, a
+host-path, warm-restart). Tests that need a physical stimulus (an ONU losing power, a
 feeder cut) go through a test fixture library you provide for your lab; see
 [conformance](docs/conformance.md).
 

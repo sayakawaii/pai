@@ -105,6 +105,7 @@ enum class ObjectType : std::uint32_t {
     Flow = PAI_OBJECT_TYPE_FLOW,
     ProtectionGroup = PAI_OBJECT_TYPE_PROTECTION_GROUP,
     ChannelGroup = PAI_OBJECT_TYPE_CHANNEL_GROUP,
+    Trap = PAI_OBJECT_TYPE_TRAP,
 };
 
 enum class Tech : std::uint32_t {
@@ -176,6 +177,25 @@ enum class VlanAction : std::uint32_t {
     Push = PAI_FLOW_VLAN_ACTION_PUSH,
     Pop = PAI_FLOW_VLAN_ACTION_POP,
     Translate = PAI_FLOW_VLAN_ACTION_TRANSLATE,
+};
+
+enum class TrapProtocol : std::uint32_t {
+    Eapol = PAI_TRAP_PROTOCOL_EAPOL,
+    Dhcpv4 = PAI_TRAP_PROTOCOL_DHCPV4,
+    Dhcpv6 = PAI_TRAP_PROTOCOL_DHCPV6,
+    Igmp = PAI_TRAP_PROTOCOL_IGMP,
+    Mld = PAI_TRAP_PROTOCOL_MLD,
+    PppoeDiscovery = PAI_TRAP_PROTOCOL_PPPOE_DISCOVERY,
+    Arp = PAI_TRAP_PROTOCOL_ARP,
+    Nd = PAI_TRAP_PROTOCOL_ND,
+    Cfm = PAI_TRAP_PROTOCOL_CFM,
+    Custom = PAI_TRAP_PROTOCOL_CUSTOM,
+};
+
+enum class TrapAction : std::uint32_t {
+    Trap = PAI_TRAP_ACTION_TRAP,
+    Copy = PAI_TRAP_ACTION_COPY,
+    Drop = PAI_TRAP_ACTION_DROP,
 };
 
 inline constexpr std::uint16_t kVlanAny = PAI_VLAN_ANY;

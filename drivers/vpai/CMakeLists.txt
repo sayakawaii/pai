@@ -13,6 +13,7 @@ add_library(pai_drv_vpai SHARED
   omci_me.cpp
   phy.cpp
   flow.cpp
+  hostpath.cpp
   protection.cpp
   twdm.cpp
   warm.cpp)

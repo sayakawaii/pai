@@ -1,5 +1,5 @@
 /*
- * PAI northbound C API (API 0.3).
+ * PAI northbound C API (API 0.4).
  *
  * A C binding of the PAI core for applications that are not written in
  * C++26: Go through cgo, Python through ctypes or cffi, or plain C. It uses
@@ -115,6 +115,12 @@ PAI_C_API pai_status_t pai_capability(pai_handle_t *handle, pai_object_type_t ty
 /* One OMCI message in the format PAI_OLT_ATTR_OMCI_FORMAT names. */
 PAI_C_API pai_status_t pai_omci_send(pai_handle_t *handle, pai_object_id_t onu, const uint8_t *data,
                                      uint32_t length);
+/* Host path (API 0.4): PAI_OBJECT_TYPE_TRAP objects lift frames from ONUs as
+ * PAI_NOTIFICATION_PACKET_RX; pai_packet_send transmits one frame downstream
+ * on a GEM port, tagged as it should appear on the PON. */
+PAI_C_API bool pai_supports_host_path(pai_handle_t *handle);
+PAI_C_API pai_status_t pai_packet_send(pai_handle_t *handle, pai_object_id_t gem_port, const uint8_t *data,
+                                       uint32_t length);
 
 /* --- Metadata ----------------------------------------------------------- */
 
@@ -135,8 +141,9 @@ PAI_C_API pai_status_t pai_stat_find(pai_object_type_t type, const char *name, p
 PAI_C_API void pai_set_event_mask(pai_handle_t *handle, uint32_t mask);
 /* Takes the oldest queued notification. Waits up to timeout_ms (negative:
  * forever, 0: just poll) and returns PAI_STATUS_TIMEOUT when none came.
- * The OMCI_RX payload is copied into buf (*buf_len bytes available) and
- * event->data.omci_rx.data points there; if it does not fit, *buf_len is set
+ * The OMCI_RX and PACKET_RX payloads are copied into buf (*buf_len bytes
+ * available) and event->data.omci_rx.data / packet_rx.data points there; if
+ * it does not fit, *buf_len is set
  * to the size needed, the event stays queued and the call returns
  * PAI_STATUS_BUFFER_OVERFLOW. buf may be NULL when *buf_len is 0. */
 PAI_C_API pai_status_t pai_next_event(pai_handle_t *handle, int32_t timeout_ms, pai_notification_t *event,

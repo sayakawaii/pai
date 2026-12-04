@@ -70,13 +70,19 @@ bool Driver::save_state(std::string& error) const {
     for (const auto& [_, g] : gems_)
         gems.push_back({{"oid", g.oid}, {"tcont", g.tcont}, {"gem_id", g.gem_id}, {"direction", g.direction},
                         {"encrypted", g.encrypted}, {"sai_bridge_port", g.sai_bridge_port},
-                        {"us_bytes", g.us_bytes}});
+                        {"internal_tag", g.internal_tag}, {"us_bytes", g.us_bytes}, {"us_frames", g.us_frames},
+                        {"ds_frames", g.ds_frames}, {"ds_bytes", g.ds_bytes}});
     auto& flows = st["flows"] = json::array();
     for (const auto& [_, f] : flows_)
         flows.push_back({{"oid", f.oid}, {"gem", f.gem}, {"direction", f.direction}, {"outer_vid", f.outer_vid},
                          {"inner_vid", f.inner_vid}, {"outer_pcp", f.outer_pcp}, {"ethertype", f.ethertype},
                          {"action", f.action}, {"action_vid", f.action_vid}, {"action_pcp", f.action_pcp},
                          {"priority", f.priority}, {"admin", f.admin}});
+    auto& traps = st["traps"] = json::array();
+    for (const auto& [_, t] : traps_)
+        traps.push_back({{"oid", t.oid}, {"scope", t.scope}, {"protocol", t.protocol}, {"outer_vid", t.outer_vid},
+                         {"ethertype", t.ethertype}, {"ip_protocol", t.ip_protocol}, {"l4_port", t.l4_port},
+                         {"action", t.action}, {"rate_pps", t.rate_pps}, {"admin", t.admin}, {"stats", t.stats}});
     auto& profiles = st["profiles"] = json::array();
     for (const auto& [_, p] : profiles_)
         profiles.push_back({{"oid", p.oid}, {"fixed", p.fixed}, {"assured", p.assured}, {"max", p.max},
@@ -208,7 +214,11 @@ bool Driver::load_state(std::string& error) {
             g.direction = as<pai_gem_direction_t>(j, "direction");
             g.encrypted = j.at("encrypted").get<bool>();
             g.sai_bridge_port = as<std::uint64_t>(j, "sai_bridge_port");
+            g.internal_tag = j.value("internal_tag", std::uint16_t{0});
             g.us_bytes = j.value("us_bytes", std::uint64_t{0});
+            g.us_frames = j.value("us_frames", std::uint64_t{0});
+            g.ds_frames = j.value("ds_frames", std::uint64_t{0});
+            g.ds_bytes = j.value("ds_bytes", std::uint64_t{0});
             auto& t = tconts_.at(g.tcont);
             t.gems.push_back(g.oid);
             pons_.at(onus_.at(t.onu).pon).gem_ids[g.gem_id] = g.oid;
@@ -231,6 +241,23 @@ bool Driver::load_state(std::string& error) {
             f.admin = j.at("admin").get<bool>();
             gems_.at(f.gem).flows.push_back(f.oid);
             flows_[f.oid] = f;
+        }
+        for (const auto& j : st.value("traps", json::array())) {
+            TrapObj t;
+            t.oid = as<pai_object_id_t>(j, "oid");
+            t.scope = as<pai_object_id_t>(j, "scope");
+            t.protocol = as<pai_trap_protocol_t>(j, "protocol");
+            t.outer_vid = as<std::uint16_t>(j, "outer_vid");
+            t.ethertype = as<std::uint16_t>(j, "ethertype");
+            t.ip_protocol = as<std::uint8_t>(j, "ip_protocol");
+            t.l4_port = as<std::uint16_t>(j, "l4_port");
+            t.action = as<pai_trap_action_t>(j, "action");
+            t.rate_pps = as<std::uint32_t>(j, "rate_pps");
+            t.admin = j.at("admin").get<bool>();
+            t.stats = j.at("stats").get<decltype(t.stats)>();
+            t.tokens = t.rate_pps;
+            t.refilled = now;
+            traps_[t.oid] = t;
         }
         for (const auto& j : st.at("profiles")) {
             ProfileObj p;
@@ -276,6 +303,7 @@ bool Driver::load_state(std::string& error) {
         tconts_.clear();
         gems_.clear();
         flows_.clear();
+        traps_.clear();
         bridge_ports_.clear();
         profiles_.clear();
         trxs_.clear();
@@ -291,6 +319,7 @@ bool Driver::load_state(std::string& error) {
     for (const auto& [oid, _] : tconts_) unconfirmed_.insert(oid);
     for (const auto& [oid, _] : gems_) unconfirmed_.insert(oid);
     for (const auto& [oid, _] : flows_) unconfirmed_.insert(oid);
+    for (const auto& [oid, _] : traps_) unconfirmed_.insert(oid);
     for (const auto& [oid, _] : profiles_) unconfirmed_.insert(oid);
     for (const auto& [oid, _] : trxs_) unconfirmed_.insert(oid);
     for (const auto& [oid, _] : groups_) unconfirmed_.insert(oid);
@@ -409,6 +438,8 @@ pai_status_t Driver::reconcile_create(pai_object_type_t type, pai_object_id_t pa
         if (const auto* bp = find(count, attrs, PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT))
             if (auto rc = set_bridge_port(gem, bp->value.u64); rc != PAI_STATUS_SUCCESS) return rc;
         if (const auto* e = find(count, attrs, PAI_GEM_PORT_ATTR_ENCRYPTED)) gem.encrypted = e->value.booldata;
+        if (const auto* tag = find(count, attrs, PAI_GEM_PORT_ATTR_INTERNAL_TAG))
+            if (auto rc = set_internal_tag(gem, tag->value.u16); rc != PAI_STATUS_SUCCESS) return rc;
         unconfirmed_.erase(gem.oid);
         *oid = gem.oid;
         return PAI_STATUS_SUCCESS;
@@ -433,6 +464,21 @@ pai_status_t Driver::reconcile_create(pai_object_type_t type, pai_object_id_t pa
         }
         // The classifier moved to this GEM port from another one.
         if (const auto* c = flow_conflict(git->second, want)) stale(c->oid);
+        break;
+    }
+    case PAI_OBJECT_TYPE_TRAP: {
+        TrapObj want;
+        if (auto rc = parse_trap(parent, count, attrs, want); rc != PAI_STATUS_SUCCESS) return rc;
+        for (auto& [toid, t] : traps_) {
+            if (!unconfirmed_.count(toid) || !t.same_match(want)) continue;
+            t.action = want.action;
+            t.rate_pps = want.rate_pps;
+            t.tokens = std::min<double>(t.tokens, t.rate_pps);
+            t.admin = want.admin;
+            unconfirmed_.erase(toid);
+            *oid = toid;
+            return PAI_STATUS_SUCCESS;
+        }
         break;
     }
     case PAI_OBJECT_TYPE_DBA_PROFILE: {
@@ -526,6 +572,8 @@ std::uint32_t Driver::remove_tree(pai_object_id_t oid) {
     } else if (auto it = gems_.find(oid); it != gems_.end()) {
         children = it->second.flows;
     }
+    for (const auto& [toid, t] : traps_)
+        if (t.scope == oid) children.push_back(toid);
     for (auto c : children) n += remove_tree(c);
     if (remove_locked(oid) == PAI_STATUS_SUCCESS) ++n;
     return n;
@@ -548,6 +596,7 @@ std::uint32_t Driver::end_reconcile_locked() {
     sweep(tconts_);
     sweep(gems_);
     sweep(flows_);
+    sweep(traps_);
     sweep(trxs_);
     sweep(profiles_);  // a profile still referenced by a confirmed T-CONT stays
     unconfirmed_.clear();

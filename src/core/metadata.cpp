@@ -77,6 +77,7 @@ constexpr AttrMeta kAttrs[] = {
     {ObjectType::GemPort, PAI_GEM_PORT_ATTR_DIRECTION, "direction", U32, CO},
     {ObjectType::GemPort, PAI_GEM_PORT_ATTR_ENCRYPTED, "encrypted", Bool, CS},
     {ObjectType::GemPort, PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT, "sai_bridge_port", U64, CS},
+    {ObjectType::GemPort, PAI_GEM_PORT_ATTR_INTERNAL_TAG, "internal_tag", U16, CS},
 
     {ObjectType::DbaProfile, PAI_DBA_PROFILE_ATTR_FIXED_BPS, "fixed_bps", U64, CS},
     {ObjectType::DbaProfile, PAI_DBA_PROFILE_ATTR_ASSURED_BPS, "assured_bps", U64, CS},
@@ -112,6 +113,16 @@ constexpr AttrMeta kAttrs[] = {
 
     {ObjectType::ChannelGroup, PAI_CHANNEL_GROUP_ATTR_PORT_COUNT, "port_count", U32, RO},
     {ObjectType::ChannelGroup, PAI_CHANNEL_GROUP_ATTR_ONU_COUNT, "onu_count", U32, RO},
+
+    {ObjectType::Trap, PAI_TRAP_ATTR_SCOPE, "scope", Oid, RO},
+    {ObjectType::Trap, PAI_TRAP_ATTR_PROTOCOL, "protocol", U32, MC | CO},
+    {ObjectType::Trap, PAI_TRAP_ATTR_MATCH_OUTER_VID, "match_outer_vid", U16, CO},
+    {ObjectType::Trap, PAI_TRAP_ATTR_MATCH_ETHERTYPE, "match_ethertype", U16, CO},
+    {ObjectType::Trap, PAI_TRAP_ATTR_MATCH_IP_PROTOCOL, "match_ip_protocol", U8, CO},
+    {ObjectType::Trap, PAI_TRAP_ATTR_MATCH_L4_PORT, "match_l4_port", U16, CO},
+    {ObjectType::Trap, PAI_TRAP_ATTR_ACTION, "action", U32, CS},
+    {ObjectType::Trap, PAI_TRAP_ATTR_RATE_PPS, "rate_pps", U32, CS},
+    {ObjectType::Trap, PAI_TRAP_ATTR_ADMIN_STATE, "admin_state", Bool, CS},
 };
 
 constexpr StatMeta kStats[] = {
@@ -147,6 +158,9 @@ constexpr StatMeta kStats[] = {
     {ObjectType::GemPort, PAI_GEM_PORT_STAT_DS_FRAMES, "ds_frames"},
     {ObjectType::GemPort, PAI_GEM_PORT_STAT_DS_BYTES, "ds_bytes"},
     {ObjectType::GemPort, PAI_GEM_PORT_STAT_KEY_ERRORS, "key_errors"},
+    {ObjectType::Trap, PAI_TRAP_STAT_PACKETS, "packets"},
+    {ObjectType::Trap, PAI_TRAP_STAT_RATE_DROPS, "rate_drops"},
+    {ObjectType::Trap, PAI_TRAP_STAT_DROPS, "drops"},
 };
 
 template <class Row>
@@ -191,6 +205,7 @@ std::string_view to_string(ObjectType type) noexcept {
     case ObjectType::Flow: return "flow";
     case ObjectType::ProtectionGroup: return "protection_group";
     case ObjectType::ChannelGroup: return "channel_group";
+    case ObjectType::Trap: return "trap";
     }
     return "unknown";
 }

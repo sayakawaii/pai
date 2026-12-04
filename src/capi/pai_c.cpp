@@ -90,6 +90,11 @@ pai_notification_t to_c(const Event& e, std::vector<std::uint8_t>& payload) {
             } else if constexpr (std::is_same_v<T, OnuTuned>) {
                 d.onu_tuned.from = v.from.raw;
                 d.onu_tuned.success = v.success;
+            } else if constexpr (std::is_same_v<T, PacketReceived>) {
+                payload = v.data;
+                d.packet_rx.length = static_cast<std::uint32_t>(payload.size());
+                d.packet_rx.onu = v.onu.raw;
+                d.packet_rx.trap = v.trap.raw;
             }
         },
         e.data);
@@ -345,6 +350,14 @@ PAI_C_API pai_status_t pai_omci_send(pai_handle_t* h, pai_object_id_t onu, const
     return status_of(h->ctx->omci_send(ObjectId{onu}, std::span<const std::uint8_t>(data, length)));
 }
 
+PAI_C_API bool pai_supports_host_path(pai_handle_t* h) { return h && h->ctx->supports_host_path(); }
+
+PAI_C_API pai_status_t pai_packet_send(pai_handle_t* h, pai_object_id_t gem_port, const uint8_t* data,
+                                       uint32_t length) {
+    if (!h || !data || !length) return fail_with(PAI_STATUS_INVALID_PARAMETER, "null argument");
+    return status_of(h->ctx->packet_send(ObjectId{gem_port}, std::span<const std::uint8_t>(data, length)));
+}
+
 PAI_C_API const char* pai_object_type_name(pai_object_type_t type) {
     const auto name = to_string(static_cast<ObjectType>(type));
     return name == "unknown" ? "" : name.data();
@@ -411,6 +424,9 @@ PAI_C_API pai_status_t pai_next_event(pai_handle_t* h, int32_t timeout_ms, pai_n
     if (q.n.type == PAI_NOTIFICATION_OMCI_RX) {
         if (need) std::memcpy(buf, q.payload.data(), need);
         event->data.omci_rx.data = need ? buf : nullptr;
+    } else if (q.n.type == PAI_NOTIFICATION_PACKET_RX) {
+        if (need) std::memcpy(buf, q.payload.data(), need);
+        event->data.packet_rx.data = need ? buf : nullptr;
     }
     *buf_len = need;
     h->queue.pop_front();

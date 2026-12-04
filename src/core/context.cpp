@@ -106,6 +106,12 @@ Event to_event(const pai_notification_t& n) {
     case PAI_NOTIFICATION_ONU_TUNED:
         e.data = OnuTuned{ObjectId{n.data.onu_tuned.from}, n.data.onu_tuned.success};
         break;
+    case PAI_NOTIFICATION_PACKET_RX: {
+        const auto& p = n.data.packet_rx;
+        e.data = PacketReceived{std::vector<std::uint8_t>(p.data, p.data + p.length), ObjectId{p.onu},
+                                ObjectId{p.trap}};
+        break;
+    }
     }
     return e;
 }
@@ -176,7 +182,7 @@ pai_status_t cap(pai_drv_ctx_t*, pai_object_type_t, pai_attr_id_t, pai_attr_capa
 pai_status_t omci(pai_drv_ctx_t*, pai_object_id_t, const uint8_t*, uint32_t) { return PAI_STATUS_UNINITIALIZED; }
 
 const pai_drv_api_t kApi = {PAI_API_VERSION, "closed", nullptr, nullptr, create, remove, set, get, stats,
-                            type, support, cap, omci, nullptr, nullptr, nullptr};
+                            type, support, cap, omci, nullptr, nullptr, nullptr, nullptr};
 }  // namespace closed
 
 }  // namespace
@@ -461,6 +467,37 @@ Expected<void> Context::omci_send(ObjectId onu, std::span<const std::uint8_t> fr
     return check(impl_->api->omci_send(impl_->drv, onu.raw, frame.data(),
                                        static_cast<std::uint32_t>(frame.size())),
                  "omci_send");
+}
+
+bool Context::supports_host_path() const {
+    return impl_->has(PAI_API_MINOR_HOST_PATH) && impl_->api->packet_send && supports(ObjectType::Trap);
+}
+
+Expected<void> Context::packet_send(ObjectId gem_port, std::span<const std::uint8_t> frame) {
+    if (!impl_->has(PAI_API_MINOR_HOST_PATH) || !impl_->api->packet_send)
+        return fail(Status::NotSupported, "driver has no packet_send");
+    return check(impl_->api->packet_send(impl_->drv, gem_port.raw, frame.data(),
+                                         static_cast<std::uint32_t>(frame.size())),
+                 "packet_send");
+}
+
+Expected<ObjectId> Context::create_trap(ObjectId scope, const TrapSpec& s) {
+    AttrList a{{PAI_TRAP_ATTR_PROTOCOL, static_cast<std::uint32_t>(s.protocol)}};
+    if (s.match_outer_vid) a.emplace_back(PAI_TRAP_ATTR_MATCH_OUTER_VID, *s.match_outer_vid);
+    if (s.match_ethertype) a.emplace_back(PAI_TRAP_ATTR_MATCH_ETHERTYPE, *s.match_ethertype);
+    if (s.match_ip_protocol) a.emplace_back(PAI_TRAP_ATTR_MATCH_IP_PROTOCOL, *s.match_ip_protocol);
+    if (s.match_l4_port) a.emplace_back(PAI_TRAP_ATTR_MATCH_L4_PORT, *s.match_l4_port);
+    if (s.action) a.emplace_back(PAI_TRAP_ATTR_ACTION, static_cast<std::uint32_t>(*s.action));
+    if (s.rate_pps) a.emplace_back(PAI_TRAP_ATTR_RATE_PPS, *s.rate_pps);
+    if (s.admin_up) a.emplace_back(PAI_TRAP_ATTR_ADMIN_STATE, *s.admin_up);
+    a.insert(a.end(), s.extra.begin(), s.extra.end());
+    return create(ObjectType::Trap, scope, a);
+}
+
+Expected<Trap> Context::create_trap(const TrapSpec& s) {
+    auto id = create_trap(impl_->olt, s);
+    if (!id) return std::unexpected(id.error());
+    return Trap(this, *id);
 }
 
 Expected<ProtectionGroup> Context::create_protection_group(const ProtectionGroupSpec& s) {

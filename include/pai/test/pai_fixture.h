@@ -20,7 +20,8 @@
 extern "C" {
 #endif
 
-#define PAI_FIXTURE_VERSION 1
+/* 2 appends send_upstream; the runner accepts fixtures of version 1 too. */
+#define PAI_FIXTURE_VERSION 2
 
 typedef enum pai_fixture_action_t {
     /* The ONU loses downstream signal for less than a second and then
@@ -89,6 +90,13 @@ typedef struct pai_fixture_api_t {
     /* Returns once the stimulus is applied; the effects follow
      * asynchronously. */
     pai_status_t (*apply)(pai_fixture_ctx_t *ctx, pai_fixture_action_t action, const pai_fixture_target_t *target);
+
+    /* ---- version 2; may be NULL ---- */
+
+    /* The ONU sends one Ethernet frame upstream on its GEM port gem_id, as a
+     * subscriber device behind a UNI would (host path tests, spec S-8.25). */
+    pai_status_t (*send_upstream)(pai_fixture_ctx_t *ctx, const pai_fixture_target_t *target, uint16_t gem_id,
+                                  const uint8_t *frame, uint32_t length);
 } pai_fixture_api_t;
 
 const pai_fixture_api_t *pai_fixture_get_api(void);

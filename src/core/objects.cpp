@@ -32,6 +32,7 @@ std::string_view to_string(EventKind k) noexcept {
     case EventKind::TcontStateChanged: return "tcont-state";
     case EventKind::ProtectionSwitched: return "protection-switch";
     case EventKind::OnuTuned: return "onu-tuned";
+    case EventKind::PacketReceived: return "packet-rx";
     }
     return "unknown";
 }
@@ -58,6 +59,8 @@ std::string describe(const Event& e) {
     }
     if (auto* t = e.as<OnuTuned>())
         return std::format("{} from=0x{:x} {}", head, t->from.raw, t->success ? "tuned" : "rolled-back");
+    if (auto* p = e.as<PacketReceived>())
+        return std::format("{} {} bytes onu=0x{:x} trap=0x{:x}", head, p->data.size(), p->onu.raw, p->trap.raw);
     return head;
 }
 
@@ -115,6 +118,12 @@ Expected<OperStatus> PonPort::oper_status() const {
 }
 
 Expected<std::uint32_t> PonPort::index() const { return get_as<std::uint32_t>(PAI_PON_PORT_ATTR_INDEX); }
+
+Expected<Trap> PonPort::create_trap(const TrapSpec& spec) {
+    auto id = ctx_->create_trap(id_, spec);
+    if (!id) return std::unexpected(id.error());
+    return Trap(ctx_, *id);
+}
 
 Subscription PonPort::subscribe(EventFilter filter) {
     filter.pon = id_;
@@ -218,6 +227,12 @@ Expected<Tcont> Onu::create_tcont(const TcontSpec& s) {
     return Tcont(ctx_, *id);
 }
 
+Expected<Trap> Onu::create_trap(const TrapSpec& spec) {
+    auto id = ctx_->create_trap(id_, spec);
+    if (!id) return std::unexpected(id.error());
+    return Trap(ctx_, *id);
+}
+
 OmciChannel Onu::open_omci(std::size_t queue_depth) {
     auto sub = ctx_->subscribe(
         EventFilter{.kinds = EventFilter::bit(EventKind::OmciReceived), .object = id_}, queue_depth);
@@ -231,6 +246,7 @@ Expected<GemPort> Tcont::create_gem_port(const GemPortSpec& s) {
                {PAI_GEM_PORT_ATTR_DIRECTION, static_cast<std::uint32_t>(s.direction)},
                {PAI_GEM_PORT_ATTR_ENCRYPTED, s.encrypted}};
     if (s.sai_bridge_port) a.emplace_back(PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT, *s.sai_bridge_port);
+    if (s.internal_tag) a.emplace_back(PAI_GEM_PORT_ATTR_INTERNAL_TAG, *s.internal_tag);
     a.insert(a.end(), s.extra.begin(), s.extra.end());
     auto id = ctx_->create(ObjectType::GemPort, id_, a);
     if (!id) return std::unexpected(id.error());
@@ -271,7 +287,19 @@ Expected<std::uint64_t> GemPort::sai_bridge_port() const {
     return get_as<std::uint64_t>(PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT);
 }
 
+Expected<Trap> GemPort::create_trap(const TrapSpec& spec) {
+    auto id = ctx_->create_trap(id_, spec);
+    if (!id) return std::unexpected(id.error());
+    return Trap(ctx_, *id);
+}
+
+Expected<void> GemPort::send_packet(std::span<const std::uint8_t> frame) { return ctx_->packet_send(id_, frame); }
+
 Expected<void> Flow::set_admin_state(bool up) { return set(PAI_FLOW_ATTR_ADMIN_STATE, up); }
+
+Expected<void> Trap::set_admin_state(bool up) { return set(PAI_TRAP_ATTR_ADMIN_STATE, up); }
+
+Expected<void> Trap::set_rate_pps(std::uint32_t pps) { return set(PAI_TRAP_ATTR_RATE_PPS, pps); }
 
 // --- OmciChannel ----------------------------------------------------------
 

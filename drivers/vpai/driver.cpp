@@ -158,6 +158,9 @@ void Driver::flush() {
         if (p.n.type == PAI_NOTIFICATION_OMCI_RX) {
             p.n.data.omci_rx.data = reinterpret_cast<const std::uint8_t*>(p.payload.data());
             p.n.data.omci_rx.length = static_cast<std::uint32_t>(p.payload.size());
+        } else if (p.n.type == PAI_NOTIFICATION_PACKET_RX) {
+            p.n.data.packet_rx.data = reinterpret_cast<const std::uint8_t*>(p.payload.data());
+            p.n.data.packet_rx.length = static_cast<std::uint32_t>(p.payload.size());
         }
         notify_fn_(notify_user_, &p.n);
     }
@@ -227,6 +230,7 @@ pai_object_type_t Driver::type_of(pai_object_id_t oid) const {
     case PAI_OBJECT_TYPE_PROTECTION_GROUP: exists = groups_.count(oid) != 0; break;
     case PAI_OBJECT_TYPE_CHANNEL_GROUP: exists = cgroups_.count(oid) != 0; break;
     case PAI_OBJECT_TYPE_FLOW: exists = flows_.count(oid) != 0; break;
+    case PAI_OBJECT_TYPE_TRAP: exists = traps_.count(oid) != 0; break;
     default: break;
     }
     return exists ? static_cast<pai_object_type_t>(oid >> 48) : PAI_OBJECT_TYPE_NULL;
@@ -281,6 +285,9 @@ pai_status_t Driver::create_locked(pai_object_type_t type, pai_object_id_t paren
     }
     case PAI_OBJECT_TYPE_DBA_PROFILE:
         rc = parent == olt_oid_ ? create_profile(count, attrs, oid) : PAI_STATUS_INVALID_OBJECT_ID;
+        break;
+    case PAI_OBJECT_TYPE_TRAP:
+        rc = create_trap(parent, count, attrs, oid);
         break;
     case PAI_OBJECT_TYPE_TRANSCEIVER: {
         const auto* p = find(count, attrs, PAI_TRANSCEIVER_ATTR_PON_PORT);
@@ -410,6 +417,13 @@ pai_status_t Driver::create_gem(TcontObj& t, std::uint32_t count, const pai_attr
     if (const auto* e = find(count, attrs, PAI_GEM_PORT_ATTR_ENCRYPTED)) g.encrypted = e->value.booldata;
     const auto* bp = find(count, attrs, PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT);
     if (bp && bp->value.u64 && bridge_ports_.count(bp->value.u64)) return PAI_STATUS_ITEM_ALREADY_EXISTS;
+    const auto* tag = find(count, attrs, PAI_GEM_PORT_ATTR_INTERNAL_TAG);
+    if (tag && tag->value.u16) {
+        if (tag->value.u16 > 4094) return PAI_STATUS_INVALID_ATTR_VALUE;
+        for (const auto& [_, other] : pon.gem_ids)
+            if (gems_.at(other).internal_tag == tag->value.u16) return PAI_STATUS_ITEM_ALREADY_EXISTS;
+        g.internal_tag = tag->value.u16;
+    }
     auto& stored = gems_[g.oid] = g;
     if (bp) set_bridge_port(stored, bp->value.u64);
     t.gems.push_back(g.oid);
@@ -457,7 +471,7 @@ pai_status_t Driver::remove_locked(pai_object_id_t oid) {
         // The channel group's ODN is addressed by the first member's index.
         const bool wire = p.channel_group && cgroups_.at(p.channel_group).cts.size() > 1 &&
                           cgroups_.at(p.channel_group).cts.front() == oid;
-        if (!p.by_id.empty() || p.group || wire) {
+        if (!p.by_id.empty() || p.group || wire || trap_scoped(oid)) {
             rc = PAI_STATUS_OBJECT_IN_USE;
         } else {
             leave_channel_group(it->second);
@@ -468,7 +482,7 @@ pai_status_t Driver::remove_locked(pai_object_id_t oid) {
         }
     } else if (auto it = onus_.find(oid); it != onus_.end()) {
         auto& onu = it->second;
-        if (!onu.tconts.empty()) {
+        if (!onu.tconts.empty() || trap_scoped(oid)) {
             rc = PAI_STATUS_OBJECT_IN_USE;
         } else {
             auto& pon = pons_.at(onu.pon);
@@ -495,7 +509,7 @@ pai_status_t Driver::remove_locked(pai_object_id_t oid) {
             rc = PAI_STATUS_SUCCESS;
         }
     } else if (auto it = gems_.find(oid); it != gems_.end()) {
-        if (!it->second.flows.empty()) {
+        if (!it->second.flows.empty() || trap_scoped(oid)) {
             rc = PAI_STATUS_OBJECT_IN_USE;
         } else {
             auto& t = tconts_.at(it->second.tcont);
@@ -507,6 +521,8 @@ pai_status_t Driver::remove_locked(pai_object_id_t oid) {
         }
     } else if (flows_.count(oid)) {
         rc = remove_flow(oid);
+    } else if (traps_.erase(oid)) {
+        rc = PAI_STATUS_SUCCESS;
     } else if (auto it = profiles_.find(oid); it != profiles_.end()) {
         rc = it->second.users ? PAI_STATUS_OBJECT_IN_USE : (profiles_.erase(it), PAI_STATUS_SUCCESS);
     } else if (trxs_.erase(oid)) {
@@ -565,6 +581,8 @@ pai_status_t Driver::set(pai_object_id_t oid, const pai_attribute_t* attr) {
                 rc = PAI_STATUS_SUCCESS;
             } else if (attr->id == PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT) {
                 rc = set_bridge_port(g->second, attr->value.u64);
+            } else if (attr->id == PAI_GEM_PORT_ATTR_INTERNAL_TAG) {
+                rc = set_internal_tag(g->second, attr->value.u16);
             } else {
                 rc = PAI_STATUS_ATTR_NOT_SETTABLE;
             }
@@ -590,6 +608,8 @@ pai_status_t Driver::set(pai_object_id_t oid, const pai_attribute_t* attr) {
             rc = attr->id < PAI_ATTR_CUSTOM_RANGE_START ? PAI_STATUS_ATTR_NOT_SETTABLE : PAI_STATUS_INVALID_ATTRIBUTE;
         } else if (auto f = flows_.find(oid); f != flows_.end()) {
             rc = set_flow(f->second, *attr);
+        } else if (auto tr = traps_.find(oid); tr != traps_.end()) {
+            rc = set_trap(tr->second, *attr);
         }
     }
     flush();
@@ -706,7 +726,7 @@ pai_status_t Driver::get_one(pai_object_id_t oid, pai_attribute_t& a) {
         case PAI_OLT_ATTR_OMCI_FORMAT:
             v.u32 = cfg_.omci_binary ? PAI_OMCI_FORMAT_G988_BINARY : PAI_OMCI_FORMAT_JSON;
             return PAI_STATUS_SUCCESS;
-        case PAI_OLT_ATTR_DRIVER_VERSION: put_chars(a, "0.3.0"); return PAI_STATUS_SUCCESS;
+        case PAI_OLT_ATTR_DRIVER_VERSION: put_chars(a, "0.4.0"); return PAI_STATUS_SUCCESS;
         case PAI_OLT_ATTR_WARM_BOOT: v.booldata = warm_boot_; return PAI_STATUS_SUCCESS;
         case PAI_OLT_ATTR_RECONCILING: v.booldata = reconciling_; return PAI_STATUS_SUCCESS;
         case VPAI_OLT_ATTR_TRANSPORT: put_chars(a, tr_->describe()); return PAI_STATUS_SUCCESS;
@@ -782,6 +802,7 @@ pai_status_t Driver::get_one(pai_object_id_t oid, pai_attribute_t& a) {
         case PAI_GEM_PORT_ATTR_DIRECTION: v.u32 = g.direction; break;
         case PAI_GEM_PORT_ATTR_ENCRYPTED: v.booldata = g.encrypted; break;
         case PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT: v.u64 = g.sai_bridge_port; break;
+        case PAI_GEM_PORT_ATTR_INTERNAL_TAG: v.u16 = g.internal_tag; break;
         default: return PAI_STATUS_INVALID_ATTRIBUTE;
         }
         return PAI_STATUS_SUCCESS;
@@ -814,6 +835,7 @@ pai_status_t Driver::get_one(pai_object_id_t oid, pai_attribute_t& a) {
     if (auto it = groups_.find(oid); it != groups_.end()) return get_group(it->second, a);
     if (auto it = cgroups_.find(oid); it != cgroups_.end()) return get_channel_group(it->second, a);
     if (auto it = flows_.find(oid); it != flows_.end()) return get_flow(it->second, a);
+    if (auto it = traps_.find(oid); it != traps_.end()) return get_trap(it->second, a);
     return PAI_STATUS_INVALID_OBJECT_ID;
 }
 
@@ -864,14 +886,15 @@ pai_status_t Driver::stats(pai_object_id_t oid, std::uint32_t count, const pai_s
     }
     if (auto it = gems_.find(oid); it != gems_.end()) {
         // No data plane: upstream bytes are the granted bytes the ONU had
-        // queued; frame counts and downstream are not modelled.
-        for (std::uint32_t i = 0; i < count; ++i) {
-            if (ids[i] > PAI_GEM_PORT_STAT_KEY_ERRORS) return PAI_STATUS_INVALID_PARAMETER;
-            if (ids[i] != PAI_GEM_PORT_STAT_US_BYTES) return PAI_STATUS_NOT_SUPPORTED;
-            out[i] = it->second.us_bytes;
-        }
-        return PAI_STATUS_SUCCESS;
+        // queued; frames are those on the packet path (pkt.upstream /
+        // pkt.downstream). Key errors are not modelled.
+        const auto& g = it->second;
+        const std::array<std::uint64_t, 4> arr{g.us_frames, g.us_bytes, g.ds_frames, g.ds_bytes};
+        for (std::uint32_t i = 0; i < count; ++i)
+            if (ids[i] == PAI_GEM_PORT_STAT_KEY_ERRORS) return PAI_STATUS_NOT_SUPPORTED;
+        return read(arr);
     }
+    if (auto it = traps_.find(oid); it != traps_.end()) return read(it->second.stats);
     return PAI_STATUS_INVALID_OBJECT_ID;
 }
 
@@ -923,10 +946,12 @@ pai_status_t Driver::capability(pai_object_type_t type, pai_attr_id_t attr, pai_
         if (attr == PAI_TCONT_ATTR_ALLOC_ID) range(x.alloc_min, x.alloc_max);
         return PAI_STATUS_SUCCESS;
     case PAI_OBJECT_TYPE_GEM_PORT:
-        if (attr > PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT) return PAI_STATUS_INVALID_ATTRIBUTE;
+        if (attr > PAI_GEM_PORT_ATTR_INTERNAL_TAG) return PAI_STATUS_INVALID_ATTRIBUTE;
         cap->create_implemented = attr != PAI_GEM_PORT_ATTR_TCONT;
-        cap->set_implemented = attr == PAI_GEM_PORT_ATTR_ENCRYPTED || attr == PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT;
+        cap->set_implemented = attr == PAI_GEM_PORT_ATTR_ENCRYPTED || attr == PAI_GEM_PORT_ATTR_SAI_BRIDGE_PORT ||
+                               attr == PAI_GEM_PORT_ATTR_INTERNAL_TAG;
         if (attr == PAI_GEM_PORT_ATTR_GEM_ID) range(x.gem_min, x.gem_max);
+        if (attr == PAI_GEM_PORT_ATTR_INTERNAL_TAG) range(0, 4094);
         return PAI_STATUS_SUCCESS;
     case PAI_OBJECT_TYPE_DBA_PROFILE:
         if (attr > PAI_DBA_PROFILE_ATTR_ADDITIONAL) return PAI_STATUS_INVALID_ATTRIBUTE;
@@ -951,6 +976,12 @@ pai_status_t Driver::capability(pai_object_type_t type, pai_attr_id_t attr, pai_
         cap->set_implemented = attr == PAI_FLOW_ATTR_ADMIN_STATE;
         if (attr == PAI_FLOW_ATTR_DIRECTION) range(0, PAI_FLOW_DIRECTION_DOWNSTREAM);
         if (attr == PAI_FLOW_ATTR_VLAN_ACTION) range(0, PAI_FLOW_VLAN_ACTION_TRANSLATE);
+        return PAI_STATUS_SUCCESS;
+    case PAI_OBJECT_TYPE_TRAP:
+        if (attr > PAI_TRAP_ATTR_ADMIN_STATE) return PAI_STATUS_INVALID_ATTRIBUTE;
+        cap->create_implemented = attr != PAI_TRAP_ATTR_SCOPE;
+        cap->set_implemented = attr >= PAI_TRAP_ATTR_ACTION;
+        if (attr == PAI_TRAP_ATTR_ACTION) range(0, PAI_TRAP_ACTION_DROP);
         return PAI_STATUS_SUCCESS;
     default:
         return PAI_STATUS_NOT_SUPPORTED;
@@ -1127,6 +1158,8 @@ void Driver::handle(const Message& m, Clock::time_point now) {
         on_sr(m.value, now);
     } else if (m.topic == topic::kCommands) {
         on_command(m.value);
+    } else if (m.topic == topic::kPacketUs) {
+        on_packet(m.value, now);
     }
 }
 

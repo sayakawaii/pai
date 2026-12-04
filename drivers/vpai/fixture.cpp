@@ -1,6 +1,7 @@
 // Conformance fixture for vpai: physical-layer stimuli through vpai's test
 // hooks (VPAI_OLT_ATTR_INJECT_COMMAND, VPAI_OLT_ATTR_IMPAIR,
-// VPAI_PON_ATTR_TRUNK_FAIL).
+// VPAI_PON_ATTR_TRUNK_FAIL), and subscriber frames through the simulated
+// ONUs' onu_send_packet command.
 #include <pai/test/pai_fixture.h>
 
 #include <cstdint>
@@ -104,7 +105,22 @@ pai_status_t apply(pai_fixture_ctx_t* fx, pai_fixture_action_t action, const pai
     return PAI_STATUS_NOT_SUPPORTED;
 }
 
-const pai_fixture_api_t kApi = {PAI_FIXTURE_VERSION, "vpai", open, close, supports, apply};
+pai_status_t send_upstream(pai_fixture_ctx_t* fx, const pai_fixture_target_t* t, uint16_t gem_id,
+                           const uint8_t* frame, uint32_t length) {
+    if (!fx || !t || !frame || !length) return PAI_STATUS_INVALID_PARAMETER;
+    static const char* const digits = "0123456789abcdef";
+    std::string hex;
+    for (uint32_t i = 0; i < length; ++i) {
+        hex += digits[frame[i] >> 4];
+        hex += digits[frame[i] & 0x0F];
+    }
+    return set_json(fx, VPAI_OLT_ATTR_INJECT_COMMAND,
+                    R"({"kind":"onu_send_packet","pon":)" + std::to_string(t->pon_index) + R"(,"onu":)" +
+                        std::to_string(t->onu_id) + R"(,"params":{"gem":)" + std::to_string(gem_id) + R"(,"frame":")" +
+                        hex + R"("}})");
+}
+
+const pai_fixture_api_t kApi = {PAI_FIXTURE_VERSION, "vpai", open, close, supports, apply, send_upstream};
 
 }  // namespace
 

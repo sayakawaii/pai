@@ -5,6 +5,7 @@
 #include <coroutine>
 #include <expected>
 #include <variant>
+#include <array>
 #include <cstdint>
 #include <chrono>
 #include <cstdio>
@@ -99,7 +100,7 @@ const pai_fixture_api_t* fixture_api(std::string_view driver_name) {
         void* dl = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!dl) continue;
         auto get = reinterpret_cast<const pai_fixture_api_t* (*)()>(dlsym(dl, "pai_fixture_get_api"));
-        if (get && (api = get()) && api->version == PAI_FIXTURE_VERSION) {
+        if (get && (api = get()) && api->version >= 1 && api->version <= PAI_FIXTURE_VERSION) {
             conformance::driver_info().fixture = path;
             break;
         }
@@ -168,6 +169,22 @@ protected:
             t.serial = onu->serial_number()->to_c();
         }
         ASSERT_EQ(fx_api_->apply(fx_, action, &t), PAI_STATUS_SUCCESS);
+    }
+
+    // Opens the fixture if needed; true if it can make ONUs send frames.
+    bool fixture_sends_frames() {
+        fixture(PAI_FIXTURE_ONU_LOS);
+        return fx_ && fx_api_->version >= 2 && fx_api_->send_upstream;
+    }
+
+    void send_upstream(const pai::PonPort& p, const pai::Onu& onu, std::uint16_t gem_id,
+                       const std::vector<std::uint8_t>& frame) {
+        pai_fixture_target_t t{.pon_index = *p.index(),
+                               .pon_port = p.id().raw,
+                               .onu_id = *onu.onu_id(),
+                               .serial = onu.serial_number()->to_c()};
+        ASSERT_EQ(fx_api_->send_upstream(fx_, &t, gem_id, frame.data(), static_cast<std::uint32_t>(frame.size())),
+                  PAI_STATUS_SUCCESS);
     }
 
     void close_fixture() {
@@ -1061,6 +1078,277 @@ TEST_F(Flows, GemPortDependenciesAndBridgePort) {
     EXPECT_TRUE(other.set_sai_bridge_port(kBridgePort));
 }
 
+// Subscriber frames, built per the IEEE 802.1Q / RFC 791 / RFC 768 layouts.
+namespace frames {
+
+using Bytes = std::vector<std::uint8_t>;
+
+Bytes ethernet(std::array<std::uint8_t, 6> dst, std::optional<std::uint16_t> vid, std::uint16_t ethertype,
+               const Bytes& payload) {
+    Bytes f(dst.begin(), dst.end());
+    f.insert(f.end(), {0x02, 0x00, 0x5e, 0x00, 0x00, 0x01});
+    if (vid) f.insert(f.end(), {0x81, 0x00, static_cast<std::uint8_t>(*vid >> 8), static_cast<std::uint8_t>(*vid)});
+    f.push_back(static_cast<std::uint8_t>(ethertype >> 8));
+    f.push_back(static_cast<std::uint8_t>(ethertype));
+    f.insert(f.end(), payload.begin(), payload.end());
+    if (f.size() < 60) f.resize(60);
+    return f;
+}
+
+Bytes ipv4(std::uint8_t protocol, const Bytes& l4) {
+    const auto len = static_cast<std::uint16_t>(20 + l4.size());
+    Bytes ip = {0x45, 0, static_cast<std::uint8_t>(len >> 8), static_cast<std::uint8_t>(len), 0, 0, 0, 0, 64,
+                protocol, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255};
+    ip.insert(ip.end(), l4.begin(), l4.end());
+    return ip;
+}
+
+// EAPOL-Start to the PAE group address.
+Bytes eapol(std::optional<std::uint16_t> vid = std::nullopt) {
+    return ethernet({0x01, 0x80, 0xc2, 0x00, 0x00, 0x03}, vid, 0x888E, {0x01, 0x01, 0x00, 0x00});
+}
+
+// The UDP header of a DHCPDISCOVER, client port 68 to server port 67.
+Bytes dhcp(std::optional<std::uint16_t> vid = std::nullopt) {
+    return ethernet({0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, vid, 0x0800,
+                    ipv4(17, {0x00, 68, 0x00, 67, 0x00, 0x08, 0x00, 0x00}));
+}
+
+// IGMPv2 membership report.
+Bytes igmp(std::optional<std::uint16_t> vid = std::nullopt) {
+    return ethernet({0x01, 0x00, 0x5e, 0x01, 0x01, 0x01}, vid, 0x0800, ipv4(2, {0x16, 0, 0, 0, 239, 1, 1, 1}));
+}
+
+}  // namespace frames
+
+class HostPath : public Conformance {
+protected:
+    void SetUp() override {
+        Conformance::SetUp();
+        if (!ctx_->supports_host_path()) GTEST_SKIP() << "driver has no host path";
+        pon_ = pon();
+    }
+
+    // A GEM port on a provisioned, not activated ONU.
+    pai::GemPort idle_gem(std::uint16_t onu_id, std::uint16_t gem_id) {
+        auto o = pon_.create_onu({.serial = *pai::SerialNumber::parse(std::format("TRAP{:08X}", onu_id)),
+                                  .onu_id = onu_id});
+        EXPECT_TRUE(o) << o.error().describe();
+        auto tc = o->create_tcont({.alloc_id = gem_id, .dba_profile = profile_.id()});
+        EXPECT_TRUE(tc) << tc.error().describe();
+        auto g = tc->create_gem_port({.gem_id = gem_id});
+        EXPECT_TRUE(g) << g.error().describe();
+        return *g;
+    }
+
+    // ONU 1 in O5 with GEM port 1025 on an assigned T-CONT.
+    bool activate() {
+        auto o = run(activate_one(pon_, 1));
+        if (!o) return false;
+        onu_ = *o;
+        auto tc = onu_.create_tcont({.alloc_id = 1025, .dba_profile = profile_.id()});
+        if (!tc) return false;
+        auto g = tc->create_gem_port({.gem_id = 1025});
+        if (!g) return false;
+        gem_ = *g;
+        for (int i = 0; i < 100 && *tc->state() != pai::TcontState::Assigned; ++i)
+            wait(50ms);
+        return *tc->state() == pai::TcontState::Assigned;
+    }
+
+    void wait(pai::Clock::duration d) {
+        run([](pai::RunLoop& loop, pai::Clock::duration d) -> pai::Task<void> { co_await loop.sleep_for(d); }(
+            ctx_->loop(), d));
+    }
+
+    pai::Task<std::optional<pai::Event>> next_packet(pai::Subscription& sub, pai::Clock::duration timeout = 5s) {
+        co_return co_await sub.next(timeout);
+    }
+
+    std::uint64_t stat(const pai::ObjectHandle& h, pai::StatId id) {
+        const pai::StatId ids[] = {id};
+        auto v = h.stats(ids);
+        return v ? (*v)[0] : ~0ull;
+    }
+
+    pai::PonPort pon_;
+    pai::Onu onu_;
+    pai::GemPort gem_;
+};
+
+#define REQUIRE_FRAMES() \
+    if (!fixture_sends_frames()) GTEST_SKIP() << "fixture cannot send upstream frames"
+
+TEST_F(HostPath, CreateValidateAndReadBack) {
+    CLAUSES("S-5.3 S-5.5 S-6.2 S-6.5 S-8.25 S-8.26");
+    auto g = idle_gem(1, 1025);
+    using enum pai::Status;
+    const auto status = [](const pai::Expected<pai::Trap>& r) { return r ? Success : r.error().status; };
+
+    auto t = ctx_->create_trap({.protocol = pai::TrapProtocol::Dhcpv4, .match_outer_vid = 10, .rate_pps = 100});
+    ASSERT_TRUE(t) << t.error().describe();
+    EXPECT_EQ(ctx_->type_of(t->id()), pai::ObjectType::Trap);
+    EXPECT_EQ(*t->get_as<pai::ObjectId>(PAI_TRAP_ATTR_SCOPE), ctx_->olt());
+    EXPECT_EQ(*t->get_as<std::uint32_t>(PAI_TRAP_ATTR_PROTOCOL), PAI_TRAP_PROTOCOL_DHCPV4);
+    EXPECT_EQ(*t->get_as<std::uint16_t>(PAI_TRAP_ATTR_MATCH_OUTER_VID), 10);
+    EXPECT_EQ(*t->get_as<std::uint32_t>(PAI_TRAP_ATTR_ACTION), PAI_TRAP_ACTION_TRAP);
+    EXPECT_EQ(*t->get_as<std::uint32_t>(PAI_TRAP_ATTR_RATE_PPS), 100u);
+    EXPECT_TRUE(*t->get_as<bool>(PAI_TRAP_ATTR_ADMIN_STATE));
+    ASSERT_TRUE(t->set_rate_pps(5));
+    EXPECT_EQ(*t->get_as<std::uint32_t>(PAI_TRAP_ATTR_RATE_PPS), 5u);
+    ASSERT_TRUE(t->set(PAI_TRAP_ATTR_ACTION, std::uint32_t{PAI_TRAP_ACTION_COPY}));
+    auto co = t->set(PAI_TRAP_ATTR_MATCH_OUTER_VID, std::uint16_t{11});
+    ASSERT_FALSE(co);
+    EXPECT_EQ(co.error().status, AttrNotSettable);
+
+    // Unique per scope; the same match in another scope is a different trap.
+    EXPECT_EQ(status(ctx_->create_trap({.protocol = pai::TrapProtocol::Dhcpv4, .match_outer_vid = 10})),
+              ItemAlreadyExists);
+    EXPECT_EQ(status(g.create_trap({.protocol = pai::TrapProtocol::Dhcpv4, .match_outer_vid = 10})), Success);
+
+    EXPECT_EQ(status(g.create_trap({.protocol = pai::TrapProtocol::Custom})), MandatoryAttrMissing);
+    EXPECT_EQ(status(g.create_trap({.protocol = pai::TrapProtocol::Eapol, .match_ethertype = 0x888E})),
+              InvalidAttrValue);
+    EXPECT_EQ(status(g.create_trap({.protocol = pai::TrapProtocol::Custom, .match_ethertype = 0x0800,
+                                    .match_l4_port = 53})),
+              InvalidAttrValue);
+    EXPECT_EQ(status(g.create_trap({.protocol = pai::TrapProtocol::Arp, .match_outer_vid = 4095})),
+              InvalidAttrValue);
+    EXPECT_EQ(status(g.create_trap({.protocol = pai::TrapProtocol::Custom, .match_ethertype = 0x0800,
+                                    .match_ip_protocol = 17, .match_l4_port = 53})),
+              Success);
+    auto tc = ctx_->create_trap(*g.get_as<pai::ObjectId>(PAI_GEM_PORT_ATTR_TCONT),
+                                {.protocol = pai::TrapProtocol::Igmp});
+    ASSERT_FALSE(tc);
+    EXPECT_EQ(tc.error().status, InvalidObjectId);
+
+    // A scope with traps stays until they are gone.
+    auto in_use = g.remove();
+    ASSERT_FALSE(in_use);
+    EXPECT_EQ(in_use.error().status, ObjectInUse);
+
+    auto cap = ctx_->capability(pai::ObjectType::Trap, PAI_TRAP_ATTR_PROTOCOL);
+    ASSERT_TRUE(cap);
+    EXPECT_TRUE(cap->create_implemented);
+    EXPECT_FALSE(cap->set_implemented);
+}
+
+TEST_F(HostPath, LiftsFramesWithTheirIdentity) {
+    CLAUSES("S-8.25 S-8.26 S-9.6");
+    REQUIRE_FRAMES();
+    ASSERT_TRUE(activate());
+    auto dhcp = onu_.create_trap({.protocol = pai::TrapProtocol::Dhcpv4});
+    auto eapol = ctx_->create_trap({.protocol = pai::TrapProtocol::Eapol});
+    ASSERT_TRUE(dhcp && eapol);
+    auto sub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::PacketReceived)});
+
+    const auto d = frames::dhcp(101);
+    send_upstream(pon_, onu_, 1025, d);
+    auto ev = run(next_packet(sub));
+    ASSERT_TRUE(ev);
+    const auto* p = ev->as<pai::PacketReceived>();
+    EXPECT_EQ(ev->object, gem_.id());
+    EXPECT_EQ(ev->pon, pon_.id());
+    EXPECT_EQ(p->onu, onu_.id());
+    EXPECT_EQ(p->trap, dhcp->id());
+    EXPECT_EQ(p->data, d);
+
+    send_upstream(pon_, onu_, 1025, frames::eapol());
+    ev = run(next_packet(sub));
+    ASSERT_TRUE(ev);
+    EXPECT_EQ(ev->as<pai::PacketReceived>()->trap, eapol->id());
+
+    // No trap for IGMP.
+    send_upstream(pon_, onu_, 1025, frames::igmp());
+    EXPECT_FALSE(run(next_packet(sub, 500ms)));
+    EXPECT_EQ(stat(*dhcp, PAI_TRAP_STAT_PACKETS), 1u);
+    EXPECT_EQ(stat(*eapol, PAI_TRAP_STAT_PACKETS), 1u);
+}
+
+TEST_F(HostPath, MostSpecificScopeWins) {
+    CLAUSES("S-8.25 S-8.26");
+    REQUIRE_FRAMES();
+    ASSERT_TRUE(activate());
+    auto all = ctx_->create_trap({.protocol = pai::TrapProtocol::Eapol});
+    auto here = gem_.create_trap({.protocol = pai::TrapProtocol::Eapol, .action = pai::TrapAction::Drop});
+    auto vid = pon_.create_trap({.protocol = pai::TrapProtocol::Igmp, .match_outer_vid = 200});
+    auto any = pon_.create_trap({.protocol = pai::TrapProtocol::Igmp});
+    ASSERT_TRUE(all && here && vid && any);
+    auto sub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::PacketReceived)});
+
+    send_upstream(pon_, onu_, 1025, frames::eapol());
+    EXPECT_FALSE(run(next_packet(sub, 500ms)));
+    EXPECT_EQ(stat(*here, PAI_TRAP_STAT_DROPS), 1u);
+
+    ASSERT_TRUE(here->set_admin_state(false));
+    send_upstream(pon_, onu_, 1025, frames::eapol());
+    auto ev = run(next_packet(sub));
+    ASSERT_TRUE(ev);
+    EXPECT_EQ(ev->as<pai::PacketReceived>()->trap, all->id());
+
+    send_upstream(pon_, onu_, 1025, frames::igmp(200));
+    ev = run(next_packet(sub));
+    ASSERT_TRUE(ev);
+    EXPECT_EQ(ev->as<pai::PacketReceived>()->trap, vid->id());
+    send_upstream(pon_, onu_, 1025, frames::igmp(300));
+    ev = run(next_packet(sub));
+    ASSERT_TRUE(ev);
+    EXPECT_EQ(ev->as<pai::PacketReceived>()->trap, any->id());
+}
+
+TEST_F(HostPath, RateLimitsFramesToTheHost) {
+    CLAUSES("S-8.26");
+    REQUIRE_FRAMES();
+    ASSERT_TRUE(activate());
+    auto t = onu_.create_trap({.protocol = pai::TrapProtocol::Eapol, .rate_pps = 2});
+    ASSERT_TRUE(t);
+    auto sub = ctx_->subscribe({.kinds = pai::EventFilter::bit(pai::EventKind::PacketReceived)});
+    for (int i = 0; i < 10; ++i) send_upstream(pon_, onu_, 1025, frames::eapol());
+    for (int i = 0; i < 50 && stat(*t, PAI_TRAP_STAT_PACKETS) + stat(*t, PAI_TRAP_STAT_RATE_DROPS) < 10; ++i)
+        wait(20ms);
+    const auto lifted = stat(*t, PAI_TRAP_STAT_PACKETS);
+    EXPECT_EQ(lifted + stat(*t, PAI_TRAP_STAT_RATE_DROPS), 10u);
+    EXPECT_GE(lifted, 1u);
+    EXPECT_LE(lifted, 4u);
+}
+
+TEST_F(HostPath, SendsFramesDownstream) {
+    CLAUSES("S-8.27 S-7.3");
+    auto idle = idle_gem(9, 1100);
+    const auto f = frames::dhcp(101);
+    auto r = idle.send_packet(f);
+    ASSERT_FALSE(r);
+    EXPECT_EQ(r.error().status, pai::Status::Uninitialized);
+    ASSERT_TRUE(activate());
+    ASSERT_TRUE(gem_.send_packet(f)) << "active ONU";
+    auto shortf = gem_.send_packet(std::vector<std::uint8_t>(10));
+    ASSERT_FALSE(shortf);
+    EXPECT_EQ(shortf.error().status, pai::Status::InvalidParameter);
+    const pai::StatId ids[] = {PAI_GEM_PORT_STAT_DS_FRAMES, PAI_GEM_PORT_STAT_DS_BYTES};
+    if (auto v = gem_.stats(ids)) {
+        EXPECT_EQ((*v)[0], 1u);
+        EXPECT_EQ((*v)[1], f.size());
+    }
+}
+
+TEST_F(HostPath, InternalTagIsUniquePerPonPort) {
+    CLAUSES("S-5.5 S-6.5 S-8.28");
+    auto cap = ctx_->capability(pai::ObjectType::GemPort, PAI_GEM_PORT_ATTR_INTERNAL_TAG);
+    ASSERT_TRUE(cap);
+    if (!cap->set_implemented) GTEST_SKIP() << "driver has no internal tag";
+    auto a = idle_gem(1, 1025), b = idle_gem(2, 1026);
+    ASSERT_TRUE(a.set(PAI_GEM_PORT_ATTR_INTERNAL_TAG, std::uint16_t{100}));
+    EXPECT_EQ(*a.get_as<std::uint16_t>(PAI_GEM_PORT_ATTR_INTERNAL_TAG), 100);
+    auto dup = b.set(PAI_GEM_PORT_ATTR_INTERNAL_TAG, std::uint16_t{100});
+    ASSERT_FALSE(dup);
+    EXPECT_EQ(dup.error().status, pai::Status::ItemAlreadyExists);
+    auto big = b.set(PAI_GEM_PORT_ATTR_INTERNAL_TAG, std::uint16_t{4095});
+    ASSERT_FALSE(big);
+    EXPECT_EQ(big.error().status, pai::Status::InvalidAttrValue);
+    ASSERT_TRUE(a.set(PAI_GEM_PORT_ATTR_INTERNAL_TAG, std::uint16_t{0}));
+    EXPECT_TRUE(b.set(PAI_GEM_PORT_ATTR_INTERNAL_TAG, std::uint16_t{100}));
+}
+
 // The PON has to outlive the driver instance. Hardware does that by itself;
 // vpai's in-process loopback needs its persist mode.
 class WarmRestart : public Conformance {
@@ -1265,6 +1553,49 @@ TEST_F(WarmRestart, ReconcilesFlowsAndBridgePorts) {
     EXPECT_EQ(*removed, 1u) << "the flow that was not replayed";
     EXPECT_EQ(ctx_->type_of(f_gone->id()), pai::ObjectType::Null);
     EXPECT_EQ(ctx_->type_of(us2->id()), pai::ObjectType::Flow);
+}
+
+TEST_F(WarmRestart, ReconcilesTrapsAndInternalTags) {
+    CLAUSES("S-3.9 S-3.10");
+    if (!ctx_->supports_host_path()) GTEST_SKIP() << "driver has no host path";
+    auto prof = ctx_->create_dba_profile({.max_bps = 10'000'000});
+    auto p = pon();
+    const auto sn = *pai::SerialNumber::parse("WARM00000002");
+    auto onu = p.create_onu({.serial = sn, .onu_id = 1});
+    ASSERT_TRUE(prof && onu);
+    auto tc = onu->create_tcont({.alloc_id = 1025, .dba_profile = prof->id()});
+    ASSERT_TRUE(tc);
+    const bool tags = ctx_->capability(pai::ObjectType::GemPort, PAI_GEM_PORT_ATTR_INTERNAL_TAG)->set_implemented;
+    pai::GemPortSpec gs{.gem_id = 1025};
+    if (tags) gs.internal_tag = 300;
+    auto gem = tc->create_gem_port(gs);
+    ASSERT_TRUE(gem);
+    auto kept = gem->create_trap({.protocol = pai::TrapProtocol::Dhcpv4, .rate_pps = 10});
+    auto gone = ctx_->create_trap({.protocol = pai::TrapProtocol::Eapol});
+    ASSERT_TRUE(kept && gone);
+
+    ASSERT_TRUE(ctx_->shutdown_warm());
+    auto next = open(true);
+    ASSERT_TRUE(next && next->warm_booted());
+    ctx_ = std::move(next);
+    auto prof2 = ctx_->create_dba_profile({.max_bps = 10'000'000});
+    auto p2 = pon();
+    auto onu2 = p2.create_onu({.serial = sn, .onu_id = 1});
+    ASSERT_TRUE(prof2 && onu2);
+    auto tc2 = onu2->create_tcont({.alloc_id = 1025, .dba_profile = prof2->id()});
+    ASSERT_TRUE(tc2);
+    auto gem2 = tc2->create_gem_port({.gem_id = 1025});
+    ASSERT_TRUE(gem2);
+    if (tags) EXPECT_EQ(*gem2->get_as<std::uint16_t>(PAI_GEM_PORT_ATTR_INTERNAL_TAG), 300);
+    // Same match: same ID, with the replayed rate.
+    auto kept2 = gem2->create_trap({.protocol = pai::TrapProtocol::Dhcpv4, .rate_pps = 20});
+    ASSERT_TRUE(kept2) << kept2.error().describe();
+    EXPECT_EQ(kept2->id(), kept->id());
+    EXPECT_EQ(*kept2->get_as<std::uint32_t>(PAI_TRAP_ATTR_RATE_PPS), 20u);
+    auto removed = ctx_->end_reconcile();
+    ASSERT_TRUE(removed);
+    EXPECT_EQ(*removed, 1u) << "the trap that was not replayed";
+    EXPECT_EQ(ctx_->type_of(gone->id()), pai::ObjectType::Null);
 }
 
 }  // namespace

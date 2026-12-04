@@ -1,4 +1,4 @@
-# PAI driver specification (API 0.3)
+# PAI driver specification (API 0.4)
 
 This document is normative. It states what a PAI driver has to do so that any
 PAI application can drive it. [object-model.md](object-model.md) lists every
@@ -39,7 +39,7 @@ to "the core" describe guarantees a driver can rely on.
   reports).
 - **S-2.3** Every member that exists in the driver's header version and is
   not marked optional MUST be non-NULL. Optional members (`create_objects_bulk`,
-  `shutdown_warm`, `reconcile_end`) MAY be NULL.
+  `shutdown_warm`, `reconcile_end`, `packet_send`) MAY be NULL.
 - **S-2.4** The core rejects a driver whose major version differs from its own,
   and reads a member added in minor *n* only if the driver's minor is at
   least *n*. The full compatibility rules are in [abi-policy.md](abi-policy.md).
@@ -103,6 +103,7 @@ both non-NULL. It MUST provide either both or neither.
   | Transceiver | pon_port |
   | ProtectionGroup | working_port, protect_port |
   | Flow | all CO attributes (classifier and action) under the same GEM port |
+  | Trap | protocol and match attributes under the same scope |
 
   CS attributes given in the create call MUST be applied as if set. CS
   attributes the call leaves out MUST keep their restored value. If identity
@@ -140,8 +141,8 @@ both non-NULL. It MUST provide either both or neither.
   `PAI_OBJECT_TYPE_NULL` for any other ID. After a warm restart, restored
   objects keep their IDs.
 - **S-5.2** A driver MUST support the OLT, PonPort, Onu, Tcont, GemPort and
-  DbaProfile object types. Transceiver, Flow, ProtectionGroup and
-  ChannelGroup are OPTIONAL. `query_object_support` MUST report support exactly.
+  DbaProfile object types. Transceiver, Flow, ProtectionGroup, ChannelGroup
+  and Trap are OPTIONAL. `query_object_support` MUST report support exactly.
   `create_object` for an unsupported type MUST fail with
   `PAI_STATUS_NOT_SUPPORTED`.
 - **S-5.3** The parent of each type is fixed (object-model.md). Create with a
@@ -164,6 +165,8 @@ both non-NULL. It MUST provide either both or neither.
   | PON port index already created, or ≥ `MAX_PON_PORTS` | `ITEM_ALREADY_EXISTS` / `INVALID_ATTR_VALUE` |
   | `sai_bridge_port` non-zero and already bound to another GEM port of the OLT | `ITEM_ALREADY_EXISTS` |
   | flow classifier already used in its scope (S-8.14) | `ITEM_ALREADY_EXISTS` |
+  | trap match already used in its scope (S-8.25) | `ITEM_ALREADY_EXISTS` |
+  | `internal_tag` non-zero and already used by another GEM port of the PON port (S-8.28) | `ITEM_ALREADY_EXISTS` |
 
   The ranges a driver reports MUST lie within the ones the ITU-T
   recommendation of the PON technology allows.
@@ -382,13 +385,49 @@ on one ODN (G.989.1). A driver that supports it reports
   port; an ONU that announces itself again SHOULD be activated on the default
   member port (S-8.23).
 
+### Trap and host path (optional, 0.4)
+
+A driver that can lift frames arriving from ONUs to the host reports
+`PAI_OBJECT_TYPE_TRAP` and provides `packet_send`. Traps on the switch side
+of an OLT (frames from the uplink) are outside PAI; see
+[ADR 0005](adr/0005-host-path.md).
+
+- **S-8.25** A trap's parent is its scope: the OLT, a PON port, an ONU or a
+  GEM port. It matches frames as received on a GEM port in its scope, before
+  any flow's tag operation, by `protocol` (the header fields the header
+  comments name) and `match_outer_vid` (`PAI_VLAN_UNTAGGED` matches untagged
+  frames). With CUSTOM, `match_ethertype` is mandatory
+  (`MANDATORY_ATTR_MISSING`) and `match_ip_protocol` and `match_l4_port`
+  narrow it; `match_l4_port` requires `match_ip_protocol` 6 or 17, and the
+  custom fields with another protocol MUST be rejected with
+  `INVALID_ATTR_VALUE`. Scope, protocol and match attributes MUST be unique.
+  When several enabled traps match a frame, the one with the most specific
+  scope applies (GEM port, ONU, PON port, OLT); within a scope, one with a VID
+  beats one on any VID. A disabled trap matches nothing.
+- **S-8.26** With action TRAP the frame goes to the host only, with COPY to
+  the host and on through the flows, with DROP nowhere. Frames to the host
+  beyond `rate_pps` per second (0 = no limit) MUST be dropped and counted as
+  `RATE_DROPS`; frames lifted are counted as `PACKETS`, frames dropped by
+  DROP as `DROPS`. A GEM port, ONU or PON port with traps in its scope cannot
+  be removed (`OBJECT_IN_USE`).
+- **S-8.27** `packet_send` MUST transmit the frame downstream on the GEM port
+  unchanged, without applying flows, and count it in the GEM port's `DS_*`
+  counters if implemented. It MUST fail with `PAI_STATUS_UNINITIALIZED` if the
+  GEM port's ONU is not in O5, and with `INVALID_PARAMETER` for a frame
+  shorter than an Ethernet header (14 octets).
+- **S-8.28** `internal_tag` is OPTIONAL (S-6.5). A driver implementing it
+  MUST push a tag with that VID as the outermost tag on every upstream frame
+  of the GEM port towards the switch, and expect and remove it downstream,
+  so that the switch can tell GEM ports apart that share a line VID. Values
+  above 4094 MUST be rejected with `INVALID_ATTR_VALUE`.
+
 ## 9. Notifications
 
 - **S-9.1** `pon_port` MUST be set for every notification. For ONUs in a
   protection group it is the group's currently active port; in a channel
   group, the port the ONU is on.
-  `object` is the subject (ONU, T-CONT or protection group), or NULL for
-  PON-level events.
+  `object` is the subject (ONU, T-CONT, GEM port or protection group), or NULL
+  for PON-level events.
 - **S-9.2** The driver MUST NOT emit notifications for objects it has already
   removed, or after `shutdown` returns.
 - **S-9.3** `ONU_ALARM` raised/cleared for the defects detected at the OLT
@@ -412,6 +451,11 @@ on one ODN (G.989.1). A driver that supports it reports
   is valid only during the callback.
 - **S-9.5** `ONU_TUNED` (0.3) reports the end of a tuning (S-8.23): `pon_port`
   is the port the ONU is on afterwards, `data.onu_tuned.from` the one before.
+- **S-9.6** `PACKET_RX` (0.4) carries one frame a trap lifted (S-8.25):
+  `object` is the GEM port it arrived on, `data.packet_rx.onu` its ONU and
+  `data.packet_rx.trap` the trap. The frame runs from the destination MAC
+  address to the end of the payload, tagged as received on the GEM port. The
+  data pointer is valid only during the callback.
 
 ## 10. OMCI
 

@@ -23,6 +23,8 @@ inline const std::string kOmciUs = "omci.upstream";
 inline const std::string kDbaSr = "dba.sr";
 inline const std::string kDbaGrants = "dba.grants";
 inline const std::string kCommands = "commands";
+inline const std::string kPacketUs = "pkt.upstream";
+inline const std::string kPacketDs = "pkt.downstream";
 }  // namespace topic
 
 // PLOAM message type IDs (G.984.3 / G.9807.1 / G.989.3).
