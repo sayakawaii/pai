@@ -40,6 +40,9 @@ public:
     // gRPC server shuts down.
     void stop();
 
+    // The driver handle, for driver extension attributes (test hooks).
+    pai_handle_t* handle() const;
+
     using Empty = ::openolt::Empty;
     using Ctx = ::grpc::ServerContext;
 
@@ -65,6 +68,9 @@ public:
     ::grpc::Status CreateTrafficQueues(Ctx*, const ::tech_profile::TrafficQueues*, Empty*) override;
     ::grpc::Status RemoveTrafficQueues(Ctx*, const ::tech_profile::TrafficQueues*, Empty*) override;
     ::grpc::Status GetGemPortStatistics(Ctx*, const ::openolt::OnuPacket*, ::openolt::GemPortStatistics*) override;
+
+    ::grpc::Status OnuPacketOut(Ctx*, const ::openolt::OnuPacket*, Empty*) override;
+    ::grpc::Status UplinkPacketOut(Ctx*, const ::openolt::UplinkPacket*, Empty*) override;
 
     ::grpc::Status FlowAdd(Ctx*, const ::openolt::Flow*, Empty*) override;
     ::grpc::Status FlowRemove(Ctx*, const ::openolt::Flow*, Empty*) override;

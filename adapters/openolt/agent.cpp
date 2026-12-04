@@ -10,9 +10,12 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <thread>
 #include <tuple>
+
+#include <pai/hostpath/hostpath.h>
 
 namespace pai::openolt {
 namespace {
@@ -152,7 +155,56 @@ struct GemRec {
     bool downstream = false;
     bool encrypted = false;
     std::vector<std::pair<FlowKey, std::vector<pai_attribute_t>>> pending_flows;
+    std::vector<std::pair<FlowKey, hostpath::Rule>> pending_traps;
 };
+
+// A trap_to_host flow: what goes back in its PacketIndications.
+struct TrapRec {
+    uint32_t intf = 0, onu = 0, uni = 0;
+    uint64_t flow_id = 0, cookie = 0;
+    uint32_t port_no = 0;
+    std::vector<hostpath::RuleId> rules;
+};
+
+bool either_port(const oo::Classifier& c, uint32_t a, uint32_t b) {
+    return (c.src_port() == a || c.src_port() == b) && (c.dst_port() == a || c.dst_port() == b) &&
+           (c.src_port() || c.dst_port());
+}
+
+// The protocol an OpenOLT trap classifier picks out; nullopt when it names
+// none.
+std::optional<hostpath::Match> trap_match(const oo::Classifier& c) {
+    using hostpath::Protocol;
+    hostpath::Match m;
+    if (c.pkt_tag_type() == "untagged")
+        m.outer_vid = PAI_VLAN_UNTAGGED;
+    else if (c.o_vid() && c.o_vid() < 4095)
+        m.outer_vid = static_cast<uint16_t>(c.o_vid());
+    const uint32_t eth = c.eth_type(), ip = c.ip_proto();
+    if (eth == 0x888E)
+        m.protocol = Protocol::Eapol;
+    else if (ip == 17 && eth != 0x86DD && either_port(c, 67, 68))
+        m.protocol = Protocol::Dhcpv4;
+    else if (ip == 17 && eth != 0x0800 && either_port(c, 546, 547))
+        m.protocol = Protocol::Dhcpv6;
+    else if (ip == 2 && eth != 0x86DD)
+        m.protocol = Protocol::Igmp;
+    else if (eth == 0x8863)
+        m.protocol = Protocol::PppoeDiscovery;
+    else if (eth == 0x0806)
+        m.protocol = Protocol::Arp;
+    else if (eth == 0x8902)
+        m.protocol = Protocol::Cfm;
+    else if (eth >= 0x0600 && eth <= 0xFFFF) {
+        m.protocol = Protocol::Custom;
+        m.ethertype = static_cast<uint16_t>(eth);
+        if (ip && ip < 256) m.ip_protocol = static_cast<uint8_t>(ip);
+        if ((ip == 6 || ip == 17) && (c.dst_port() || c.src_port()))
+            m.l4_port = static_cast<uint16_t>(c.dst_port() ? c.dst_port() : c.src_port());
+    } else
+        return std::nullopt;
+    return m;
+}
 
 }  // namespace
 
@@ -212,6 +264,12 @@ struct Agent::Impl {
     std::map<std::pair<uint32_t, uint32_t>, GemRec> gems;  // (intf, gem id)
     std::map<FlowKey, std::vector<pai_object_id_t>> flows;
     std::map<std::pair<uint32_t, uint32_t>, std::set<FlowKey>> onu_flows;  // (intf, ONU-ID)
+    // Host path: absent when the driver cannot lift frames, and trap flows
+    // are then accepted with nothing programmed, as the switch's.
+    std::unique_ptr<hostpath::PonBackend> pon_backend;
+    std::unique_ptr<hostpath::HostPath> host;
+    std::map<FlowKey, TrapRec> traps;
+    std::map<hostpath::RuleId, FlowKey> rule_flow;
     bool enabled = false;  // PON ports brought up by the first EnableIndication
     bool disabled = false; // DisableOlt in force
     bool connected = false;
@@ -286,7 +344,77 @@ struct Agent::Impl {
         pai_attribute_t g[3] = {attr_u16(PAI_GEM_PORT_ATTR_GEM_ID, static_cast<uint16_t>(gem_id)),
                                 attr_u32(PAI_GEM_PORT_ATTR_DIRECTION, PAI_GEM_DIRECTION_BIDIRECTIONAL),
                                 attr_bool(PAI_GEM_PORT_ATTR_ENCRYPTED, gem.encrypted)};
-        return pai_create(h, PAI_OBJECT_TYPE_GEM_PORT, tcont, 3, g, &gem.oid);
+        auto rc = pai_create(h, PAI_OBJECT_TYPE_GEM_PORT, tcont, 3, g, &gem.oid);
+        if (rc == PAI_STATUS_SUCCESS && host) {
+            const auto* rec = onu(gem.tp.intf, gem.tp.onu);
+            host->bind_uni({.pon_port = pon(gem.tp.intf),
+                            .onu = rec ? rec->oid : PAI_NULL_OBJECT_ID,
+                            .gem_port = gem.oid,
+                            .gem_id = static_cast<uint16_t>(gem_id),
+                            .uni = gem.tp.uni});
+        }
+        return rc;
+    }
+
+    pai_status_t remove_gem(GemRec& gem) {
+        if (!gem.oid) return PAI_STATUS_SUCCESS;
+        if (auto rc = pai_remove(h, gem.oid); rc != PAI_STATUS_SUCCESS) return rc;
+        if (host) host->unbind_gem_port(gem.oid);
+        gem.oid = PAI_NULL_OBJECT_ID;
+        return PAI_STATUS_SUCCESS;
+    }
+
+    pai_status_t install_trap(const FlowKey& key, const hostpath::Rule& rule) {
+        hostpath::RuleId id = 0;
+        if (auto rc = host->add(rule, &id); rc != PAI_STATUS_SUCCESS) return rc;
+        traps[key].rules.push_back(id);
+        rule_flow[id] = key;
+        return PAI_STATUS_SUCCESS;
+    }
+
+    pai_status_t remove_trap(const FlowKey& key) {
+        auto t = traps.find(key);
+        if (t == traps.end()) return PAI_STATUS_SUCCESS;
+        auto& rules = t->second.rules;
+        while (!rules.empty()) {
+            if (auto rc = host->remove(rules.back()); rc != PAI_STATUS_SUCCESS && rc != PAI_STATUS_ITEM_NOT_FOUND)
+                return rc;
+            rule_flow.erase(rules.back());
+            rules.pop_back();
+        }
+        for (auto& [id, gem] : gems) std::erase_if(gem.pending_traps, [&](const auto& p) { return p.first == key; });
+        traps.erase(t);
+        return PAI_STATUS_SUCCESS;
+    }
+
+    Status add_trap(const oo::Flow& f, const FlowKey& key);
+
+    void packet_in(const hostpath::Packet& p) {
+        std::unique_lock lk(m);
+        auto rf = rule_flow.find(p.rule);
+        if (rf == rule_flow.end()) return;
+        const auto& t = traps.at(rf->second);
+        oo::Indication ind;
+        auto* pi = ind.mutable_pkt_ind();
+        if (p.side == hostpath::Side::Uplink) {
+            pi->set_intf_type("nni");
+            pi->set_intf_id(p.uplink_port);
+        } else {
+            auto pit = pon_index.find(p.subscriber.pon_port);
+            auto kit = onu_key.find(p.subscriber.onu);
+            if (pit == pon_index.end() || kit == onu_key.end()) return;
+            pi->set_intf_type("pon");
+            pi->set_intf_id(pit->second);
+            pi->set_onu_id(kit->second.second);
+            pi->set_uni_id(p.subscriber.uni.value_or(t.uni));
+            pi->set_gemport_id(p.subscriber.gem_id);
+        }
+        pi->set_flow_id(static_cast<uint32_t>(t.flow_id));
+        pi->set_port_no(t.port_no);
+        pi->set_cookie(t.cookie);
+        pi->set_pkt(std::string(p.frame.begin(), p.frame.end()));
+        lk.unlock();
+        push(std::move(ind));
     }
 
     // Creates the GEM ports and flows waiting for the T-CONT of `key`.
@@ -303,6 +431,11 @@ struct Agent::Impl {
                 flows[fk].push_back(oid);
             }
             gem.pending_flows.clear();
+            for (auto& [fk, rule] : gem.pending_traps) {
+                rule.scope = gem.oid;
+                if (auto rc = install_trap(fk, rule); rc != PAI_STATUS_SUCCESS) return rc;
+            }
+            gem.pending_traps.clear();
         }
         return PAI_STATUS_SUCCESS;
     }
@@ -315,6 +448,7 @@ struct Agent::Impl {
     pai_status_t remove_children(uint32_t intf, uint32_t onu_id) {
         if (auto of = onu_flows.find({intf, onu_id}); of != onu_flows.end()) {
             for (const auto& key : of->second) {
+                if (auto rc = remove_trap(key); rc != PAI_STATUS_SUCCESS) return rc;
                 auto f = flows.find(key);
                 if (f == flows.end()) continue;
                 while (!f->second.empty()) {
@@ -330,8 +464,7 @@ struct Agent::Impl {
                 ++it;
                 continue;
             }
-            if (it->second.oid)
-                if (auto rc = pai_remove(h, it->second.oid); rc != PAI_STATUS_SUCCESS) return rc;
+            if (auto rc = remove_gem(it->second); rc != PAI_STATUS_SUCCESS) return rc;
             it = gems.erase(it);
         }
         for (auto it = tconts.begin(); it != tconts.end();) {
@@ -357,6 +490,7 @@ struct Agent::Impl {
                 continue;
             }
             if (rc != PAI_STATUS_SUCCESS) continue;
+            if (pon_backend && pon_backend->handle(ev)) continue;
             translate(ev);
         }
     }
@@ -510,6 +644,7 @@ struct Agent::Impl {
 Agent::Agent(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 Agent::~Agent() = default;
 void Agent::stop() { impl_->stop(); }
+pai_handle_t* Agent::handle() const { return impl_->h; }
 
 std::unique_ptr<Agent> Agent::create(const Options& options, std::string* error) {
     auto s = std::make_unique<Impl>();
@@ -552,6 +687,11 @@ std::unique_ptr<Agent> Agent::create(const Options& options, std::string* error)
     s->heartbeat = static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
     auto* raw = s.get();
+    if (pai_supports_host_path(s->h)) {
+        s->pon_backend = std::make_unique<hostpath::PonBackend>(s->h);
+        s->host = std::make_unique<hostpath::HostPath>(std::vector<hostpath::Backend*>{s->pon_backend.get()});
+        s->host->on_packet([raw](const hostpath::Packet& p) { raw->packet_in(p); });
+    }
     s->pump = std::thread([raw] { raw->run_pump(); });
     return std::unique_ptr<Agent>(new Agent(std::move(s)));
 }
@@ -651,6 +791,11 @@ Status Agent::Reboot(Ctx*, const Empty*, Empty*) {
         if (auto rc = pai_remove(s.h, rec.oid); rc != PAI_STATUS_SUCCESS) return to_status(rc, "remove ONU");
         s.onu_key.erase(rec.oid);
         s.onus.erase({intf, onu_id});
+    }
+    while (!s.traps.empty()) {
+        const auto key = s.traps.begin()->first;
+        if (auto rc = s.remove_trap(key); rc != PAI_STATUS_SUCCESS) return to_status(rc, "remove trap");
+        s.flows.erase(key);
     }
     if (auto rc = s.set_admin_all(false); rc != PAI_STATUS_SUCCESS) return to_status(rc, "disable PON ports");
     s.enabled = s.disabled = s.connected = false;
@@ -963,11 +1108,10 @@ Status Agent::RemoveTrafficQueues(Ctx*, const tp::TrafficQueues* in, Empty*) {
         if (q.direction() != tp::DOWNSTREAM) gem.upstream = false;
         if (q.direction() != tp::UPSTREAM) gem.downstream = false;
         if (gem.upstream || gem.downstream) continue;
-        if (!gem.pending_flows.empty())
+        if (!gem.pending_flows.empty() || !gem.pending_traps.empty())
             return Status(StatusCode::FAILED_PRECONDITION, "GEM port " + std::to_string(q.gemport_id()) + " has flows");
-        if (gem.oid)
-            if (auto rc = pai_remove(s.h, gem.oid); rc != PAI_STATUS_SUCCESS)
-                return to_status(rc, "remove GEM port " + std::to_string(q.gemport_id()));
+        if (auto rc = s.remove_gem(gem); rc != PAI_STATUS_SUCCESS)
+            return to_status(rc, "remove GEM port " + std::to_string(q.gemport_id()));
         s.gems.erase(it);
     }
     return Status::OK;
@@ -1013,9 +1157,9 @@ Status Agent::FlowAdd(Ctx*, const oo::Flow* in, Empty*) {
 
     const auto& c = in->classifier();
     const auto& cmd = in->action().cmd();
-    // Trapping to the host CPU and NNI-only flows are switch functions (SAI);
-    // nothing to program on the PON side.
-    if (cmd.trap_to_host() || (in->gemport_id() <= 0 && !in->replicate_flow())) {
+    if (cmd.trap_to_host()) return s.add_trap(*in, key);
+    // NNI-only flows are switch functions (SAI); nothing on the PON side.
+    if (in->gemport_id() <= 0 && !in->replicate_flow()) {
         s.flows[key] = {};
         return Status::OK;
     }
@@ -1092,6 +1236,8 @@ Status Agent::FlowAdd(Ctx*, const oo::Flow* in, Empty*) {
 Status Agent::FlowRemove(Ctx*, const oo::Flow* in, Empty*) {
     auto& s = *impl_;
     std::lock_guard lk(s.m);
+    if (auto rc = s.remove_trap({in->flow_id(), in->flow_type()}); rc != PAI_STATUS_SUCCESS)
+        return to_status(rc, "remove trap");
     auto it = s.flows.find({in->flow_id(), in->flow_type()});
     if (it == s.flows.end()) return Status::OK;
     auto& oids = it->second;
@@ -1105,6 +1251,114 @@ Status Agent::FlowRemove(Ctx*, const oo::Flow* in, Empty*) {
         of != s.onu_flows.end())
         of->second.erase({in->flow_id(), in->flow_type()});
     return Status::OK;
+}
+
+
+// --- Host path -----------------------------------------------------------
+
+// A trap_to_host flow. From a subscriber (upstream with an access
+// interface) it becomes a trap on its GEM port, else its ONU, else its PON
+// port; from the NNI it needs a backend that lifts uplink frames, and
+// without one it is the switch's, accepted with nothing programmed.
+Status Agent::Impl::add_trap(const oo::Flow& f, const FlowKey& key) {
+    if (!host) {
+        flows[key] = {};
+        return Status::OK;
+    }
+    auto match = trap_match(f.classifier());
+    if (!match) return Status(StatusCode::UNIMPLEMENTED, "trap without a protocol to match");
+    TrapRec rec;
+    rec.flow_id = f.flow_id();
+    rec.cookie = f.cookie();
+    rec.port_no = f.port_no();
+    hostpath::Rule rule;
+    rule.match = *match;
+    const bool subscriber = f.flow_type() == "upstream" && f.access_intf_id() >= 0;
+    if (!subscriber) {
+        rule.side = hostpath::Side::Uplink;
+        rule.uplink_port = f.network_intf_id() >= 0 ? static_cast<uint32_t>(f.network_intf_id()) : hostpath::kAllUplinks;
+        traps[key] = rec;
+        if (auto rc = install_trap(key, rule); rc != PAI_STATUS_SUCCESS) {
+            traps.erase(key);
+            if (rc != PAI_STATUS_NOT_SUPPORTED) return to_status(rc, "trap flow " + std::to_string(f.flow_id()));
+        }
+        flows[key] = {};
+        return Status::OK;
+    }
+    rec.intf = static_cast<uint32_t>(f.access_intf_id());
+    rec.onu = f.onu_id() >= 0 ? static_cast<uint32_t>(f.onu_id()) : 0;
+    rec.uni = f.uni_id() >= 0 ? static_cast<uint32_t>(f.uni_id()) : 0;
+    std::set<uint32_t> gem_ids;
+    if (f.replicate_flow())
+        for (const auto& [pbit, gem] : f.pbit_to_gemport()) gem_ids.insert(gem);
+    else if (f.gemport_id() > 0)
+        gem_ids.insert(static_cast<uint32_t>(f.gemport_id()));
+    std::vector<GemRec*> targets;
+    for (auto id : gem_ids) {
+        auto g = gems.find({rec.intf, id});
+        if (g == gems.end()) return not_found("GEM port " + std::to_string(id));
+        targets.push_back(&g->second);
+    }
+    if (targets.empty()) {
+        if (f.onu_id() >= 0) {
+            auto* o = onu(rec.intf, rec.onu);
+            if (!o) return not_found("ONU " + std::to_string(f.onu_id()));
+            rule.scope = o->oid;
+        } else {
+            rule.scope = pon(rec.intf);
+            if (!rule.scope) return not_found("PON interface " + std::to_string(rec.intf));
+        }
+    }
+    traps[key] = rec;
+    auto install = [&](const hostpath::Rule& r) {
+        if (auto rc = install_trap(key, r); rc != PAI_STATUS_SUCCESS) {
+            remove_trap(key);
+            return to_status(rc, "trap flow " + std::to_string(f.flow_id()));
+        }
+        return Status::OK;
+    };
+    if (targets.empty()) {
+        if (auto st = install(rule); !st.ok()) return st;
+    }
+    for (auto* g : targets) {
+        if (!g->oid) {
+            g->pending_traps.emplace_back(key, rule);
+            continue;
+        }
+        rule.scope = g->oid;
+        if (auto st = install(rule); !st.ok()) return st;
+    }
+    flows[key] = {};
+    if (f.onu_id() >= 0) onu_flows[{rec.intf, rec.onu}].insert(key);
+    return Status::OK;
+}
+
+Status Agent::OnuPacketOut(Ctx*, const oo::OnuPacket* in, Empty*) {
+    auto& s = *impl_;
+    if (!s.host) return Status(StatusCode::UNIMPLEMENTED, "the driver has no host path");
+    pai_object_id_t gem;
+    {
+        std::lock_guard lk(s.m);
+        auto g = s.gems.find({in->intf_id(), in->gemport_id()});
+        if (g == s.gems.end() || !g->second.oid) return not_found("GEM port " + std::to_string(in->gemport_id()));
+        if (g->second.tp.onu != in->onu_id())
+            return Status(StatusCode::INVALID_ARGUMENT, "GEM port " + std::to_string(in->gemport_id()) +
+                                                            " is not on ONU " + std::to_string(in->onu_id()));
+        gem = g->second.oid;
+    }
+    const auto& pkt = in->pkt();
+    return to_status(s.host->send_to_subscriber(
+                         gem, std::span(reinterpret_cast<const uint8_t*>(pkt.data()), pkt.size())),
+                     "packet out to GEM port " + std::to_string(in->gemport_id()));
+}
+
+Status Agent::UplinkPacketOut(Ctx*, const oo::UplinkPacket* in, Empty*) {
+    auto& s = *impl_;
+    if (!s.host) return Status(StatusCode::UNIMPLEMENTED, "the driver has no host path");
+    const auto& pkt = in->pkt();
+    return to_status(
+        s.host->send_to_uplink(in->intf_id(), std::span(reinterpret_cast<const uint8_t*>(pkt.data()), pkt.size())),
+        "packet out to NNI " + std::to_string(in->intf_id()));
 }
 
 }  // namespace pai::openolt

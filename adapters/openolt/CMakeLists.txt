@@ -47,7 +47,7 @@ set_target_properties(pai_openolt PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 target_compile_features(pai_openolt PUBLIC cxx_std_20)
 target_compile_options(pai_openolt PRIVATE -Wall -Wextra)
 target_include_directories(pai_openolt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(pai_openolt PUBLIC pai_openolt_proto pai::c Threads::Threads)
+target_link_libraries(pai_openolt PUBLIC pai_openolt_proto pai::c PRIVATE pai::hostpath Threads::Threads)
 
 add_executable(pai-openolt-agent main.cpp)
 set_target_properties(pai-openolt-agent PROPERTIES CXX_SCAN_FOR_MODULES OFF

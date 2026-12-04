@@ -62,12 +62,13 @@ untouched.
 | `CreateTrafficQueues` | per GEM port ID: a bidirectional GEM port under the tech profile instance's T-CONT, `aes_encryption` = `ENCRYPTED`. The adapter may set up a downstream flow first; GEM ports and flows that arrive before their T-CONT are kept and created with it |
 | `RemoveTrafficQueues` | remove the GEM port once both directions are gone (FAILED_PRECONDITION while flows remain) |
 | `GetGemPortStatistics` | GEM port counters |
-| `FlowAdd` / `FlowRemove` | PAI flows on the GEM port, below |
+| `FlowAdd` / `FlowRemove` | PAI flows on the GEM port, or host-path traps, below |
+| `OnuPacketOut` | host path to the GEM port (`pai_packet_send`); NOT_FOUND for an unknown GEM port, INVALID_ARGUMENT if it belongs to another ONU |
 
-Not implemented (gRPC UNIMPLEMENTED): packet-out (`OnuPacketOut`,
-`UplinkPacketOut`), multicast groups, `CollectStatistics`, NNI
-statistics, `GetExtValue` and the other optional calls. Packet I/O and the
-NNI belong to the switch side (SAI), which PAI does not cover.
+Not implemented (gRPC UNIMPLEMENTED): `UplinkPacketOut` (needs a
+switch-side host-path backend), multicast groups, `CollectStatistics`, NNI
+statistics, `GetExtValue` and the other optional calls. The NNI belongs to
+the switch side (SAI), which PAI does not cover.
 
 ## Indications
 
@@ -85,6 +86,7 @@ NNI belong to the switch side (SAI), which PAI does not cover.
 | `ONU_ALARM` DF | `OnuDeactivationFailureIndication` |
 | `ONU_ALARM` AUTH_FAIL | `OnuActivationFailureIndication` (password) |
 | `ONU_ALARM` SD / SF | `OnuSignalDegradeIndication` / `OnuSignalsFailureIndication`, with the port's threshold exponent |
+| `PACKET_RX` of a trap (through the host path) | `PacketIndication` `pon`: PON, ONU, UNI, GEM port, and the trap flow's `flow_id`, `port_no` and `cookie` |
 
 Key rotation, T-CONT state, protection switch and NG-PON2 tuning
 notifications have no OpenOLT counterpart and are not forwarded.
@@ -92,9 +94,23 @@ notifications have no OpenOLT counterpart and are not forwarded.
 ## Flows
 
 OpenOLT flows are keyed by `(flow_id, flow_type)`. Only `upstream` and
-`downstream` are supported. A flow that traps to the host (EAPOL, DHCP,
-...) or has no GEM port is an NNI / CPU function: it is recorded and
-acknowledged with nothing programmed on the PON. For the rest:
+`downstream` are supported. A flow that traps to the host goes to the
+host path (`hostpath/`), when the driver supports it:
+
+- On a subscriber interface it becomes one PAI trap per GEM port (each
+  p-bit's GEM port of a `replicate_flow`), scoped to the ONU, matching the
+  protocol from the classifier (EAPOL, DHCPv4 / v6, IGMP, PPPoE discovery,
+  ARP, CFM by EtherType, IP protocol and UDP port; anything else as a
+  custom match) and the outer VID. A trap whose GEM port is not created
+  yet waits for it. A classifier with no protocol is UNIMPLEMENTED.
+- On the NNI it is asked of the host path's uplink side; without a
+  switch-side backend it is acknowledged with nothing programmed, as is
+  every trap when the driver has no host path.
+
+Each GEM port is bound to its UNI on the host path, so a lifted frame
+resolves to the subscriber. A flow with no GEM port is an NNI function:
+recorded and acknowledged with nothing programmed on the PON. For the
+rest:
 
 | OpenOLT | PAI flow attribute |
 | --- | --- |
@@ -171,9 +187,14 @@ provisioning through `tests/e2e/voltha/onos.py`:
   get the subscriber's C-tag there). Then it removes the subscribers and
   waits until only the NNI traps and each UNI's default EAPOL flow are
   left.
-- The traps only reach the agent as flows: packet-in and packet-out are
-  not implemented, so no DHCP or IGMP exchange happens and the apps that
-  would relay or proxy them (dhcpl2relay, igmpproxy, mcast) are off.
+- Before provisioning it checks the host path end to end with ONOS's aaa
+  app: an EAPOL-Start sent from the first ONU's UNI (through the
+  simulator's REST API, tagged with the default EAPOL VID 4091) is lifted
+  by the OLT's EAPOL trap, reaches aaa through VOLTHA as packet-in, and
+  aaa's EAP-Request/Identity has to come back to that ONU through
+  `OnuPacketOut`.
+- The NNI traps have no switch-side backend yet, so DHCP and IGMP are not
+  relayed or proxied (dhcpl2relay, igmpproxy and mcast are off).
 
 ```sh
 ONOS=1 CLIENT=voltha OLTS=2 ONUS=128 PONS=4 VOLTCTL=voltctl GOPON_DIR=../gopon tests/e2e/run.sh

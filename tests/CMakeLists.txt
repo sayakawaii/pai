@@ -89,6 +89,7 @@ endif()
 if(PAI_HAVE_OPENOLT AND PAI_BUILD_VPAI)
   add_executable(pai_openolt_tests openolt/agent_test.cpp)
   set_target_properties(pai_openolt_tests PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+  target_include_directories(pai_openolt_tests PRIVATE ${PROJECT_SOURCE_DIR}/drivers/vpai)
   target_link_libraries(pai_openolt_tests PRIVATE pai_openolt GTest::gtest_main)
   add_dependencies(pai_openolt_tests pai_drv_vpai)
   gtest_discover_tests(pai_openolt_tests PROPERTIES LABELS openolt

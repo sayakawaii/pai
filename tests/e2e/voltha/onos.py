@@ -23,8 +23,9 @@ ONOS = os.environ.get("ONOS_REST", "http://127.0.0.1:8181")
 AUTH = "Basic " + base64.b64encode(b"onos:rocks").decode()
 VENDORS = ["SIMS", "SIMT"]  # tests/e2e/run.sh gen_fleet
 OLT_APP = "org.opencord.olt"
+# aaa installs no flows; it answers EAPOL on the UNIs' default EAPOL traps.
 KEEP = {"org.onosproject.drivers", "org.onosproject.openflow-base", "org.onosproject.optical-model",
-        "org.opencord.sadis", OLT_APP}
+        "org.opencord.sadis", "org.opencord.aaa", OLT_APP}
 NNI_PORT = 16777216  # OpenOLT NNI 0 as numbered by VOLTHA
 
 

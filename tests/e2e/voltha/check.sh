@@ -92,6 +92,26 @@ if [[ -n "${ONOS:-}" ]]; then
     sleep 3
   done
   echo "[$((SECONDS - t0))s] ONOS: $OLTS OLTs, $ONUS UNIs each; olt app flows (added, pending) $(olt_flows)"
+  # Host path both ways: an EAPOL-Start (tagged 4091, as the ONU's default
+  # EAPOL flow sends it) from the first ONU of the first OLT is lifted by the
+  # OLT's EAPOL trap and reaches ONOS's aaa app through VOLTHA; aaa's
+  # EAP-Request/Identity comes back down to that ONU through OnuPacketOut.
+  sim="${GOPON_SIM_REST:-http://127.0.0.1:7200}" sn=SIMS00000001
+  eapol_start="0180c200000302000000000181000ffb888e01010000$(printf '%084d' 0)"
+  eap_request() { curl -s "$sim/api/packets/sn/$sn" | python3 -c '
+import json, sys
+for r in json.load(sys.stdin).get("last") or []:
+    f = bytes.fromhex(r["frame"])
+    i = 16 if f[12:14] in (b"\x81\x00", b"\x88\xa8") else 12
+    # EtherType EAPOL, packet type EAP, code Request, type Identity
+    if f[i:i + 2] == b"\x88\x8e" and f[i + 3] == 0 and f[i + 6] == 1 and f[i + 10] == 1:
+        print(r["gem"]); break'; }
+  until [[ -n "$(eap_request)" ]]; do
+    ((SECONDS < deadline)) || fail "no EAP-Request/Identity back at $sn"
+    curl -s -X POST -d "{\"frame\":\"$eapol_start\"}" "$sim/api/packets/sn/$sn" >/dev/null
+    sleep 3
+  done
+  echo "[$((SECONDS - t0))s] host path: EAPOL-Start from $sn lifted to ONOS aaa, EAP-Request/Identity back on GEM $(eap_request)"
   onos subscribers add
   # Per OLT the olt app traps LLDP, DHCP and IGMP on the NNI. Per subscriber
   # it installs 7 flows (EAPOL, DHCP and IGMP traps, and the data path on

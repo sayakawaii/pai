@@ -16,6 +16,8 @@
 
 #include "agent.h"
 
+#include <vpai_ext.h>
+
 namespace {
 
 namespace oo = ::openolt;
@@ -118,6 +120,16 @@ protected:
         EXPECT_TRUE(up);
         if (up) EXPECT_EQ(up->onu_ind().onu_id(), 1u);
         return onu;
+    }
+
+    // A vpai test hook command (VPAI_OLT_ATTR_INJECT_COMMAND).
+    void inject(const std::string& cmd) {
+        pai_attribute_t a{};
+        a.id = VPAI_OLT_ATTR_INJECT_COMMAND;
+        a.value.u8list.count = static_cast<uint32_t>(cmd.size());
+        a.value.u8list.list = reinterpret_cast<uint8_t*>(const_cast<char*>(cmd.data()));
+        ASSERT_EQ(pai_set_custom(agent_->handle(), pai_olt(agent_->handle()), &a, PAI_VALUE_U8LIST),
+                  PAI_STATUS_SUCCESS);
     }
 
     std::unique_ptr<pai::openolt::Agent> agent_;
@@ -278,7 +290,7 @@ TEST_F(OpenOlt, ProvisionsTechProfileAndFlows) {
     ASSERT_TRUE(call(&oo::Openolt::Stub::CreateTrafficSchedulers, schedulers(alloc)).ok());  // idempotent
     ASSERT_TRUE(call(&oo::Openolt::Stub::CreateTrafficQueues, queues(gem)).ok());
 
-    // EAPOL to the host is the switch's job; accepted, nothing on the PON.
+    // Traps to the host become PAI traps on the GEM port.
     auto trap = flow(1, "upstream", gem);
     trap.mutable_classifier()->set_eth_type(0x888e);
     trap.mutable_action()->mutable_cmd()->set_trap_to_host(true);
@@ -382,6 +394,96 @@ TEST_F(OpenOlt, DownstreamQueuesAndFlowsWaitForTheTcont) {
     ASSERT_TRUE(call(&oo::Openolt::Stub::FlowRemove, down).ok());
     ASSERT_TRUE(call(&oo::Openolt::Stub::CreateTrafficSchedulers, schedulers(alloc)).ok());
     ASSERT_TRUE(call(&oo::Openolt::Stub::RemoveTrafficQueues, queues(gem)).ok());
+    ASSERT_TRUE(call(&oo::Openolt::Stub::DeleteOnu, onu).ok());
+}
+
+// Frames lifted by a trap flow come back as PacketIndications with what the
+// adapter needs to find the logical port; OnuPacketOut sends on a GEM port.
+TEST_F(OpenOlt, TrapFlowsLiftFramesAndPacketOutReachesTheGemPort) {
+    auto onu = bring_up_onu();
+    const uint32_t alloc = 1024, gem = 1024;
+    // The trap may arrive before its GEM port can be created.
+    ASSERT_TRUE(call(&oo::Openolt::Stub::CreateTrafficQueues, queues(gem)).ok());
+    auto eapol = flow(7, "upstream", gem);
+    eapol.mutable_classifier()->set_eth_type(0x888e);
+    eapol.mutable_classifier()->set_o_vid(4091);
+    eapol.mutable_classifier()->set_pkt_tag_type("single_tag");
+    eapol.mutable_action()->mutable_cmd()->set_trap_to_host(true);
+    eapol.set_cookie(0xC0FFEE);
+    eapol.set_port_no(16);
+    ASSERT_TRUE(call(&oo::Openolt::Stub::FlowAdd, eapol).ok());
+    ASSERT_TRUE(call(&oo::Openolt::Stub::CreateTrafficSchedulers, schedulers(alloc)).ok());
+    // From the NNI: no backend lifts uplink frames here; the switch's.
+    auto nni = flow(8, "downstream", 0);
+    nni.set_access_intf_id(-1);
+    nni.set_onu_id(-1);
+    nni.set_uni_id(-1);
+    nni.set_network_intf_id(0);
+    nni.mutable_classifier()->set_eth_type(0x88cc);
+    nni.mutable_action()->mutable_cmd()->set_trap_to_host(true);
+    ASSERT_TRUE(call(&oo::Openolt::Stub::FlowAdd, nni).ok());
+    // A replicated flow traps on each of its GEM ports.
+    ASSERT_TRUE(call(&oo::Openolt::Stub::CreateTrafficQueues, queues(1025)).ok());
+    auto dhcp = flow(10, "upstream", 0);
+    dhcp.set_gemport_id(-1);
+    dhcp.set_replicate_flow(true);
+    (*dhcp.mutable_pbit_to_gemport())[0] = gem;
+    (*dhcp.mutable_pbit_to_gemport())[1] = 1025;
+    dhcp.mutable_classifier()->set_eth_type(0x0800);
+    dhcp.mutable_classifier()->set_ip_proto(17);
+    dhcp.mutable_classifier()->set_src_port(68);
+    dhcp.mutable_classifier()->set_dst_port(67);
+    dhcp.mutable_action()->mutable_cmd()->set_trap_to_host(true);
+    ASSERT_TRUE(call(&oo::Openolt::Stub::FlowAdd, dhcp).ok());
+    EXPECT_EQ(call(&oo::Openolt::Stub::RemoveTrafficQueues, queues(1025)).error_code(),
+              grpc::StatusCode::FAILED_PRECONDITION);
+    ASSERT_TRUE(call(&oo::Openolt::Stub::FlowRemove, dhcp).ok());
+    ASSERT_TRUE(call(&oo::Openolt::Stub::RemoveTrafficQueues, queues(1025)).ok());
+    auto none = flow(9, "upstream", gem);
+    none.mutable_action()->mutable_cmd()->set_trap_to_host(true);
+    EXPECT_EQ(call(&oo::Openolt::Stub::FlowAdd, none).error_code(), grpc::StatusCode::UNIMPLEMENTED);
+
+    // EAPOL-Start tagged 4091, then an untagged one the trap does not match.
+    const std::string tagged = "0180c200000302000000000181000ffb888e01010000" + std::string(84, '0');
+    const std::string untagged = "0180c2000003020000000001888e01010000" + std::string(84, '0');
+    for (const auto& f : {untagged, tagged}) {
+        inject(R"({"kind":"onu_send_packet","pon":0,"onu":1,"params":{"gem":1024,"frame":")" + f + R"("}})");
+    }
+    auto pkt = next([](auto& i) { return i.has_pkt_ind(); });
+    ASSERT_TRUE(pkt);
+    const auto& pi = pkt->pkt_ind();
+    EXPECT_EQ(pi.intf_type(), "pon");
+    EXPECT_EQ(pi.intf_id(), 0u);
+    EXPECT_EQ(pi.onu_id(), 1u);
+    EXPECT_EQ(pi.uni_id(), 0u);
+    EXPECT_EQ(pi.gemport_id(), gem);
+    EXPECT_EQ(pi.flow_id(), 7u);
+    EXPECT_EQ(pi.cookie(), 0xC0FFEEu);
+    EXPECT_EQ(pi.port_no(), 16u);
+    ASSERT_EQ(pi.pkt().size(), 64u);
+    EXPECT_EQ(static_cast<uint8_t>(pi.pkt()[16]), 0x88);
+    EXPECT_FALSE(next([](auto& i) { return i.has_pkt_ind(); }, 500ms));
+
+    oo::OnuPacket out;
+    out.set_intf_id(0);
+    out.set_onu_id(1);
+    out.set_gemport_id(gem);
+    out.set_pkt(pi.pkt());
+    ASSERT_TRUE(call(&oo::Openolt::Stub::OnuPacketOut, out).ok());
+    oo::GemPortStatistics gs;
+    ASSERT_TRUE(call(&oo::Openolt::Stub::GetGemPortStatistics, out, &gs).ok());
+    EXPECT_EQ(gs.tx_packets(), 1u);
+    out.set_onu_id(2);
+    EXPECT_EQ(call(&oo::Openolt::Stub::OnuPacketOut, out).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+    out.set_gemport_id(gem + 1);
+    EXPECT_EQ(call(&oo::Openolt::Stub::OnuPacketOut, out).error_code(), grpc::StatusCode::NOT_FOUND);
+    oo::UplinkPacket up;
+    up.set_pkt(pi.pkt());
+    EXPECT_EQ(call(&oo::Openolt::Stub::UplinkPacketOut, up).error_code(), grpc::StatusCode::UNIMPLEMENTED);
+
+    // The trap holds the GEM port until its flow is gone; DeleteOnu clears both.
+    EXPECT_EQ(call(&oo::Openolt::Stub::RemoveTrafficQueues, queues(gem)).error_code(),
+              grpc::StatusCode::FAILED_PRECONDITION);
     ASSERT_TRUE(call(&oo::Openolt::Stub::DeleteOnu, onu).ok());
 }
 
