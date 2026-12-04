@@ -9,6 +9,7 @@ option(PAI_BUILD_VPAI "Build the vpai virtual chip driver" ON)
 option(PAI_BUILD_TOOLS "Build paictl" ON)
 option(PAI_BUILD_TESTS "Build unit and conformance tests" ON)
 option(PAI_BUILD_OPENOLT "Build the OpenOLT gRPC agent when gRPC C++ is available" ON)
+option(PAI_BUILD_HOSTPATH "Build the host path component (traps and packet I/O)" ON)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -67,6 +68,10 @@ if(PAI_BUILD_VPAI)
   add_subdirectory(drivers/vpai)
 endif()
 
+if(PAI_BUILD_HOSTPATH)
+  add_subdirectory(hostpath)
+endif()
+
 if(PAI_BUILD_TOOLS)
   add_subdirectory(tools/paictl)
 endif()
@@ -96,6 +101,10 @@ install(TARGETS pai_core pai_drv_abi pai_c
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
   FILE_SET CXX_MODULES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/pai/modules)
 install(DIRECTORY include/pai DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+if(PAI_BUILD_HOSTPATH)
+  install(TARGETS pai_hostpath EXPORT pai-targets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+  install(DIRECTORY hostpath/include/pai DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+endif()
 
 # Package for consumers: find_package(pai) gives pai::drv_abi (C header only,
 # for driver vendors) and pai::core (C++26 module, for applications).

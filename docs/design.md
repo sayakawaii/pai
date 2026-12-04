@@ -507,6 +507,21 @@ first and leaves the second to SAI host interface traps
   to the switch, so a switch-side trap can still name the GEM port when
   several share one VLAN (N:1).
 
+`hostpath/` (`pai::hostpath`, C++20 over the C API, `PAI_BUILD_HOSTPATH`)
+puts one API over both kinds of hardware. A `Backend` lifts frames from
+subscribers, from uplinks or both; `PonBackend` is the PON MAC through PAI
+traps, and a switch backend through SAI host interface traps implements the
+same interface. `HostPath` sends a subscriber rule to the first backend
+that lifts subscriber frames and accepts it (a backend that cannot honour a
+rule answers `NOT_SUPPORTED` and the next one is tried; nothing is widened),
+an uplink rule to a backend that lifts uplink frames, and installs a set of
+rules all or nothing. Applications bind GEM ports to UNIs
+(`UniBinding`: the GEM port, its subscriber VID and, for a switch backend,
+its line VID or internal tag); every `Packet` then carries the PON port,
+ONU, GEM port and UNI. A frame lifted in the switch is attributed through
+its internal tag, or its line VID when only one GEM port on the PON port
+uses it; otherwise it is counted as unresolved and dropped.
+
 Both are optional (`Context::supports_host_path`). vpai matches traps
 against frames that gopon's simulated ONUs send on `pkt.upstream` and sends
 downstream frames on `pkt.downstream`; frames no trap lifts are counted on

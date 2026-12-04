@@ -66,6 +66,16 @@ if(PAI_BUILD_VPAI)
   set_tests_properties(capi_loopback PROPERTIES LABELS unit TIMEOUT 60
     ENVIRONMENT "PAI_DRIVER_PATH=$<TARGET_FILE_DIR:pai_drv_vpai>")
 
+  if(PAI_BUILD_HOSTPATH)
+    add_executable(pai_hostpath_tests unit/hostpath_test.cpp)
+    set_target_properties(pai_hostpath_tests PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+    target_include_directories(pai_hostpath_tests PRIVATE ${PROJECT_SOURCE_DIR}/drivers/vpai)
+    target_link_libraries(pai_hostpath_tests PRIVATE pai::hostpath GTest::gtest_main)
+    add_dependencies(pai_hostpath_tests pai_drv_vpai)
+    gtest_discover_tests(pai_hostpath_tests PROPERTIES LABELS unit
+      ENVIRONMENT "PAI_DRIVER_PATH=$<TARGET_FILE_DIR:pai_drv_vpai>")
+  endif()
+
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
     add_test(NAME capi_python_example
