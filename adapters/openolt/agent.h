@@ -1,5 +1,6 @@
 // OpenOLT gRPC service (voltha-protos openolt.proto) over the PAI C API: the
-// agent VOLTHA's openolt adapter talks to, with a PAI driver in place of BAL.
+// agent VOLTHA's openolt adapter talks to, with a PAI driver in place of the
+// chip SDK.
 //
 // SPDX-License-Identifier: Apache-2.0
 #pragma once

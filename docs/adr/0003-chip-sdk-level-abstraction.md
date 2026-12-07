@@ -1,4 +1,4 @@
-# ADR 0003: BAL-level abstraction
+# ADR 0003: Chip-SDK-level abstraction
 
 Status: accepted
 
@@ -10,9 +10,10 @@ Three levels were considered:
    and DBA. Maximum control, but every chip's firmware split differs, so the
    interface would either be lowest-common-denominator or full of vendor
    escapes.
-2. BAL level: the chip SDK runs activation, ranging, PLOAM, DBA and key
-   exchange; the host manages objects and reacts to events. This is how
-   Broadcom BAL and the OpenOLT agent are structured.
+2. Chip SDK level: the chip SDK runs activation, ranging, PLOAM, DBA and
+   key exchange; the host manages objects and reacts to events. This is
+   the split behind the OpenOLT agent's southbound and the PON chip SDKs
+   it is built on.
 3. Service level (TR-385 YANG): too high; it already exists as a northbound
    model and belongs above PAI.
 

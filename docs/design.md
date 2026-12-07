@@ -15,13 +15,14 @@ written against PAI can drive any chip whose vendor ships a PAI driver.
   conformance suite.
 
 Non-goals: the forwarding side of the OLT (NNI, bridging, ACLs, policing),
-which belongs to SAI (PAI describes only which frames ride which GEM port; see
-[sai-mapping.md](sai-mapping.md)), and EPON MPCP.
+which belongs to SAI's core API (PAI describes only which frames ride which
+GEM port; see [sai-mapping.md](sai-mapping.md)); OLT management above the
+chip, the level of SAI's experimental PON API; and EPON MPCP.
 
 ## Abstraction level
 
-PAI sits at the level of Broadcom BAL / the OpenOLT agent's southbound, not at
-the register or firmware-message level. Below the line, the driver owns:
+PAI sits at the level of a PON chip SDK, the OpenOLT agent's southbound, not
+at the register or firmware-message level. Below the line, the driver owns:
 
 - the ONU activation state machine (serial number acquisition,
   Assign_ONU-ID, ranging and EqD, Registration / password check),
@@ -36,7 +37,7 @@ exception: PAI exposes a raw OMCI channel per ONU because OMCI is end-to-end
 between the OLT management plane (or a vOMCI function, TR-451) and the ONU;
 the chip only transports it.
 
-See [ADR 0003](adr/0003-bal-level-abstraction.md) for the alternatives.
+See [ADR 0003](adr/0003-chip-sdk-level-abstraction.md) for the alternatives.
 
 ## Layers
 
@@ -406,7 +407,7 @@ notifications; the conformance specification defines both.
 ## OpenOLT agent
 
 `adapters/openolt` puts PAI under VOLTHA: `pai-openolt-agent` implements the
-OpenOLT gRPC service (the API VOLTHA's openolt adapter speaks to a BAL-based
+OpenOLT gRPC service (the API VOLTHA's openolt adapter speaks to an OLT's
 agent) with the C API as its only dependency on PAI. Tech profile objects
 become DBA profiles, T-CONTs and GEM ports; OpenOLT flows become PAI flows;
 PAI notifications become indications. What OpenOLT expects from the OLT's

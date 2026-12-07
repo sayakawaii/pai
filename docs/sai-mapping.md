@@ -2,7 +2,9 @@
 
 PAI describes the PON side of an OLT; the Ethernet switch behind it (NNI
 ports, bridging, VLAN stacking, ACLs, policers, traps) is described with
-[SAI](https://github.com/opencomputeproject/SAI). An OLT application, or an
+[SAI](https://github.com/opencomputeproject/SAI)'s core API. SAI's
+experimental PON API is a different layer, a model of a whole managed OLT;
+see [below](#sais-experimental-pon-api). An OLT application, or an
 adapter that exposes the whole OLT as one SAI switch, programs both and ties
 them together through two things: the PON port's SAI port and each GEM port's
 SAI bridge port.
@@ -121,3 +123,41 @@ refused with `NOT_SUPPORTED`; it is never widened.
 - After a warm restart the application replays flows like any other object;
   identical rules get their old IDs back, and a rule with the same classifier
   but a different action replaces the restored one.
+
+## SAI's experimental PON API
+
+SAI 1.19 adds an experimental extension API, `SAI_API_PON`
+(`experimental/saiexperimentalpon.h`, `third_party/sai`). It models a whole
+managed OLT: a controller, OLT interfaces, ONUs, services with their T-CONTs
+and GEM ports, protection groups, firmware, and ONU configuration as objects
+modelled on G.988 managed entities, which the implementation turns into OMCI
+itself. Configuration, state and counters are separate object types, and
+objects refer to each other by name or serial number rather than by object
+ID. There is no PON switch type, and no attribute ties a PON object to a SAI
+port or bridge port.
+
+That is the level of an OLT management system, above PAI, not the level of
+a PON MAC:
+
+| Concern | PAI | SAI experimental PON |
+| --- | --- | --- |
+| Scope | one PON MAC chip | an OLT with its ONUs and their services |
+| Hierarchy | parent object ID on create, removal rules | flat objects joined by name |
+| ONU activation | state machine, discovery and activation events, authentication mode | ONU state read back |
+| OMCI | raw channel per ONU, owned by the application | owned by the implementation, configured through profile objects |
+| Technology | GPON, XG-PON, XGS-PON, NG-PON2 per PON port, TWDM channels | not modelled |
+| Events | typed notifications (ONU, alarms, protection, packets) | one generic state-change notification |
+| Protection | Type-B within the chip, G.808.1 commands | between OLTs |
+| Switch binding | PON port's SAI port, GEM port's SAI bridge port | none |
+| Host path | traps, lifted and injected frames | one `HOSTIF` trap type for PON control traffic |
+
+So the two stack rather than compete: an implementation of the SAI PON API
+can run on PAI for the PON MAC (activation, T-CONTs, GEM ports, DBA, the OMCI
+channel) with an OMCI engine of its own on top, and on SAI's core API for the
+switch. The other way round does not work; the PON API has no discovery,
+raw OMCI, technology or per-ONU alarms for PAI to drive.
+
+PAI keeps its own names and model while that API is experimental. What would
+let the two meet cleanly is on SAI's side: object-ID references between PON
+objects, a link from PON and GEM port objects to SAI ports and bridge ports,
+a technology attribute, and typed discovery and alarm notifications.

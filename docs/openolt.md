@@ -3,7 +3,7 @@
 `pai-openolt-agent` serves the OpenOLT gRPC API
 ([voltha-protos](https://github.com/opencord/voltha-protos) `openolt.proto`)
 on top of any PAI driver, so VOLTHA's openolt adapter can manage a PAI chip
-the way it manages a Broadcom BAL OLT. It talks to PAI only through the C
+the way it manages any other OpenOLT OLT. It talks to PAI only through the C
 API (`pai.h`); it is an ordinary PAI application.
 
 ```sh

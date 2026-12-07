@@ -2,9 +2,10 @@
 
 A vendor-neutral programming interface for PON OLT chips, in the spirit of
 [SAI](https://github.com/opencomputeproject/SAI) for switch ASICs. Covers the
-ITU-T family (GPON, XG-PON, XGS-PON, NG-PON2) at the abstraction level of
-Broadcom BAL / OpenOLT: the driver runs activation, ranging, PLOAM, DBA and
-key exchange; the application manages objects and reacts to events.
+ITU-T family (GPON, XG-PON, XGS-PON, NG-PON2) at the level of a PON chip
+SDK, the OpenOLT agent's southbound: the driver runs activation, ranging,
+PLOAM, DBA and key exchange; the application manages objects and reacts to
+events.
 
 - Northbound: C++26 module `pai` with coroutines (`import pai;`), and a C
   API ([`pai.h`](include/pai/pai.h), `libpai_c`) over it for Go, Python and

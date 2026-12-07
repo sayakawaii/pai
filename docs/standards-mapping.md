@@ -82,4 +82,4 @@ of the standard recognizes the objects.
 | PAI | Reference | Notes |
 | --- | --- | --- |
 | Object/attribute model, create/remove/set/get, bulk, capability query, custom range | SAI (OCP) | Same paradigm, PON objects. |
-| Abstraction level | Broadcom BAL, OpenOLT agent (Apache-2.0) | Activation and DBA below the line, OMCI passed through. |
+| Abstraction level | OpenOLT agent southbound (ONF, Apache-2.0) | Activation and DBA below the line, OMCI passed through. |
