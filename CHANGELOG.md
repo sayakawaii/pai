@@ -13,6 +13,10 @@ ABI ([ABI policy](docs/abi-policy.md)).
   security policy, code of conduct, NOTICE.
 - Certification: lab test bed and claim process, versioned report schema
   ([certification](docs/certification.md)).
+- OpenOLT agent: `CollectStatistics`, `GetPonPortStatistics`,
+  `GetNniPortStatistics` (SAI port counters) and `GetAllocIdStatistics`.
+- vpai: the Kafka transport resolves the log end when it reopens, so replies
+  are not lost across a warm restart.
 - Documentation: PAI placed against SAI's experimental PON API
   ([SAI mapping](docs/sai-mapping.md)).
 

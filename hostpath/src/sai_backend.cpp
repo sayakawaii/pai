@@ -258,6 +258,61 @@ uint64_t SaiSwitch::port_by_lane(uint32_t lane) const {
     return 0;
 }
 
+bool SaiSwitch::port_counters(uint64_t port, PortCounters& out) const {
+    auto* api = query<sai_port_api_t>(*this, SAI_API_PORT);
+    if (!api || !api->get_port_stats) return false;
+    out = {};
+    const std::pair<sai_port_stat_t, uint64_t*> map[] = {
+        {SAI_PORT_STAT_IF_IN_OCTETS, &out.in_octets},
+        {SAI_PORT_STAT_IF_IN_UCAST_PKTS, &out.in_ucast},
+        {SAI_PORT_STAT_IF_IN_MULTICAST_PKTS, &out.in_mcast},
+        {SAI_PORT_STAT_IF_IN_BROADCAST_PKTS, &out.in_bcast},
+        {SAI_PORT_STAT_IF_IN_ERRORS, &out.in_errors},
+        {SAI_PORT_STAT_IF_IN_DISCARDS, &out.in_discards},
+        {SAI_PORT_STAT_IF_OUT_OCTETS, &out.out_octets},
+        {SAI_PORT_STAT_IF_OUT_UCAST_PKTS, &out.out_ucast},
+        {SAI_PORT_STAT_IF_OUT_MULTICAST_PKTS, &out.out_mcast},
+        {SAI_PORT_STAT_IF_OUT_BROADCAST_PKTS, &out.out_bcast},
+        {SAI_PORT_STAT_IF_OUT_ERRORS, &out.out_errors},
+        {SAI_PORT_STAT_IF_OUT_DISCARDS, &out.out_discards},
+        {SAI_PORT_STAT_ETHER_STATS_CRC_ALIGN_ERRORS, &out.crc_align_errors},
+        {SAI_PORT_STAT_ETHER_STATS_UNDERSIZE_PKTS, &out.undersize},
+        {SAI_PORT_STAT_ETHER_STATS_OVERSIZE_PKTS, &out.oversize},
+        {SAI_PORT_STAT_ETHER_IN_PKTS_64_OCTETS, &out.in_sizes[0]},
+        {SAI_PORT_STAT_ETHER_IN_PKTS_65_TO_127_OCTETS, &out.in_sizes[1]},
+        {SAI_PORT_STAT_ETHER_IN_PKTS_128_TO_255_OCTETS, &out.in_sizes[2]},
+        {SAI_PORT_STAT_ETHER_IN_PKTS_256_TO_511_OCTETS, &out.in_sizes[3]},
+        {SAI_PORT_STAT_ETHER_IN_PKTS_512_TO_1023_OCTETS, &out.in_sizes[4]},
+        {SAI_PORT_STAT_ETHER_IN_PKTS_1024_TO_1518_OCTETS, &out.in_sizes[5]},
+        {SAI_PORT_STAT_ETHER_IN_PKTS_1519_TO_2047_OCTETS, &out.in_sizes[6]},
+        {SAI_PORT_STAT_ETHER_IN_PKTS_2048_TO_4095_OCTETS, &out.in_sizes[7]},
+        {SAI_PORT_STAT_ETHER_IN_PKTS_4096_TO_9216_OCTETS, &out.in_sizes[8]},
+        {SAI_PORT_STAT_ETHER_IN_PKTS_9217_TO_16383_OCTETS, &out.in_sizes[9]},
+        {SAI_PORT_STAT_ETHER_OUT_PKTS_64_OCTETS, &out.out_sizes[0]},
+        {SAI_PORT_STAT_ETHER_OUT_PKTS_65_TO_127_OCTETS, &out.out_sizes[1]},
+        {SAI_PORT_STAT_ETHER_OUT_PKTS_128_TO_255_OCTETS, &out.out_sizes[2]},
+        {SAI_PORT_STAT_ETHER_OUT_PKTS_256_TO_511_OCTETS, &out.out_sizes[3]},
+        {SAI_PORT_STAT_ETHER_OUT_PKTS_512_TO_1023_OCTETS, &out.out_sizes[4]},
+        {SAI_PORT_STAT_ETHER_OUT_PKTS_1024_TO_1518_OCTETS, &out.out_sizes[5]},
+        {SAI_PORT_STAT_ETHER_OUT_PKTS_1519_TO_2047_OCTETS, &out.out_sizes[6]},
+        {SAI_PORT_STAT_ETHER_OUT_PKTS_2048_TO_4095_OCTETS, &out.out_sizes[7]},
+        {SAI_PORT_STAT_ETHER_OUT_PKTS_4096_TO_9216_OCTETS, &out.out_sizes[8]},
+        {SAI_PORT_STAT_ETHER_OUT_PKTS_9217_TO_16383_OCTETS, &out.out_sizes[9]},
+    };
+    // One at a time: a switch rejects the whole request for one counter it
+    // does not keep.
+    bool any = false;
+    for (const auto& [id, dst] : map) {
+        const sai_stat_id_t sid = id;
+        uint64_t v = 0;
+        if (api->get_port_stats(port, 1, &sid, &v) == SAI_STATUS_SUCCESS) {
+            *dst = v;
+            any = true;
+        }
+    }
+    return any;
+}
+
 SaiBackend::SaiBackend(SaiSwitch& sw, Config config) : sw_(sw), cfg_(std::move(config)) {}
 
 SaiBackend::~SaiBackend() { stop(); }

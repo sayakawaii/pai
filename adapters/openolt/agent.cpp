@@ -125,6 +125,15 @@ void set_sn(oo::SerialNumber* out, const pai_serial_number_t& sn) {
 
 const char* on_off(bool raised) { return raised ? "on" : "off"; }
 
+uint32_t now_s() {
+    return static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+// Port numbers the adapter gives OLT interfaces.
+uint32_t nni_port_no(uint32_t intf) { return (1u << 24) | intf; }
+uint32_t pon_port_no(uint32_t intf) { return (2u << 28) | intf; }
+
 // Upstream T-CONT of one tech profile instance on one UNI.
 struct TpKey {
     uint32_t intf, onu, uni, tp;
@@ -285,6 +294,7 @@ struct Agent::Impl {
     std::unique_ptr<hostpath::SaiBackend> sai_backend;
     std::unique_ptr<hostpath::PonBackend> pon_backend;
     std::unique_ptr<hostpath::HostPath> host;
+    std::map<uint32_t, uint64_t> nni_ports;  // OpenOLT NNI intf -> SAI port
     bool subscriber_switch = false;
     std::map<uint32_t, std::set<uint16_t>> internal_tags;  // in use, per PON intf
     std::map<FlowKey, TrapRec> traps;
@@ -373,6 +383,96 @@ struct Agent::Impl {
     }
 
     pai_object_id_t pon(uint32_t intf) const { return intf < pons.size() ? pons[intf] : PAI_NULL_OBJECT_ID; }
+
+    // A PON port's PHY and OMCI counters, with frames and bytes summed over
+    // the GEM ports on it.
+    pai_status_t pon_port_stats(uint32_t intf, ::common::PortStatistics* out) {
+        static const pai_stat_id_t ids[] = {PAI_PON_PORT_STAT_US_BIP_ERRORS, PAI_PON_PORT_STAT_US_BITS,
+                                            PAI_PON_PORT_STAT_OMCI_RX, PAI_PON_PORT_STAT_OMCI_TX};
+        uint64_t v[std::size(ids)]{};
+        if (auto rc = stats(pon(intf), std::size(ids), ids, v); rc != PAI_STATUS_SUCCESS) return rc;
+        static const pai_stat_id_t gem_ids[] = {PAI_GEM_PORT_STAT_US_FRAMES, PAI_GEM_PORT_STAT_US_BYTES,
+                                                PAI_GEM_PORT_STAT_DS_FRAMES, PAI_GEM_PORT_STAT_DS_BYTES};
+        uint64_t sum[std::size(gem_ids)]{};
+        auto add = [&](pai_object_id_t gem) {
+            uint64_t g[std::size(gem_ids)]{};
+            auto rc = stats(gem, std::size(gem_ids), gem_ids, g);
+            for (std::size_t i = 0; i < std::size(g); ++i) sum[i] += g[i];
+            return rc;
+        };
+        for (const auto& [k, gem] : gems)
+            if (k.first == intf && gem.oid)
+                if (auto rc = add(gem.oid); rc != PAI_STATUS_SUCCESS) return rc;
+        for (const auto& [k, oid] : mcast_gems)
+            if (k.first == intf)
+                if (auto rc = add(oid); rc != PAI_STATUS_SUCCESS) return rc;
+        out->set_intf_id(pon_port_no(intf));
+        out->set_rx_frames(sum[0]);
+        out->set_rxgem(sum[0]);
+        out->set_rx_bytes(sum[1]);
+        out->set_tx_frames(sum[2]);
+        out->set_txgem(sum[2]);
+        out->set_tx_bytes(sum[3]);
+        out->set_bip_errors(v[0]);
+        out->set_bip_units(v[1]);
+        out->set_rxomci(v[2]);
+        out->set_txomci(v[3]);
+        out->set_timestamp(now_s());
+        return PAI_STATUS_SUCCESS;
+    }
+
+    // An NNI's counters from its switch port; false without one.
+    bool nni_port_stats(uint32_t intf, ::common::PortStatistics* out) {
+#ifdef PAI_HOSTPATH_HAS_SAI
+        auto it = nni_ports.find(intf);
+        hostpath::PortCounters c;
+        if (!sai_switch || it == nni_ports.end() || !sai_switch->port_counters(it->second, c)) return false;
+        out->set_intf_id(nni_port_no(intf));
+        out->set_rx_bytes(c.in_octets);
+        out->set_rx_ucast_frames(c.in_ucast);
+        out->set_rx_mcast_frames(c.in_mcast);
+        out->set_rx_bcast_frames(c.in_bcast);
+        out->set_rx_frames(c.in_ucast + c.in_mcast + c.in_bcast);
+        out->set_rx_error_frames(c.in_errors);
+        out->set_rx_discarded_frames(c.in_discards);
+        out->set_rx_crc_errors(c.crc_align_errors);
+        out->set_rxundersizepackets(c.undersize);
+        out->set_rxoversizepackets(c.oversize);
+        out->set_tx_bytes(c.out_octets);
+        out->set_tx_ucast_frames(c.out_ucast);
+        out->set_tx_mcast_frames(c.out_mcast);
+        out->set_tx_bcast_frames(c.out_bcast);
+        out->set_tx_frames(c.out_ucast + c.out_mcast + c.out_bcast);
+        out->set_tx_error_frames(c.out_errors);
+        out->set_txdroppedtotal(c.out_discards);
+        out->set_rx_frames_64(c.in_sizes[0]);
+        out->set_rx_frames_65_127(c.in_sizes[1]);
+        out->set_rx_frames_128_255(c.in_sizes[2]);
+        out->set_rx_frames_256_511(c.in_sizes[3]);
+        out->set_rx_frames_512_1023(c.in_sizes[4]);
+        out->set_rx_frames_1024_1518(c.in_sizes[5]);
+        out->set_rx_frames_1519_2047(c.in_sizes[6]);
+        out->set_rx_frames_2048_4095(c.in_sizes[7]);
+        out->set_rx_frames_4096_9216(c.in_sizes[8]);
+        out->set_rx_frames_9217_16383(c.in_sizes[9]);
+        out->set_tx_frames_64(c.out_sizes[0]);
+        out->set_tx_frames_65_127(c.out_sizes[1]);
+        out->set_tx_frames_128_255(c.out_sizes[2]);
+        out->set_tx_frames_256_511(c.out_sizes[3]);
+        out->set_tx_frames_512_1023(c.out_sizes[4]);
+        out->set_tx_frames_1024_1518(c.out_sizes[5]);
+        out->set_tx_frames_1519_2047(c.out_sizes[6]);
+        out->set_tx_frames_2048_4095(c.out_sizes[7]);
+        out->set_tx_frames_4096_9216(c.out_sizes[8]);
+        out->set_tx_frames_9217_16383(c.out_sizes[9]);
+        out->set_timestamp(now_s());
+        return true;
+#else
+        (void)intf;
+        (void)out;
+        return false;
+#endif
+    }
 
     OnuRec* onu(uint32_t intf, uint32_t id) {
         auto it = onus.find({intf, id});
@@ -875,6 +975,7 @@ std::unique_ptr<Agent> Agent::create(const Options& options, std::string* error)
                 return nullptr;
             }
             cfg.uplinks[n.intf] = {port, n.netdev.empty() ? "nni" + std::to_string(n.intf) : n.netdev};
+            s->nni_ports[n.intf] = port;
         }
         if (s->subscriber_switch) {
             for (const auto& p : s->opt.sai.pon) {
@@ -1105,6 +1206,40 @@ Status Agent::GetPonInterfaceInfo(Ctx*, const oo::Interface* in, oo::PonIntfInfo
     else
         out->set_state(oo::PonIntfInfo::INACTIVE);
     out->set_los(a[0].value.booldata && a[1].value.u32 != PAI_OPER_STATUS_UP ? oo::ON : oo::OFF);
+    return Status::OK;
+}
+
+// --- Statistics ----------------------------------------------------------
+
+Status Agent::CollectStatistics(Ctx*, const Empty*, Empty*) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    for (uint32_t i = 0; i < s.pons.size(); ++i) {
+        oo::Indication ind;
+        if (auto rc = s.pon_port_stats(i, ind.mutable_port_stats()); rc != PAI_STATUS_SUCCESS)
+            return to_status(rc, "PON " + std::to_string(i) + " statistics");
+        s.push(std::move(ind));
+    }
+    for (const auto& [intf, port] : s.nni_ports) {
+        oo::Indication ind;
+        if (s.nni_port_stats(intf, ind.mutable_port_stats())) s.push(std::move(ind));
+    }
+    return Status::OK;
+}
+
+Status Agent::GetPonPortStatistics(Ctx*, const oo::Interface* in, ::common::PortStatistics* out) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    if (!s.pon(in->intf_id())) return not_found("PON interface " + std::to_string(in->intf_id()));
+    return to_status(s.pon_port_stats(in->intf_id(), out), "PON statistics");
+}
+
+Status Agent::GetNniPortStatistics(Ctx*, const oo::Interface* in, ::common::PortStatistics* out) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    if (s.nni_ports.empty())
+        return Status(StatusCode::UNIMPLEMENTED, "NNI statistics are the switch's; no switch port configured");
+    if (!s.nni_port_stats(in->intf_id(), out)) return not_found("NNI interface " + std::to_string(in->intf_id()));
     return Status::OK;
 }
 
@@ -1346,6 +1481,28 @@ Status Agent::GetGemPortStatistics(Ctx*, const oo::OnuPacket* in, oo::GemPortSta
     out->set_tx_bytes(v[3]);
     out->set_timestamp(static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count()));
+    return Status::OK;
+}
+
+Status Agent::GetAllocIdStatistics(Ctx*, const oo::OnuPacket* in, oo::OnuAllocIdStatistics* out) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    auto t = std::find_if(s.tconts.begin(), s.tconts.end(), [&](const auto& kv) {
+        return kv.first.intf == in->intf_id() && kv.second.alloc_id == in->alloc_id();
+    });
+    if (t == s.tconts.end()) return not_found("alloc ID " + std::to_string(in->alloc_id()));
+    static const pai_stat_id_t id = PAI_GEM_PORT_STAT_US_BYTES;
+    uint64_t bytes = 0;
+    for (const auto& [k, gem] : s.gems) {
+        if (gem.tp != t->first || !gem.oid) continue;
+        uint64_t v = 0;
+        if (auto rc = s.stats(gem.oid, 1, &id, &v); rc != PAI_STATUS_SUCCESS)
+            return to_status(rc, "GEM port " + std::to_string(k.second) + " statistics");
+        bytes += v;
+    }
+    out->set_intfid(in->intf_id());
+    out->set_allocid(in->alloc_id());
+    out->set_rxbytes(bytes);
     return Status::OK;
 }
 

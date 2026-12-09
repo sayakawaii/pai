@@ -67,15 +67,26 @@ untouched.
 | `CreateTrafficQueues` | per GEM port ID: a bidirectional GEM port under the tech profile instance's T-CONT, `aes_encryption` = `ENCRYPTED`. The adapter may set up a downstream flow first; GEM ports and flows that arrive before their T-CONT are kept and created with it |
 | `RemoveTrafficQueues` | remove the GEM port once both directions are gone (FAILED_PRECONDITION while flows remain) |
 | `GetGemPortStatistics` | GEM port counters |
+| `GetAllocIdStatistics` | upstream bytes of the GEM ports on the T-CONT with that Alloc-ID |
+| `GetPonPortStatistics` | PON port BIP-8 errors and bits, OMCI received and sent; frames and bytes summed over its GEM ports (rx upstream, tx downstream, multicast GEM ports included) |
+| `GetNniPortStatistics` | the NNI's SAI port counters (RFC 2863 interface, RFC 2819 etherStats and frame-length buckets); UNIMPLEMENTED without `--sai-nni` |
+| `CollectStatistics` | one `port_stats` indication per PON port and per NNI with a SAI port, as the two calls above report them |
 | `FlowAdd` / `FlowRemove` | PAI flows on the GEM port, or host-path traps, below |
 | `OnuPacketOut` | host path to the GEM port (`pai_packet_send`); NOT_FOUND for an unknown GEM port, INVALID_ARGUMENT if it belongs to another ONU |
 | `UplinkPacketOut` | host path to the NNI's SAI port (its hostif netdev); NOT_FOUND for an NNI not given with `--sai-nni` |
 | `PerformGroupOperation` / `DeleteGroup` | multicast group members: per PON interface its multicast GEM port (below); EPON members are UNIMPLEMENTED |
 
-Not implemented (gRPC UNIMPLEMENTED): `UplinkPacketOut` without a SAI
-switch, `CollectStatistics`, NNI statistics,
-`GetExtValue` and the other optional calls. The NNI belongs to the switch
-side (SAI), which PAI does not cover.
+`PortStatistics.intf_id` is the adapter's port number for the interface
+(NNI `1 << 24 | intf_id`, PON `2 << 28 | intf_id`), as the adapter reads it.
+
+Not implemented (gRPC UNIMPLEMENTED): `UplinkPacketOut` and NNI statistics
+without a SAI switch; `GetPonRxPower` (PAI has no OLT receive power
+measurement); `GetLogicalOnuDistance*` and `GetExtValue` (PAI reports EqD
+but not the zero-distance reference it is taken against); `OnuItuPonAlarmSet`;
+`DisableOnu` / `EnableOnu` / `DisableOnuSerialNumber` /
+`EnableOnuSerialNumber` (G.9807.1 Disable_Serial_Number is not in the PAI
+API yet). The NNI belongs to the switch side (SAI), which PAI does not
+cover.
 
 ## Indications
 

@@ -27,6 +27,17 @@
 
 namespace pai::hostpath {
 
+// Ethernet port counters (RFC 2863 interfaces, RFC 2819 etherStats); a
+// counter the switch does not keep reads 0.
+struct PortCounters {
+    uint64_t in_octets = 0, in_ucast = 0, in_mcast = 0, in_bcast = 0, in_errors = 0, in_discards = 0;
+    uint64_t out_octets = 0, out_ucast = 0, out_mcast = 0, out_bcast = 0, out_errors = 0, out_discards = 0;
+    uint64_t crc_align_errors = 0, undersize = 0, oversize = 0;
+    // Frames by length: 64, 65-127, 128-255, 256-511, 512-1023, 1024-1518,
+    // 1519-2047, 2048-4095, 4096-9216, 9217-16383 octets.
+    uint64_t in_sizes[10] = {}, out_sizes[10] = {};
+};
+
 class SaiSwitch {
 public:
     struct Options {
@@ -48,6 +59,8 @@ public:
     std::vector<uint32_t> lanes(uint64_t port) const;
     // The port whose lanes include `lane`, 0 if none.
     uint64_t port_by_lane(uint32_t lane) const;
+    // The port's counters; false if the switch has no port statistics.
+    bool port_counters(uint64_t port, PortCounters& out) const;
 
 private:
     SaiSwitch() = default;

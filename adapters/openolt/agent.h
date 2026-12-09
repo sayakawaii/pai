@@ -75,6 +75,12 @@ public:
     ::grpc::Status EnablePonIf(Ctx*, const ::openolt::Interface*, Empty*) override;
     ::grpc::Status DisablePonIf(Ctx*, const ::openolt::Interface*, Empty*) override;
     ::grpc::Status GetPonInterfaceInfo(Ctx*, const ::openolt::Interface*, ::openolt::PonIntfInfo*) override;
+    // Statistics. PortStatistics.intf_id is the adapter's port number
+    // (NNI: 1 << 24 | intf, PON: 2 << 28 | intf). NNI counters are the
+    // switch's and need sai.nni.
+    ::grpc::Status CollectStatistics(Ctx*, const Empty*, Empty*) override;
+    ::grpc::Status GetPonPortStatistics(Ctx*, const ::openolt::Interface*, ::common::PortStatistics*) override;
+    ::grpc::Status GetNniPortStatistics(Ctx*, const ::openolt::Interface*, ::common::PortStatistics*) override;
 
     ::grpc::Status ActivateOnu(Ctx*, const ::openolt::Onu*, Empty*) override;
     ::grpc::Status DeactivateOnu(Ctx*, const ::openolt::Onu*, Empty*) override;
@@ -88,6 +94,8 @@ public:
     ::grpc::Status CreateTrafficQueues(Ctx*, const ::tech_profile::TrafficQueues*, Empty*) override;
     ::grpc::Status RemoveTrafficQueues(Ctx*, const ::tech_profile::TrafficQueues*, Empty*) override;
     ::grpc::Status GetGemPortStatistics(Ctx*, const ::openolt::OnuPacket*, ::openolt::GemPortStatistics*) override;
+    // Upstream bytes of the GEM ports on the T-CONT of alloc_id.
+    ::grpc::Status GetAllocIdStatistics(Ctx*, const ::openolt::OnuPacket*, ::openolt::OnuAllocIdStatistics*) override;
 
     ::grpc::Status OnuPacketOut(Ctx*, const ::openolt::OnuPacket*, Empty*) override;
     ::grpc::Status UplinkPacketOut(Ctx*, const ::openolt::UplinkPacket*, Empty*) override;

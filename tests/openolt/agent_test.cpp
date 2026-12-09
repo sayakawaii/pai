@@ -536,6 +536,35 @@ TEST_F(OpenOlt, TrapFlowsLiftFramesAndPacketOutReachesTheGemPort) {
     oo::GemPortStatistics gs;
     ASSERT_TRUE(call(&oo::Openolt::Stub::GetGemPortStatistics, out, &gs).ok());
     EXPECT_EQ(gs.tx_packets(), 1u);
+
+    // The PON port sums its GEM ports; the T-CONT's upstream bytes are its GEM port's.
+    oo::Interface pon;
+    pon.set_intf_id(0);
+    common::PortStatistics ps;
+    auto pst = call(&oo::Openolt::Stub::GetPonPortStatistics, pon, &ps);
+    ASSERT_TRUE(pst.ok()) << pst.error_message();
+    EXPECT_EQ(ps.intf_id(), 2u << 28);
+    EXPECT_EQ(ps.tx_frames(), gs.tx_packets());
+    EXPECT_EQ(ps.tx_bytes(), gs.tx_bytes());
+    EXPECT_EQ(ps.rx_bytes(), gs.rx_bytes());
+    oo::OnuPacket aq;
+    aq.set_intf_id(0);
+    aq.set_alloc_id(alloc);
+    oo::OnuAllocIdStatistics as;
+    ASSERT_TRUE(call(&oo::Openolt::Stub::GetAllocIdStatistics, aq, &as).ok());
+    EXPECT_EQ(as.allocid(), alloc);
+    EXPECT_EQ(as.rxbytes(), gs.rx_bytes());
+    aq.set_alloc_id(alloc + 1);
+    EXPECT_EQ(call(&oo::Openolt::Stub::GetAllocIdStatistics, aq, &as).error_code(), grpc::StatusCode::NOT_FOUND);
+    // Without a switch there are no NNI counters.
+    oo::Interface nni_if;
+    EXPECT_EQ(call(&oo::Openolt::Stub::GetNniPortStatistics, nni_if, &ps).error_code(),
+              grpc::StatusCode::UNIMPLEMENTED);
+    ASSERT_TRUE(call(&oo::Openolt::Stub::CollectStatistics, oo::Empty{}).ok());
+    auto ind = next([](auto& i) { return i.has_port_stats(); });
+    ASSERT_TRUE(ind);
+    EXPECT_EQ(ind->port_stats().intf_id(), 2u << 28);
+    EXPECT_EQ(ind->port_stats().tx_frames(), 1u);
     out.set_onu_id(2);
     EXPECT_EQ(call(&oo::Openolt::Stub::OnuPacketOut, out).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
     out.set_gemport_id(gem + 1);

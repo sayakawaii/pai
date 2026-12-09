@@ -214,6 +214,22 @@ TEST_F(SaiBackendTest, UplinkTrapLiftsWhatItMatchesAndPacketOutLeavesOnThePort) 
     EXPECT_TRUE(packets(1, 500).empty());
 }
 
+TEST_F(SaiBackendTest, PortCountersCountFramesIn) {
+    const auto up = sw_->port_by_lane(kUplinkLane);
+    PortCounters before, after;
+    ASSERT_TRUE(sw_->port_counters(up, before));
+    for (int i = 0; i < 5; ++i) uplink_->send(frame({10}, 0x0806));
+    bool counted = false;
+    for (int i = 0; i < 40 && !counted; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        ASSERT_TRUE(sw_->port_counters(up, after));
+        counted = after.in_octets > before.in_octets;
+    }
+    EXPECT_TRUE(counted);
+    EXPECT_GT(after.in_ucast + after.in_mcast + after.in_bcast, before.in_ucast + before.in_mcast + before.in_bcast);
+    EXPECT_FALSE(sw_->port_counters(0, after));
+}
+
 TEST_F(SaiBackendTest, SubscriberFramesResolveByLineVidOrInternalTag) {
     // 1:1: line VID 101 is GEM port 3's. N:1: GEM ports 4 and 5 share line
     // VID 200 and the PON MAC tags them 4001 and 4002 towards the switch.
