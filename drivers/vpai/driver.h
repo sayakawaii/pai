@@ -265,6 +265,7 @@ struct Settings {
     std::string state_path;          // warm restart state file
     int reconcile_window_ms = 60000;  // 0 = only an explicit reconcile_end
     bool omci_binary = false;         // omci.format=g988: G.988 baseline towards the application
+    bool trace = false;               // trace=1: why operational ONUs drop, on stderr
 };
 
 class Driver {

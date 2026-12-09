@@ -163,7 +163,7 @@ if [[ "$CLIENT" == conformance ]]; then
   echo "running pai-conformance on vpai over Kafka, olt-1 with $ONUS ONUs over $PONS PONs, network $NETWORK"
   docker run --rm --network "$NETWORK" -u "$(id -u):$(id -g)" -v "$REPO:/src" -w /src \
     -e PAI_DRIVER_PATH="/src/$BUILD_DIR/drivers/vpai" \
-    -e PAI_CONFORMANCE_CONFIG="transport=kafka,brokers=redpanda:9092,olt_id=olt-1,max_pon_ports=32,omci.format=g988" \
+    -e PAI_CONFORMANCE_CONFIG="transport=kafka,brokers=redpanda:9092,olt_id=olt-1,max_pon_ports=32,omci.format=g988,trace=1" \
     -e PAI_CONFORMANCE_FIXTURE="/src/$BUILD_DIR/fixtures/command/libpai_fixture_command.so" \
     -e PAI_CONFORMANCE_FIXTURE_CONFIG=script=/src/tests/fixture/onusim-bed \
     -e ONUSIM_REST=http://pai-onusim-1:7200 \

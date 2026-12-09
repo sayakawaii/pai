@@ -68,6 +68,7 @@ pai_status_t Driver::init(const pai_drv_init_t* init, pai_object_id_t* olt) {
     cfg_.step_retries = num("step_retries", 3);
     cfg_.discovery_holdoff_ms = num("discovery_holdoff_ms", 5000);
     cfg_.reconcile_window_ms = num(PAI_CONFIG_RECONCILE_WINDOW_MS, 60000);
+    cfg_.trace = num("trace", 0) != 0;
     if (auto it = opts_.find("omci.format"); it != opts_.end()) {
         if (it->second != "json" && it->second != "g988") return PAI_STATUS_INVALID_PARAMETER;
         cfg_.omci_binary = it->second == "g988";
@@ -1236,6 +1237,9 @@ void Driver::on_serial_number(PonObj& rx, const PloamFrame& f, Clock::time_point
     if (onu.step == Step::Active) {
         // An operational ONU restarting activation lost its downstream: treat
         // it as LOBi, then let the normal activation path bring it back.
+        if (cfg_.trace)
+            std::fprintf(stderr, "vpai: %s announced its serial number while operational\n",
+                         sn_to_string(onu.sn).c_str());
         lose_onu(pon, onu, false);
     }
     if (!onu.admin || onu.auth_blocked || onu.disabled || onu.step != Step::Idle) return;
@@ -1361,6 +1365,7 @@ void Driver::become_active(PonObj& pon, OnuObj& onu, Clock::time_point now) {
 
 void Driver::lose_onu(PonObj& pon, OnuObj& onu, bool send_deactivate) {
     const bool was_active = onu.step == Step::Active;
+    if (cfg_.trace && was_active) std::fprintf(stderr, "vpai: %s lost\n", sn_to_string(onu.sn).c_str());
     if (onu.step == Step::Tuning || onu.step == Step::TuneRanging) {
         const auto from = onu.tune_from;
         onu.tune_from = onu.tune_to = 0;
@@ -1565,6 +1570,11 @@ void Driver::timers(Clock::time_point now) {
                 if (now >= onu.next_probe) {
                     onu.missed = onu.last_rx < onu.last_probe ? onu.missed + 1 : 0;
                     if (onu.missed >= pon.los_threshold) {
+                        if (cfg_.trace)
+                            std::fprintf(stderr, "vpai: %s missed %d keepalives, last heard %lld ms ago\n",
+                                         sn_to_string(onu.sn).c_str(), onu.missed,
+                                         static_cast<long long>(
+                                             std::chrono::duration_cast<milliseconds>(now - onu.last_rx).count()));
                         lose_onu(pon, onu, true);
                         break;
                     }
