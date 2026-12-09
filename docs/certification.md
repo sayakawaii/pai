@@ -137,7 +137,7 @@ the description. The simulator offers LOS, power and upstream frames but no
 feeder cut, attenuation or ONU test modes, so those tests are skipped:
 
 ```text
-PAI conformance: PAI vpai virtual OLT (driver vpai 0.5.0)
+PAI conformance: PAI vpai virtual OLT (driver vpai 0.6.0)
   core          PASS       10 passed, 0 failed, 0 skipped
   alarms        PARTIAL    2 passed, 0 failed, 4 skipped
   flow          PASS       5 passed, 0 failed, 0 skipped

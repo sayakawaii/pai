@@ -65,7 +65,7 @@ suite (the Kafka end-to-end test adds what the simulator models):
 | `third_party/voltha-protos/` | OpenOLT protos, vendored unmodified (Apache-2.0) |
 | `tests/` | unit, conformance, package, e2e |
 | `examples/` | minimal C99 driver, C++ application, C and Python (ctypes) clients of the C API |
-| `docs/` | [driver spec](docs/spec.md), [design](docs/design.md), [object model](docs/object-model.md), [standards mapping](docs/standards-mapping.md), [SAI mapping](docs/sai-mapping.md), [OpenOLT agent](docs/openolt.md), [ABI policy](docs/abi-policy.md), [conformance](docs/conformance.md), [certification](docs/certification.md), [simulated ONUs](docs/simulator.md), [ADRs](docs/adr) |
+| `docs/` | [driver spec](docs/spec.md), [design](docs/design.md), [object model](docs/object-model.md), [standards mapping](docs/standards-mapping.md), [SAI mapping](docs/sai-mapping.md), [OpenOLT agent](docs/openolt.md), [ABI policy](docs/abi-policy.md), [conformance](docs/conformance.md), [certification](docs/certification.md), [demo](docs/demo.md), [simulated ONUs](docs/simulator.md), [ADRs](docs/adr) |
 
 ## Build
 
@@ -91,6 +91,10 @@ docker run --rm --cap-add NET_ADMIN --device /dev/net/tun -v "$PWD:/src" -w /src
 ```
 
 ## Try it
+
+`demo/run.sh` runs the whole story in about a minute: an application, the
+OpenOLT agent and the conformance suite on one driver, ending in a
+publishable claim ([demo](docs/demo.md)).
 
 ```sh
 # In-process loopback, 64 ONUs on 2 PONs, with OMCI MIB upload and a LOS / dying-gasp check

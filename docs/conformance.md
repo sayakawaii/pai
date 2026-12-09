@@ -95,7 +95,7 @@ need the others. `close` undoes whatever is still in effect.
 The summary is printed at the end of every run:
 
 ```text
-PAI conformance: PAI vpai virtual OLT (driver vpai 0.5.0)
+PAI conformance: PAI vpai virtual OLT (driver vpai 0.6.0)
   core          PASS       10 passed, 0 failed, 0 skipped
   alarms        PASS       6 passed, 0 failed, 0 skipped
   flow          PASS       5 passed, 0 failed, 0 skipped

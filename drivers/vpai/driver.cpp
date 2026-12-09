@@ -744,7 +744,7 @@ pai_status_t Driver::get_one(pai_object_id_t oid, pai_attribute_t& a) {
         case PAI_OLT_ATTR_OMCI_FORMAT:
             v.u32 = cfg_.omci_binary ? PAI_OMCI_FORMAT_G988_BINARY : PAI_OMCI_FORMAT_JSON;
             return PAI_STATUS_SUCCESS;
-        case PAI_OLT_ATTR_DRIVER_VERSION: put_chars(a, "0.5.0"); return PAI_STATUS_SUCCESS;
+        case PAI_OLT_ATTR_DRIVER_VERSION: put_chars(a, PAI_PROJECT_VERSION); return PAI_STATUS_SUCCESS;
         case PAI_OLT_ATTR_WARM_BOOT: v.booldata = warm_boot_; return PAI_STATUS_SUCCESS;
         case PAI_OLT_ATTR_RECONCILING: v.booldata = reconciling_; return PAI_STATUS_SUCCESS;
         case PAI_OLT_ATTR_MULTICAST_GEM: v.booldata = true; return PAI_STATUS_SUCCESS;

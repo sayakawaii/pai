@@ -40,6 +40,7 @@ set_target_properties(pai_drv_vpai PROPERTIES
 target_include_directories(pai_drv_vpai PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(pai_drv_vpai PRIVATE pai::drv_abi vpai_sim Threads::Threads)
 target_compile_options(pai_drv_vpai PRIVATE -Wall -Wextra)
+target_compile_definitions(pai_drv_vpai PRIVATE PAI_PROJECT_VERSION="${PROJECT_VERSION}")
 
 # Conformance fixture (include/pai/test/pai_fixture.h) driving vpai's test hooks.
 add_library(pai_fixture_vpai SHARED fixture.cpp)
