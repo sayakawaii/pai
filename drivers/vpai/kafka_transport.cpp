@@ -85,6 +85,10 @@ public:
             std::fprintf(stderr, "vpai: no topic %s on %s, packet path disabled\n", topic::kPacketUs.c_str(),
                          brokers_.c_str());
         }
+        // The first message to a topic without cached metadata waits for a
+        // lookup: after a warm restart that outlasts the keepalive LOS window.
+        if (custom.empty())
+            for (const auto* t : {&topic::kPloamDs, &topic::kOmciDs, &topic::kDbaGrants}) partition_count(*t);
         const auto rc = consumer_->assign(parts);
         RdKafka::TopicPartition::destroy(parts);
         if (rc != RdKafka::ERR_NO_ERROR) {
