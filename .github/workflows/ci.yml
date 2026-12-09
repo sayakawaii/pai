@@ -9,7 +9,31 @@ on:
 permissions:
   contents: write
 
+env:
+  BUILD: >-
+    docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" pai-dev sh -c
+    'cmake --preset dev && cmake --build --preset dev'
+
 jobs:
+  dco:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Every commit is signed off by its author (CONTRIBUTING.md)
+        run: |
+          fail=0
+          for c in $(git rev-list "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"); do
+            author="$(git log -1 --format='%an <%ae>' "$c")"
+            if ! git log -1 --format='%(trailers:key=Signed-off-by,valueonly)' "$c" | grep -qxF "$author"; then
+              echo "::error::$c is not signed off by $author"
+              fail=1
+            fi
+          done
+          exit $fail
+
   build:
     runs-on: ubuntu-24.04
     steps:
@@ -36,3 +60,70 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" pai-*.tar.gz --title "$GITHUB_REF_NAME" --generate-notes
+
+  # vpai over Kafka against pai-onusim: paictl on two OLTs, the OpenOLT
+  # client, and the conformance suite with the command fixture.
+  e2e:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t pai-dev -f docker/Dockerfile.dev docker
+      - run: eval "$BUILD"
+      - name: paictl, two OLTs
+        run: OLTS=2 ONUS=256 PONS=8 tests/e2e/run.sh
+      - name: OpenOLT client
+        run: CLIENT=openolt ONUS=256 PONS=8 tests/e2e/run.sh
+      - name: Conformance on the simulated test bed
+        run: |
+          CLIENT=conformance tests/e2e/run.sh
+          tools/conformance/pai-conformance-report build/dev/conformance-onusim.json -o conformance-onusim.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conformance-onusim
+          path: |
+            build/dev/conformance-onusim.json
+            conformance-onusim.md
+
+  # The host path's SAI backend against SONiC's virtual switch, and VOLTHA
+  # with ONOS, DHCP relay, IGMP proxy and multicast through it.
+  saivs:
+    runs-on: ubuntu-24.04
+    env:
+      SAIVS_IMAGE: ${{ vars.SAIVS_IMAGE || 'sonicdev-microsoft.azurecr.io:443/docker-sonic-vs:latest' }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t pai-dev -f docker/Dockerfile.dev docker
+      - run: eval "$BUILD"
+      - name: Build pai-saivs
+        run: docker build -t pai-saivs --build-arg SAIVS_IMAGE="$SAIVS_IMAGE" -f docker/Dockerfile.saivs docker
+      - name: SAI backend tests
+        run: |
+          docker run --rm --cap-add NET_ADMIN --device /dev/net/tun -v "$PWD:/src" -w /src pai-saivs \
+            build/dev/tests/pai_saivs_tests
+      - name: voltctl
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -sSfL -o "$HOME/.local/bin/voltctl" \
+            https://github.com/opencord/voltctl/releases/download/v1.11.15/voltctl-1.11.15-linux-amd64
+          chmod +x "$HOME/.local/bin/voltctl"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: VOLTHA with ONOS, uplink switch and N:1 VLANs
+        run: N1=1 UPLINK=1 ONOS=1 CLIENT=voltha OLTS=1 ONUS=4 PONS=2 TIMEOUT=900 tests/e2e/run.sh
+
+  # VOLTHA managing two PAI OLTs; subscribers through ONOS.
+  voltha:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t pai-dev -f docker/Dockerfile.dev docker
+      - run: eval "$BUILD"
+      - name: voltctl
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -sSfL -o "$HOME/.local/bin/voltctl" \
+            https://github.com/opencord/voltctl/releases/download/v1.11.15/voltctl-1.11.15-linux-amd64
+          chmod +x "$HOME/.local/bin/voltctl"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: VOLTHA, two OLTs, subscribers through ONOS
+        run: ONOS=1 CLIENT=voltha OLTS=2 ONUS=16 PONS=2 TIMEOUT=900 tests/e2e/run.sh

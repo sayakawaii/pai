@@ -24,6 +24,7 @@
 #include <cstring>
 #include <fstream>
 #include <thread>
+#include <utility>
 
 namespace {
 
@@ -133,8 +134,9 @@ protected:
         if (!sw_) skip_ = "SAI: " + err;
     }
     static void TearDownTestSuite() {
-        // The SAI library stays loaded and keeps its threads; leaving the
-        // switch to process exit avoids tearing it down under them.
+        // Close the switch while the library's statics and the ports are still
+        // alive; libsaivs crashes if it is left to its own exit-time teardown.
+        delete std::exchange(sw_, nullptr);
         std::system("ip link del swup0 2>/dev/null; ip link del swpon0 2>/dev/null");
     }
 
