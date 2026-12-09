@@ -67,6 +67,7 @@ constexpr AttrMeta kAttrs[] = {
     {ObjectType::Onu, PAI_ONU_ATTR_LAST_FAIL, "last_fail", U32, RO},
     {ObjectType::Onu, PAI_ONU_ATTR_CHANNEL_TERMINATION, "channel_termination", Oid, CS},
     {ObjectType::Onu, PAI_ONU_ATTR_ACTIVE_CHANNEL_TERMINATION, "active_channel_termination", Oid, RO},
+    {ObjectType::Onu, PAI_ONU_ATTR_DISABLED, "disabled", Bool, CS},
 
     {ObjectType::Tcont, PAI_TCONT_ATTR_ONU, "onu", Oid, RO},
     {ObjectType::Tcont, PAI_TCONT_ATTR_ALLOC_ID, "alloc_id", U16, MC | CO},

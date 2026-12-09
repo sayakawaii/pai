@@ -1,4 +1,4 @@
-# PAI driver specification (API 0.5)
+# PAI driver specification (API 0.6)
 
 This document is normative. It states what a PAI driver has to do so that any
 PAI application can drive it. [object-model.md](object-model.md) lists every
@@ -274,6 +274,14 @@ both non-NULL. It MUST provide either both or neither.
 - **S-8.8** With `encryption` true, the driver MUST run key exchange when the
   ONU activates, and every `key_rotate_sec` if non-zero, reporting each new
   key with `KEY_ROTATED`.
+- **S-8.30** Setting `disabled` true (0.6) MUST send Disable_Serial_Number
+  denying the ONU's serial number upstream access, and leave the ONU in O7
+  with `ONU_STATE_CHANGE`, wherever it was. The driver MUST NOT raise LOS for
+  that, nor activate the ONU while `disabled` is true. Setting it false MUST
+  send Disable_Serial_Number allowing the serial number again and move the
+  ONU to O1, from where S-8.3 applies. T-CONTs return to PENDING as in S-8.7.
+  An ONU created with `disabled` true is denied at once. Drivers built against
+  an earlier minor reject the attribute (`INVALID_ATTRIBUTE`).
 
 ### T-CONT and DBA profile
 

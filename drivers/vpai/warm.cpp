@@ -60,7 +60,8 @@ bool Driver::save_state(std::string& error) const {
                         {"admin", o.admin}, {"active", o.step == Step::Active}, {"eqd", o.eqd},
                         {"power_mw", o.power_mw}, {"alarms", o.alarms}, {"key_index", o.key_index},
                         {"key_seq", o.key_seq}, {"auth_blocked", o.auth_blocked}, {"last_fail", o.last_fail},
-                        {"stats", o.stats}, {"pm", pm_json(o.pm)}, {"preferred_ct", o.preferred_ct}});
+                        {"stats", o.stats}, {"pm", pm_json(o.pm)}, {"preferred_ct", o.preferred_ct},
+                        {"disabled", o.disabled}});
     auto& tconts = st["tconts"] = json::array();
     for (const auto& [_, t] : tconts_)
         tconts.push_back({{"oid", t.oid}, {"onu", t.onu}, {"alloc", t.alloc}, {"profile", t.profile},
@@ -175,6 +176,8 @@ bool Driver::load_state(std::string& error) {
             o.stats = j.at("stats").get<decltype(o.stats)>();
             o.pm = pm_from(j);
             o.preferred_ct = j.value("preferred_ct", pai_object_id_t{0});
+            o.disabled = j.value("disabled", false);
+            if (o.disabled) o.state = PAI_ONU_STATE_O7;
             o.sd.raised = o.alarms & (1u << PAI_ONU_ALARM_SD);
             o.sf.raised = o.alarms & (1u << PAI_ONU_ALARM_SF);
             if (j.at("active").get<bool>()) {

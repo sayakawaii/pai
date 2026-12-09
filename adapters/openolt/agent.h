@@ -87,6 +87,13 @@ public:
     ::grpc::Status DeleteOnu(Ctx*, const ::openolt::Onu*, Empty*) override;
     ::grpc::Status GetOnuInfo(Ctx*, const ::openolt::Onu*, ::openolt::OnuInfo*) override;
     ::grpc::Status GetOnuStatistics(Ctx*, const ::openolt::Onu*, ::openolt::OnuStatistics*) override;
+    // ONU `disabled` (Disable_Serial_Number), answered with
+    // OnuDisabledIndication / OnuEnabledIndication. By serial number: the
+    // ONU object with it on that PON interface.
+    ::grpc::Status DisableOnu(Ctx*, const ::openolt::InterfaceOnuSerialNumberOnuId*, Empty*) override;
+    ::grpc::Status EnableOnu(Ctx*, const ::openolt::InterfaceOnuSerialNumberOnuId*, Empty*) override;
+    ::grpc::Status DisableOnuSerialNumber(Ctx*, const ::openolt::InterfaceOnuSerialNumber*, Empty*) override;
+    ::grpc::Status EnableOnuSerialNumber(Ctx*, const ::openolt::InterfaceOnuSerialNumber*, Empty*) override;
     ::grpc::Status OmciMsgOut(Ctx*, const ::openolt::OmciMsg*, Empty*) override;
 
     ::grpc::Status CreateTrafficSchedulers(Ctx*, const ::tech_profile::TrafficSchedulers*, Empty*) override;

@@ -276,6 +276,35 @@ TEST_F(OpenOlt, ActivatesOnuAndRelaysOmci) {
     EXPECT_TRUE(next([](auto& i) { return i.has_onu_ind() && i.onu_ind().oper_state() == "up"; }));
 }
 
+TEST_F(OpenOlt, DisabledOnuStaysDownUntilEnabled) {
+    auto onu = bring_up_onu();
+    oo::InterfaceOnuSerialNumberOnuId req;
+    req.mutable_intf_id_serial_num()->set_intf_id(0);
+    *req.mutable_intf_id_serial_num()->mutable_onu_serial_number() = onu.serial_number();
+    req.set_onu_id(1);
+    ASSERT_TRUE(call(&oo::Openolt::Stub::DisableOnu, req).ok());
+    auto dis = next([](auto& i) { return i.has_onu_disabled_ind(); });
+    ASSERT_TRUE(dis);
+    EXPECT_EQ(dis->onu_disabled_ind().onu_id(), 1u);
+    EXPECT_EQ(dis->onu_disabled_ind().serial_number().vendor_id(), onu.serial_number().vendor_id());
+    EXPECT_TRUE(next([](auto& i) { return i.has_onu_ind() && i.onu_ind().oper_state() == "down"; }));
+    oo::OnuInfo info;
+    ASSERT_TRUE(call(&oo::Openolt::Stub::GetOnuInfo, onu, &info).ok());
+    EXPECT_EQ(info.state(), oo::OnuInfo::DISABLED);
+    EXPECT_EQ(info.losi(), oo::OFF);
+    EXPECT_FALSE(next([](auto& i) { return i.has_onu_ind() && i.onu_ind().oper_state() == "up"; }, 1s));
+
+    oo::InterfaceOnuSerialNumber by_sn;
+    by_sn.set_intf_id(0);
+    *by_sn.mutable_onu_serial_number() = onu.serial_number();
+    ASSERT_TRUE(call(&oo::Openolt::Stub::EnableOnuSerialNumber, by_sn).ok());
+    EXPECT_TRUE(next([](auto& i) { return i.has_onu_enabled_ind(); }));
+    EXPECT_TRUE(next([](auto& i) { return i.has_onu_ind() && i.onu_ind().oper_state() == "up"; }));
+
+    by_sn.mutable_onu_serial_number()->set_vendor_id("ZZZZ");
+    EXPECT_EQ(call(&oo::Openolt::Stub::DisableOnuSerialNumber, by_sn).error_code(), grpc::StatusCode::NOT_FOUND);
+}
+
 TEST_F(OpenOlt, ProvisionsTechProfileAndFlows) {
     auto onu = bring_up_onu();
     oo::DeviceInfo info;

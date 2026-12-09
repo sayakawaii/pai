@@ -59,7 +59,9 @@ untouched.
 | `ActivateOnu` | create ONU (SN, ONU-ID, admin up); an existing ONU is set admin up |
 | `DeactivateOnu` | ONU `ADMIN_STATE` false |
 | `DeleteOnu` | remove its flows, GEM ports, T-CONTs, DBA profiles, then the ONU |
-| `GetOnuInfo` | ONU `STATE` (O5 = ACTIVE) and admin state |
+| `GetOnuInfo` | ONU `STATE` (O5 = ACTIVE); DISABLED when admin down or `disabled` |
+| `DisableOnu` / `EnableOnu` | ONU `DISABLED` (Disable_Serial_Number; O7 while disabled), then `OnuDisabledIndication` / `OnuEnabledIndication` |
+| `DisableOnuSerialNumber` / `EnableOnuSerialNumber` | the same for the ONU with that serial number on the PON interface; NOT_FOUND when no ONU object has it |
 | `GetOnuStatistics` | ONU PHY counters: BIP-8, FEC codewords / corrections, OMCI and PLOAM received |
 | `OmciMsgOut` | `pai_omci_send`; hex text (as VOLTHA's adapter sends it) is decoded, binary taken as is |
 | `CreateTrafficSchedulers` | per upstream scheduler: a DBA profile (GIR = fixed, CIR = assured, PIR = max, kbit/s; additional BW NA = non-assured, BestEffort / Auto = best effort) and a T-CONT with the Alloc-ID. Downstream schedulers are the switch's and are accepted without action |
@@ -82,11 +84,8 @@ untouched.
 Not implemented (gRPC UNIMPLEMENTED): `UplinkPacketOut` and NNI statistics
 without a SAI switch; `GetPonRxPower` (PAI has no OLT receive power
 measurement); `GetLogicalOnuDistance*` and `GetExtValue` (PAI reports EqD
-but not the zero-distance reference it is taken against); `OnuItuPonAlarmSet`;
-`DisableOnu` / `EnableOnu` / `DisableOnuSerialNumber` /
-`EnableOnuSerialNumber` (G.9807.1 Disable_Serial_Number is not in the PAI
-API yet). The NNI belongs to the switch side (SAI), which PAI does not
-cover.
+but not the zero-distance reference it is taken against); `OnuItuPonAlarmSet`.
+The NNI belongs to the switch side (SAI), which PAI does not cover.
 
 ## Indications
 

@@ -487,6 +487,36 @@ TEST_F(Core, AdminDownDeactivates) {
     EXPECT_NE(*onu->state(), pai::OnuState::O5);
 }
 
+TEST_F(Core, DisabledOnuStopsInO7UntilEnabled) {
+    CLAUSES("S-8.30");
+    auto cap = ctx_->capability(pai::ObjectType::Onu, PAI_ONU_ATTR_DISABLED);
+    if (!cap || !cap->set_implemented) GTEST_SKIP() << "driver has no disabled ONUs (API 0.6)";
+    auto p = pon();
+    auto onu = run(activate_one(p, 15));
+    ASSERT_TRUE(onu);
+    auto sub = ctx_->subscribe(
+        {.kinds = pai::EventFilter::mask({pai::EventKind::OnuStateChanged, pai::EventKind::OnuAlarmChanged}),
+         .object = onu->id()});
+    ASSERT_TRUE(onu->set_disabled(true));
+    EXPECT_TRUE(run(expect_event(sub, [](const pai::Event& e) {
+        auto* s = e.as<pai::OnuStateChanged>();
+        return s && s->to == pai::OnuState::O7;
+    })));
+    EXPECT_EQ(*onu->state(), pai::OnuState::O7);
+    EXPECT_TRUE(*onu->disabled());
+    std::string unexpected;
+    EXPECT_FALSE(run(expect_event(sub, [&](const pai::Event& e) {
+        unexpected = pai::describe(e);
+        return true;
+    }, 2s))) << "a disabled ONU stays in O7 without LOS: " << unexpected;
+
+    ASSERT_TRUE(onu->set_disabled(false));
+    EXPECT_TRUE(run(expect_event(sub, [](const pai::Event& e) {
+        auto* s = e.as<pai::OnuStateChanged>();
+        return s && s->to == pai::OnuState::O5;
+    }, 15s))) << "an enabled ONU activates again";
+}
+
 TEST_F(Core, CountsUpstreamBits) {
     CLAUSES("S-7.1 S-7.2");
     auto p = pon();

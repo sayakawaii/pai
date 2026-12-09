@@ -436,6 +436,10 @@ public:
     // retried by the driver; an authentication failure ends the wait early.
     Task<Expected<void>> activate(Clock::duration timeout = std::chrono::seconds(30));
     Expected<void> deactivate();
+    // Disable_Serial_Number (API 0.6): true stops the ONU in O7, false lets
+    // it activate again.
+    Expected<void> set_disabled(bool disabled);
+    Expected<bool> disabled() const;
 
     Expected<OnuState> state() const;
     Expected<SerialNumber> serial_number() const;

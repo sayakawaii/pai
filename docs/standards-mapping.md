@@ -18,6 +18,7 @@ of the standard recognizes the objects.
 | GemPort `gem_id` | G.987.3 / G.9807.1 XGEM port-ID; G.984.3 GEM port-ID | OMCC uses the ONU-ID as XGEM port-ID. |
 | Encryption, KEY_ROTATED | G.987.3 clause 15 / G.9807.1 C.15 (Key_Control, Request_Key, Key exchange) | Driver-internal handshake, event on completion. |
 | `power_mw` | G.9807.1 Power_Consumption_Inquiry / Report (power levelling) | Also used by vpai as the keep-alive probe. |
+| ONU `disabled` | G.9807.1 C.11.3.3.5 Disable_Serial_Number (0xFF deny, 0x00 allow); state O7 Emergency stop | Broadcast ONU-ID; the serial number in the message selects the ONU. |
 
 ## Defects and alarms
 

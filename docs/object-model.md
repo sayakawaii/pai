@@ -90,6 +90,7 @@ allowed.
 | last_fail | u32 | RO | last activation failure reason |
 | channel_termination | oid | CS | 0.3, channel group only: member port to tune the ONU to; 0 = none |
 | active_channel_termination | oid | RO | 0.3: the port the ONU is on |
+| disabled | bool | CS | 0.6: true = serial number denied upstream access (Disable_Serial_Number), ONU in O7 |
 
 Stats: activations, los_events, omci_tx, omci_rx, ploam_rx, key_rotations; 0.3
 upstream PHY: us_bits, fec_codewords, fec_corrected_codewords,

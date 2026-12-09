@@ -190,6 +190,10 @@ Task<Expected<void>> Onu::activate(Clock::duration timeout) {
 
 Expected<void> Onu::deactivate() { return set(PAI_ONU_ATTR_ADMIN_STATE, false); }
 
+Expected<void> Onu::set_disabled(bool disabled) { return set(PAI_ONU_ATTR_DISABLED, disabled); }
+
+Expected<bool> Onu::disabled() const { return get_as<bool>(PAI_ONU_ATTR_DISABLED); }
+
 Task<Expected<void>> Onu::tune(ObjectId ct, Clock::duration timeout) {
     auto sub = ctx_->subscribe(EventFilter{.kinds = EventFilter::bit(EventKind::OnuTuned), .object = id_});
     if (auto at = active_channel_termination(); at && *at == ct) {

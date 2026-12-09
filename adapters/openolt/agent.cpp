@@ -12,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <string_view>
 #include <thread>
 #include <tuple>
 
@@ -144,6 +145,7 @@ struct OnuRec {
     pai_object_id_t oid = PAI_NULL_OBJECT_ID;
     pai_serial_number_t sn{};
     bool admin = true;
+    bool disabled = false;
     bool up = false;  // last OnuIndication said oper up
 };
 
@@ -477,6 +479,37 @@ struct Agent::Impl {
     OnuRec* onu(uint32_t intf, uint32_t id) {
         auto it = onus.find({intf, id});
         return it == onus.end() ? nullptr : &it->second;
+    }
+
+    // The ONU-ID of the ONU with serial number `sn` on `intf`; nullopt if none.
+    std::optional<uint32_t> onu_by_sn(uint32_t intf, const oo::SerialNumber& sn) const {
+        for (const auto& [key, rec] : onus)
+            if (key.first == intf &&
+                sn.vendor_id() == std::string_view(reinterpret_cast<const char*>(rec.sn.vendor_id), 4) &&
+                sn.vendor_specific() == std::string_view(reinterpret_cast<const char*>(rec.sn.vssn), 4))
+                return key.second;
+        return std::nullopt;
+    }
+
+    Status set_disabled(uint32_t intf, uint32_t id, bool disabled) {
+        auto* rec = onu(intf, id);
+        if (!rec) return not_found("ONU " + std::to_string(id));
+        auto a = attr_bool(PAI_ONU_ATTR_DISABLED, disabled);
+        if (auto rc = pai_set(h, rec->oid, &a); rc != PAI_STATUS_SUCCESS)
+            return to_status(rc, disabled ? "disable ONU" : "enable ONU");
+        rec->disabled = disabled;
+        oo::Indication ind;
+        auto fill = [&](auto* m) {
+            m->set_intf_id(intf);
+            m->set_onu_id(id);
+            set_sn(m->mutable_serial_number(), rec->sn);
+        };
+        if (disabled)
+            fill(ind.mutable_onu_disabled_ind());
+        else
+            fill(ind.mutable_onu_enabled_ind());
+        push(std::move(ind));
+        return Status::OK;
     }
 
     pai_status_t create_gem(uint32_t gem_id, GemRec& gem, pai_object_id_t tcont) {
@@ -1309,13 +1342,14 @@ Status Agent::GetOnuInfo(Ctx*, const oo::Onu* in, oo::OnuInfo* out) {
     pai_attribute_t a{};
     a.id = PAI_ONU_ATTR_STATE;
     if (auto rc = pai_get(s.h, rec->oid, 1, &a); rc != PAI_STATUS_SUCCESS) return to_status(rc, "ONU state");
-    if (!rec->admin)
+    const bool enabled = rec->admin && !rec->disabled;
+    if (!enabled)
         out->set_state(oo::OnuInfo::DISABLED);
     else if (a.value.u32 == PAI_ONU_STATE_O5)
         out->set_state(oo::OnuInfo::ACTIVE);
     else
         out->set_state(oo::OnuInfo::INACTIVE);
-    out->set_losi(rec->admin && a.value.u32 != PAI_ONU_STATE_O5 ? oo::ON : oo::OFF);
+    out->set_losi(enabled && a.value.u32 != PAI_ONU_STATE_O5 ? oo::ON : oo::OFF);
     return Status::OK;
 }
 
@@ -1346,6 +1380,34 @@ Status Agent::GetOnuStatistics(Ctx*, const oo::Onu* in, oo::OnuStatistics* out) 
     out->set_timestamp(static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count()));
     return Status::OK;
+}
+
+Status Agent::DisableOnu(Ctx*, const oo::InterfaceOnuSerialNumberOnuId* in, Empty*) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    return s.set_disabled(in->intf_id_serial_num().intf_id(), in->onu_id(), true);
+}
+
+Status Agent::EnableOnu(Ctx*, const oo::InterfaceOnuSerialNumberOnuId* in, Empty*) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    return s.set_disabled(in->intf_id_serial_num().intf_id(), in->onu_id(), false);
+}
+
+Status Agent::DisableOnuSerialNumber(Ctx*, const oo::InterfaceOnuSerialNumber* in, Empty*) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    auto id = s.onu_by_sn(in->intf_id(), in->onu_serial_number());
+    if (!id) return not_found("no ONU with that serial number on PON " + std::to_string(in->intf_id()));
+    return s.set_disabled(in->intf_id(), *id, true);
+}
+
+Status Agent::EnableOnuSerialNumber(Ctx*, const oo::InterfaceOnuSerialNumber* in, Empty*) {
+    auto& s = *impl_;
+    std::lock_guard lk(s.m);
+    auto id = s.onu_by_sn(in->intf_id(), in->onu_serial_number());
+    if (!id) return not_found("no ONU with that serial number on PON " + std::to_string(in->intf_id()));
+    return s.set_disabled(in->intf_id(), *id, false);
 }
 
 Status Agent::OmciMsgOut(Ctx*, const oo::OmciMsg* in, Empty*) {

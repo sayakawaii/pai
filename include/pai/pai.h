@@ -1,5 +1,5 @@
 /*
- * PAI northbound C API (API 0.5).
+ * PAI northbound C API (API 0.6).
  *
  * A C binding of the PAI core for applications that are not written in
  * C++26: Go through cgo, Python through ctypes or cffi, or plain C. It uses

@@ -28,7 +28,7 @@ extern "C" {
 /* ------------------------------------------------------------------------ */
 
 #define PAI_API_VERSION_MAJOR 0
-#define PAI_API_VERSION_MINOR 5
+#define PAI_API_VERSION_MINOR 6
 #define PAI_API_VERSION ((PAI_API_VERSION_MAJOR << 16) | PAI_API_VERSION_MINOR)
 
 /* Minor version that introduced a feature; members of pai_drv_api_t added
@@ -281,6 +281,9 @@ typedef enum pai_onu_attr_t {
     PAI_ONU_ATTR_CHANNEL_TERMINATION = 10,
     /* oid RO: the channel termination (PON port) the ONU is on (0.3) */
     PAI_ONU_ATTR_ACTIVE_CHANNEL_TERMINATION = 11,
+    /* bool CS: true = denied upstream access (Disable_Serial_Number); the ONU
+     * stops in O7 until set false (0.6) */
+    PAI_ONU_ATTR_DISABLED = 12,
     PAI_ONU_ATTR_CUSTOM_RANGE_START = PAI_ATTR_CUSTOM_RANGE_START
 } pai_onu_attr_t;
 

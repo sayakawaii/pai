@@ -4,8 +4,12 @@ Versions are those of the driver API (`PAI_API_VERSION`) and the project
 (`project(pai VERSION ...)`). Before 1.0 each minor version may break the
 ABI ([ABI policy](docs/abi-policy.md)).
 
-## Unreleased
+## Unreleased (0.6)
 
+- ONU `disabled` (`PAI_ONU_ATTR_DISABLED`): Disable_Serial_Number, the ONU
+  stops in O7 without LOS until cleared (S-8.30); vpai implements it and the
+  core tier tests it. OpenOLT agent: `DisableOnu`, `EnableOnu`,
+  `DisableOnuSerialNumber`, `EnableOnuSerialNumber`.
 - `pai-onusim`: simulated ONUs on Kafka for vpai, sharing one ONU model with
   the loopback transport; the end-to-end suites run on it
   ([simulator](docs/simulator.md)).

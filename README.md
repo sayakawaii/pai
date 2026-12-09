@@ -47,6 +47,8 @@ suite (the Kafka end-to-end test adds what the simulator models):
 - Multicast GEM ports (0.5, optional): a downstream-only GEM port on a PON
   port, sent once for all ONUs; the OpenOLT agent maps multicast groups and
   flows onto them.
+- Disabled ONUs (0.6): `disabled` denies an ONU's serial number upstream
+  access (Disable_Serial_Number, O7) until it is cleared.
 
 ## Layout
 
@@ -157,7 +159,7 @@ This installs the driver header, the `pai` module interfaces and core
 library, a CMake package and `pai-drv.pc`. A driver needs only the header:
 
 ```cmake
-find_package(pai 0.5 REQUIRED)
+find_package(pai 0.6 REQUIRED)
 add_library(pai_drv_mychip SHARED mychip.c)
 target_link_libraries(pai_drv_mychip PRIVATE pai::drv_abi)
 install(TARGETS pai_drv_mychip DESTINATION ${PAI_DRIVER_DIR})

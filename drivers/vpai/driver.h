@@ -98,6 +98,7 @@ struct OnuObj {
     std::uint32_t power_mw = 0;
     pai_activation_fail_t last_fail = PAI_ACTIVATION_FAIL_NONE;
     bool auth_blocked = false;
+    bool disabled = false;     // PAI_ONU_ATTR_DISABLED
     std::uint32_t alarms = 0;  // bit per pai_onu_alarm_t
     std::uint8_t key_index = 0;
     std::uint8_t key_seq = 0;
@@ -426,6 +427,7 @@ private:
     void rotate_key(PonObj& pon, OnuObj& onu);
     // Deactivate_ONU-ID, unless the impaired ONU ignores it.
     void deactivate(PonObj& pon, OnuObj& onu);
+    void set_disabled(PonObj& pon, OnuObj& onu, bool disabled);
     void start_deact_check(PonObj& pon, OnuObj& onu, Clock::time_point now);
     void deact_check(PonObj& pon, OnuObj& onu, Clock::time_point now);
     void run_phy(PonObj& pon);

@@ -369,6 +369,8 @@ pai_status_t Driver::create_onu(PonObj& pon, pai_object_id_t parent, std::uint32
     pon.by_id[onu.id] = onu.oid;
     pon.discovered_at.erase(s);
     *oid = onu.oid;
+    if (const auto* dis = find(count, attrs, PAI_ONU_ATTR_DISABLED); dis && dis->value.booldata)
+        set_disabled(pon, stored, true);
     if (const auto* adm = find(count, attrs, PAI_ONU_ATTR_ADMIN_STATE)) set_onu(stored, *adm);
     return PAI_STATUS_SUCCESS;
 }
@@ -698,7 +700,8 @@ pai_status_t Driver::set_onu(OnuObj& onu, const pai_attribute_t& a) {
             onu.deact.active = false;
             // Start right away when the ONU is already announcing itself.
             auto seen = pon.last_seen.find(onu.sn);
-            if (pon.admin && seen != pon.last_seen.end() && now - seen->second < std::chrono::seconds(2))
+            if (pon.admin && !onu.disabled && seen != pon.last_seen.end() &&
+                now - seen->second < std::chrono::seconds(2))
                 start_activation(pon, onu, now);
         } else {
             const bool mid = onu.step != Step::Idle && onu.step != Step::Active;
@@ -715,6 +718,9 @@ pai_status_t Driver::set_onu(OnuObj& onu, const pai_attribute_t& a) {
         return PAI_STATUS_SUCCESS;
     case PAI_ONU_ATTR_CHANNEL_TERMINATION:
         return set_channel_termination(onu, a.value.oid);
+    case PAI_ONU_ATTR_DISABLED:
+        if (a.value.booldata != onu.disabled) set_disabled(pon, onu, a.value.booldata);
+        return PAI_STATUS_SUCCESS;
     default:
         return a.id < PAI_ATTR_CUSTOM_RANGE_START ? PAI_STATUS_ATTR_NOT_SETTABLE : PAI_STATUS_INVALID_ATTRIBUTE;
     }
@@ -789,6 +795,7 @@ pai_status_t Driver::get_one(pai_object_id_t oid, pai_attribute_t& a) {
         case PAI_ONU_ATTR_POWER_MW: v.u32 = o.power_mw; break;
         case PAI_ONU_ATTR_LAST_FAIL: v.u32 = o.last_fail; break;
         case PAI_ONU_ATTR_CHANNEL_TERMINATION: v.oid = o.preferred_ct; break;
+        case PAI_ONU_ATTR_DISABLED: v.booldata = o.disabled; break;
         case PAI_ONU_ATTR_ACTIVE_CHANNEL_TERMINATION:
             v.oid = groups_.count(o.parent) ? groups_.at(o.parent).active : o.pon;
             break;
@@ -945,11 +952,11 @@ pai_status_t Driver::capability(pai_object_type_t type, pai_attr_id_t attr, pai_
         if (attr == PAI_PON_PORT_ATTR_SD_THRESHOLD) range(4, 10);
         return PAI_STATUS_SUCCESS;
     case PAI_OBJECT_TYPE_ONU:
-        if (attr > PAI_ONU_ATTR_ACTIVE_CHANNEL_TERMINATION) return PAI_STATUS_INVALID_ATTRIBUTE;
+        if (attr > PAI_ONU_ATTR_DISABLED) return PAI_STATUS_INVALID_ATTRIBUTE;
         cap->create_implemented = (attr >= PAI_ONU_ATTR_SERIAL_NUMBER && attr <= PAI_ONU_ATTR_ADMIN_STATE) ||
-                                  attr == PAI_ONU_ATTR_CHANNEL_TERMINATION;
+                                  attr == PAI_ONU_ATTR_CHANNEL_TERMINATION || attr == PAI_ONU_ATTR_DISABLED;
         cap->set_implemented = attr == PAI_ONU_ATTR_PASSWORD || attr == PAI_ONU_ATTR_ADMIN_STATE ||
-                               attr == PAI_ONU_ATTR_CHANNEL_TERMINATION;
+                               attr == PAI_ONU_ATTR_CHANNEL_TERMINATION || attr == PAI_ONU_ATTR_DISABLED;
         if (attr == PAI_ONU_ATTR_ONU_ID) range(x.onu_min, x.onu_max);
         return PAI_STATUS_SUCCESS;
     case PAI_OBJECT_TYPE_TCONT:
@@ -1231,7 +1238,7 @@ void Driver::on_serial_number(PonObj& rx, const PloamFrame& f, Clock::time_point
         // it as LOBi, then let the normal activation path bring it back.
         lose_onu(pon, onu, false);
     }
-    if (!onu.admin || onu.auth_blocked || onu.step != Step::Idle) return;
+    if (!onu.admin || onu.auth_blocked || onu.disabled || onu.step != Step::Idle) return;
     if (onu.state == PAI_ONU_STATE_O1) set_state(onu, PAI_ONU_STATE_O2);
     start_activation(pon, onu, now);
 }
@@ -1367,7 +1374,7 @@ void Driver::lose_onu(PonObj& pon, OnuObj& onu, bool send_deactivate) {
     onu.sd = onu.sf = {};
     set_alarm(onu, PAI_ONU_ALARM_SD, false);
     set_alarm(onu, PAI_ONU_ALARM_SF, false);
-    if (was_active && onu.admin && pon.admin) {
+    if (was_active && onu.admin && pon.admin && !onu.disabled) {
         set_alarm(onu, PAI_ONU_ALARM_LOS, true);
         ++onu.stats[PAI_ONU_STAT_LOS_EVENTS];
     }
@@ -1377,7 +1384,21 @@ void Driver::lose_onu(PonObj& pon, OnuObj& onu, bool send_deactivate) {
         t.pending_bytes = 0;
         set_tcont_state(onu, t, PAI_TCONT_STATE_PENDING);
     }
-    set_state(onu, PAI_ONU_STATE_O1);
+    set_state(onu, onu.disabled ? PAI_ONU_STATE_O7 : PAI_ONU_STATE_O1);
+}
+
+void Driver::set_disabled(PonObj& pon, OnuObj& onu, bool disabled) {
+    onu.disabled = disabled;
+    send_ploam(pon, kBroadcastOnuId, ds::kDisableSerialNumber, "disable_serial_number",
+               json{{"sn", sn_to_json(onu.sn)}, {"action", disabled ? 0xFF : 0x00}});
+    if (!disabled) {
+        set_state(onu, PAI_ONU_STATE_O1);
+        return;
+    }
+    const bool mid = onu.step != Step::Idle && onu.step != Step::Active;
+    lose_onu(pon, onu, false);
+    onu.deact.active = false;
+    if (mid) activation_failed(pon, onu, PAI_ACTIVATION_FAIL_ADMIN_DOWN);
 }
 
 void Driver::assign_alloc(PonObj& pon, OnuObj& onu, TcontObj& t, Clock::time_point now) {
