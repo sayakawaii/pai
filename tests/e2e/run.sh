@@ -108,7 +108,10 @@ cleanup() {
     echo "--- container logs (exit $rc) ---" >&2
     [[ "$CLIENT" != voltha ]] ||
       vcompose --profile multi-olt --profile onos --profile no-controller logs --no-color --tail 60 >&2 || true
-    scompose --profile multi-olt logs --no-color --tail 30 >&2 || true
+    scompose --profile multi-olt logs --no-color --tail 30 onusim-1 onusim-2 >&2 || true
+    for port in 7200 7201; do
+      curl -sf "http://127.0.0.1:$port/api/onus" >&2 && echo >&2 || true
+    done
   fi
   if [[ -z "${KEEP_STACK:-}" ]]; then
     [[ "$CLIENT" != voltha ]] ||
