@@ -90,13 +90,16 @@ jobs:
   saivs:
     runs-on: ubuntu-24.04
     env:
-      SAIVS_IMAGE: ${{ vars.SAIVS_IMAGE || 'sonicdev-microsoft.azurecr.io:443/docker-sonic-vs:latest' }}
+      # SONiC publishes docker-sonic-vs as a build artifact (docker save, gzip).
+      SAIVS_URL: ${{ vars.SAIVS_URL || 'https://sonic-build.azurewebsites.net/api/sonic/artifacts?branchName=master&platform=vs&target=target/docker-sonic-vs.gz' }}
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t pai-dev -f docker/Dockerfile.dev docker
       - run: eval "$BUILD"
+      - name: docker-sonic-vs
+        run: curl -sSfL --retry 3 "$SAIVS_URL" | gunzip | docker load
       - name: Build pai-saivs
-        run: docker build -t pai-saivs --build-arg SAIVS_IMAGE="$SAIVS_IMAGE" -f docker/Dockerfile.saivs docker
+        run: docker build -t pai-saivs -f docker/Dockerfile.saivs docker
       - name: SAI backend tests
         run: |
           docker run --rm --cap-add NET_ADMIN --device /dev/net/tun -v "$PWD:/src" -w /src pai-saivs \

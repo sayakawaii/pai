@@ -1532,6 +1532,10 @@ TEST_F(WarmRestart, KeepsOnusOperationalAndObjectIds) {
     auto gem = tc->create_gem_port({.gem_id = 1025});
     ASSERT_TRUE(gem);
     const auto serial = *kept->get_as<pai::SerialNumber>(PAI_ONU_ATTR_SERIAL_NUMBER);
+    // The saved state holds the T-CONT as the ONU last acknowledged it.
+    for (int i = 0; i < 100 && *tc->state() != pai::TcontState::Assigned; ++i)
+        std::this_thread::sleep_for(50ms);
+    ASSERT_EQ(*tc->state(), pai::TcontState::Assigned);
 
     ASSERT_TRUE(ctx_->shutdown_warm());
     EXPECT_EQ(ctx_->olt_attr(PAI_OLT_ATTR_VENDOR).error().status, pai::Status::Uninitialized);
