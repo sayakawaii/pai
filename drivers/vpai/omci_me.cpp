@@ -237,7 +237,7 @@ const std::vector<MeDef>& table() {
             {3, "allocated_queue_size", Kind::Uint, 2, kR | kW},
             {4, "discard_block_counter_reset_interval", Kind::Uint, 2, kR | kW},
             {5, "threshold_value_for_discarded_blocks", Kind::Uint, 2, kR | kW},
-            {6, "related_port", Kind::Uint, 4, kR},
+            {6, "related_port", Kind::Uint, 4, kR | kW},
             {7, "traffic_scheduler_pointer", Kind::Uint, 2, kR | kW},
             {8, "weight", Kind::Uint, 1, kR | kW},
             {9, "back_pressure_operation", Kind::Uint, 2, kR | kW},

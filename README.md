@@ -13,8 +13,9 @@ events.
 - Southbound: C99 header [`pai_drv.h`](include/pai/drv/pai_drv.h); a driver
   is a shared library exporting `pai_drv_get_api`, so vendors can stay on
   C or C++14/17.
-- `vpai`: a virtual chip that speaks gopon's PLOAM/OMCI/DBA JSON over Kafka
-  (or an in-process loopback) for testing without hardware.
+- `vpai`: a virtual chip that speaks PLOAM/OMCI/DBA as JSON over Kafka (or an
+  in-process loopback) for testing without hardware, and `pai-onusim`, the
+  simulated ONUs on the other side ([simulator](docs/simulator.md)).
 
 Features since 0.1, all implemented in vpai and covered by the conformance
 suite (the Kafka end-to-end test adds what the simulator models):
@@ -57,11 +58,12 @@ suite (the Kafka end-to-end test adds what the simulator models):
 | `src/core/` | metadata, driver loading, validation, event dispatch |
 | `drivers/vpai/` | virtual chip driver (C++17) |
 | `tools/paictl/` | command line client |
+| `tools/onusim/` | `pai-onusim`: simulated ONUs on Kafka for vpai ([simulator](docs/simulator.md)) |
 | `adapters/openolt/` | OpenOLT gRPC agent on the C API |
 | `third_party/voltha-protos/` | OpenOLT protos, vendored unmodified (Apache-2.0) |
 | `tests/` | unit, conformance, package, e2e |
 | `examples/` | minimal C99 driver, C++ application, C and Python (ctypes) clients of the C API |
-| `docs/` | [driver spec](docs/spec.md), [design](docs/design.md), [object model](docs/object-model.md), [standards mapping](docs/standards-mapping.md), [SAI mapping](docs/sai-mapping.md), [OpenOLT agent](docs/openolt.md), [ABI policy](docs/abi-policy.md), [conformance](docs/conformance.md), [ADRs](docs/adr) |
+| `docs/` | [driver spec](docs/spec.md), [design](docs/design.md), [object model](docs/object-model.md), [standards mapping](docs/standards-mapping.md), [SAI mapping](docs/sai-mapping.md), [OpenOLT agent](docs/openolt.md), [ABI policy](docs/abi-policy.md), [conformance](docs/conformance.md), [simulated ONUs](docs/simulator.md), [ADRs](docs/adr) |
 
 ## Build
 
@@ -94,19 +96,18 @@ build/dev/tools/paictl/paictl bringup --driver build/dev/drivers/vpai/libpai_drv
   -c transport=loopback -c loopback.onus=64 -c loopback.pons=2 \
   --pons 2 --onus 64 --mib-upload --fault-test
 
-# Against gopon's ont-simulator over Kafka (1024 ONUs, 16 PONs)
-GOPON_DIR=~/project/gopon tests/e2e/run.sh
+# Against pai-onusim over Kafka (1024 ONUs, 16 PONs)
+tests/e2e/run.sh
 
-# Two OLTs at once (gopon's ont-simulator and ont-simulator-2), one run loop
-OLTS=2 GOPON_DIR=~/project/gopon tests/e2e/run.sh
+# Two OLTs at once (two simulators), one run loop
+OLTS=2 tests/e2e/run.sh
 ```
 
-Reference run (WSL2 laptop, gopon ont-simulator, 1024 ONUs on 16 XGS-PON
-ports):
+Reference run (WSL2 laptop, pai-onusim, 1024 ONUs on 16 XGS-PON ports):
 
-- Bring-up takes 7.3 s end to end. Every ONU is discovered, activated to O5,
+- Bring-up takes 4.4 s end to end. Every ONU is discovered, activated to O5,
   given a T-CONT, a GEM port bound to a SAI bridge port and two flows, and
-  MIB-uploaded over OMCI. Per-ONU activation p99 is 661 ms.
+  MIB-uploaded over OMCI. Per-ONU activation p99 is 649 ms.
 - LOS (`inject_los`) and dying gasp (`onu_power_off`) are both reported, and
   the ONUs re-activate. An ONU ignoring Deactivate_ONU-ID raises DF, which
   clears once it complies.
@@ -116,7 +117,7 @@ ports):
   object and flow IDs and no events.
 
 With `OLTS=2`, both OLTs (2 × 1024 ONUs) pass the same checks concurrently in
-about 29 s.
+about 13 s.
 
 ## API at a glance
 

@@ -28,7 +28,7 @@ public:
     virtual std::string describe() const = 0;
 };
 
-// transport=kafka: gopon topics on a Kafka/Redpanda broker (option "brokers").
+// transport=kafka: the simulator topics on a Kafka/Redpanda broker (option "brokers").
 std::unique_ptr<Transport> make_kafka_transport(const Options& opts, std::string& error);
 // transport=loopback: in-process ONU emulator, used by unit/conformance tests.
 std::unique_ptr<Transport> make_loopback_transport(const Options& opts, std::string& error);

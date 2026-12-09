@@ -1,4 +1,4 @@
-// vpai - JSON wire codec compatible with the gopon simulator topics.
+// vpai - JSON wire codec of the simulator topics (docs/simulator.md).
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
@@ -80,7 +80,7 @@ std::optional<Sn> sn_from_json(const json& j);
 std::string sn_to_string(const Sn& sn);
 std::optional<Sn> sn_parse(const std::string& text);
 
-// Minimal views of the other gopon envelopes.
+// Minimal views of the other envelopes.
 struct Routing {
     std::string olt;
     std::uint8_t pon = 0;

@@ -167,7 +167,7 @@ flows are accepted with nothing programmed.
 `tests/openolt/agent_test.cpp` runs the agent in-process on vpai's loopback
 and drives it over gRPC the way the adapter does: indications, discovery,
 activation, OMCI round trip, tech profile, flows, teardown and error codes.
-Over Kafka against gopon's ont-simulator, `pai-openolt-e2e` plays the
+Over Kafka against pai-onusim, `pai-openolt-e2e` plays the
 adapter against a running agent: it activates every ONU as it is
 discovered, runs OMCI MIB reset and MIB upload on each (and a full
 upload-next walk on a few), provisions a tech profile (T-CONT, GEM port)
@@ -175,16 +175,16 @@ and EAPOL / upstream / downstream flows per ONU, reads statistics and
 deletes everything:
 
 ```sh
-CLIENT=openolt GOPON_DIR=../gopon tests/e2e/run.sh   # 1024 ONUs over 16 PONs
+CLIENT=openolt tests/e2e/run.sh   # 1024 ONUs over 16 PONs
 ```
 
-With 1024 ONUs it runs in about 40 s with no OMCI retries; most of that is
+With 1024 ONUs it runs in about 20 s with no OMCI retries; most of that is
 the 2048 OMCI round trips through Kafka.
 
 ### VOLTHA
 
 `CLIENT=voltha` runs VOLTHA itself (`tests/e2e/voltha/docker-compose.yml`:
-etcd, rw-core, openolt adapter, openonu adapter, on gopon's Kafka) and one
+etcd, rw-core, openolt adapter, openonu adapter, on the simulators' Kafka) and one
 `pai-openolt-agent` per OLT, then drives it with
 [voltctl](https://github.com/opencord/voltctl) (`tests/e2e/voltha/check.sh`):
 create and enable each OLT, wait until VOLTHA has the OLTs active and
@@ -193,7 +193,7 @@ device per OLT, the PON and NNI ports and the ONUs per OLT, then disable
 and delete everything.
 
 ```sh
-CLIENT=voltha OLTS=2 ONUS=128 PONS=4 VOLTCTL=voltctl GOPON_DIR=../gopon tests/e2e/run.sh
+CLIENT=voltha OLTS=2 ONUS=128 PONS=4 VOLTCTL=voltctl tests/e2e/run.sh
 ```
 
 Each ONU must reach `ACTIVE REACHABLE initial-mib-downloaded` (`ONU_DONE`
@@ -258,10 +258,10 @@ provisioning through `tests/e2e/voltha/onos.py`:
   GEM 4069 untagged, and no ONU on another PON port.
 
 ```sh
-ONOS=1 CLIENT=voltha OLTS=2 ONUS=128 PONS=4 VOLTCTL=voltctl GOPON_DIR=../gopon tests/e2e/run.sh
+ONOS=1 CLIENT=voltha OLTS=2 ONUS=128 PONS=4 VOLTCTL=voltctl tests/e2e/run.sh
 docker build -t pai-saivs -f docker/Dockerfile.saivs docker   # once, for UPLINK=1
-UPLINK=1 ONOS=1 CLIENT=voltha OLTS=1 ONUS=4 PONS=2 GOPON_DIR=../gopon tests/e2e/run.sh
-N1=1 UPLINK=1 ONOS=1 CLIENT=voltha OLTS=1 ONUS=4 PONS=2 GOPON_DIR=../gopon tests/e2e/run.sh
+UPLINK=1 ONOS=1 CLIENT=voltha OLTS=1 ONUS=4 PONS=2 tests/e2e/run.sh
+N1=1 UPLINK=1 ONOS=1 CLIENT=voltha OLTS=1 ONUS=4 PONS=2 tests/e2e/run.sh
 ```
 
 Two OLTs with 256 subscribers take about 7 minutes, 2 × 16 about 4.

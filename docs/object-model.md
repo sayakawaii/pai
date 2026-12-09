@@ -39,7 +39,7 @@ flowchart TB
 | vendor | chardata | RO | |
 | model | chardata | RO | |
 | max_pon_ports | u32 | RO | |
-| omci_format | u32 | RO | `G988_BINARY` (G.988 message, spec S-10.2) or `JSON` (gopon envelope); vpai selects with `omci.format` |
+| omci_format | u32 | RO | `G988_BINARY` (G.988 message, spec S-10.2) or `JSON` (the simulator's envelope); vpai selects with `omci.format` |
 | driver_version | chardata | RO | |
 | warm_boot | bool | RO | 0.2: this instance restored saved state |
 | reconciling | bool | RO | 0.2: restored objects not yet confirmed by a replayed create |

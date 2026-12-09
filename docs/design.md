@@ -48,8 +48,8 @@ flowchart TB
   Core --> Abi["pai_drv.h (C99 ABI, dlopen)"]
   Abi --> Vpai["drivers/vpai (virtual chip)"]
   Abi --> Vendor["vendor drivers"]
-  Vpai -->|"PLOAM / OMCI / DBA as JSON"| Kafka["Kafka (gopon topics)"]
-  Kafka --> Sim["gopon ont-simulator"]
+  Vpai -->|"PLOAM / OMCI / DBA as JSON"| Kafka["Kafka"]
+  Kafka --> Sim["pai-onusim (simulated ONUs)"]
 ```
 
 ### Northbound: `module pai`
@@ -196,7 +196,7 @@ vpai's `omci.format` selects what crosses the PAI boundary:
 
 | `omci.format` | `OMCI_FORMAT` | Northbound message |
 | --- | --- | --- |
-| `json` (default) | `JSON` | gopon's JSON envelope, passed through unchanged |
+| `json` (default) | `JSON` | the simulator's JSON envelope ([simulator](simulator.md)), passed through unchanged |
 | `g988` | `G988_BINARY` | 44-octet G.988 baseline message ([spec](spec.md) S-10.2) |
 
 In `g988` mode vpai translates at its edge, because the simulator speaks
@@ -447,7 +447,7 @@ loop.spawn(bring_up(**b));
 
 `paictl bringup --olt-ids a,b` brings up several OLTs concurrently on one
 loop, and `OLTS=2 tests/e2e/run.sh` runs the full end-to-end suite against
-gopon's two simulators (2 × 1024 ONUs).
+two simulators (2 × 1024 ONUs).
 
 ## Flows and the mapping to SAI (API 0.2)
 
@@ -530,7 +530,7 @@ its internal tag, or its line VID when only one GEM port on the PON port
 uses it; otherwise it is counted as unresolved and dropped.
 
 Both are optional (`Context::supports_host_path`). vpai matches traps
-against frames that gopon's simulated ONUs send on `pkt.upstream` and sends
+against frames that the simulated ONUs send on `pkt.upstream` and sends
 downstream frames on `pkt.downstream`; frames no trap lifts are counted on
 the GEM port and dropped. A frame sent on a GEM port reaches the simulated
 ONU only while the ONU is in O5. With `switch.netdev.<index>` set, vpai
@@ -564,7 +564,7 @@ application's OMCI.
   switch's (SAI L2MC / IPMC groups).
 - `packet_send` on it needs only the PON port enabled.
 
-vpai sends such a frame on `pkt.downstream` flagged multicast, and gopon's
+vpai sends such a frame on `pkt.downstream` flagged multicast, and the
 simulator delivers it to every O5 ONU of the PON with a GEM port network
 CTP for that GEM port ID.
 
@@ -575,4 +575,4 @@ CTP for that GEM port ID.
 | Unit | serial numbers, metadata tables, run loop, core validation against a mock driver, C99 header compile, vpai G.988 OMCI codec, vpai upstream FEC model and SD / SF detector | `tests/unit` |
 | Conformance | tiered (core, alarms, flow, protection, twdm, host-path, multicast, warm-restart): activation, provisioning, ID ranges, dependencies, OMCI passthrough, authentication, admin down, LOS, dying gasp, feeder cut, PHY counters, SD / SF, rogue ONU, deactivation failure, Type-B switchover and commands, NG-PON2 channel groups and tuning, flow rules and conflicts, traps, frame lifting and injection, multicast GEM ports, warm restart (including flows, traps and multicast GEM ports); runs against any driver, with physical stimuli from a test fixture ([conformance](conformance.md)) | `tests/conformance` |
 | Tool | `paictl bringup` over vpai's loopback transport with 64 ONUs and G.988 binary OMCI; Type-B switchover and revert plus a warm restart of 32 provisioned ONUs; two OLTs on one run loop | `tests/CMakeLists.txt` |
-| End-to-end | `paictl bringup` over Kafka against gopon's ont-simulator with 1024 ONUs and G.988 binary OMCI (`OMCI_FORMAT=json` for the envelope), plus LOS, dying gasp, deactivation failure, a Type-B switchover of 64 ONUs and a warm restart under the live PON; `OLTS=2` repeats all of it on two OLTs at once | `tests/e2e/run.sh` |
+| End-to-end | `paictl bringup` over Kafka against pai-onusim with 1024 ONUs and G.988 binary OMCI (`OMCI_FORMAT=json` for the envelope), plus LOS, dying gasp, deactivation failure, a Type-B switchover of 64 ONUs and a warm restart under the live PON; `OLTS=2` repeats all of it on two OLTs at once | `tests/e2e/run.sh` |

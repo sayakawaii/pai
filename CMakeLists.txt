@@ -77,6 +77,9 @@ endif()
 
 if(PAI_BUILD_TOOLS)
   add_subdirectory(tools/paictl)
+  if(PAI_BUILD_VPAI)
+    add_subdirectory(tools/onusim)
+  endif()
 endif()
 
 set(PAI_HAVE_OPENOLT OFF)

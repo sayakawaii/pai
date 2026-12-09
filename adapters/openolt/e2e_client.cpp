@@ -1,7 +1,7 @@
 // pai-openolt-e2e: drives a running OpenOLT agent the way VOLTHA's openolt
 // adapter does (indications, activation on discovery, OMCI, tech profile,
 // flows, statistics, teardown) and checks every step. Used by
-// tests/e2e/run.sh against gopon's ont-simulator.
+// tests/e2e/run.sh against pai-onusim.
 //
 // SPDX-License-Identifier: Apache-2.0
 #include <atomic>

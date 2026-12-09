@@ -74,7 +74,7 @@ One host-path API for applications, with two backends below it.
      VID a UNI uses (the OpenOLT flow carries `uni_id`), and the component
      adds it.
 
-   Backend A was implemented first: vpai and gopon exercise it end to end.
+   Backend A was implemented first: vpai and its simulated ONUs exercise it end to end.
    Backend B (`pai/hostpath/sai.h`) loads a SAI library at run time and
    uses ACL user-defined traps for every rule, since one mechanism covers
    both directions and the custom matches; each rated rule gets its own
@@ -99,6 +99,6 @@ One host-path API for applications, with two backends below it.
 - With both backends in one box, a subscriber rule and the uplink rules of
   the same service live on different chips. `hostpath` creates and removes
   them together and rolls back on failure.
-- vpai gains a frame path to gopon (`pkt.upstream` / `pkt.downstream`), so
+- vpai gains a frame path to the simulated ONUs (`pkt.upstream` / `pkt.downstream`), so
   the e2e suites can run the ONOS DHCP, IGMP and 802.1X applications against
   simulated subscribers.

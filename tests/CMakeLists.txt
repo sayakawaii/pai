@@ -25,12 +25,11 @@ gtest_discover_tests(pai_unit_tests PROPERTIES LABELS unit)
 
 if(PAI_BUILD_VPAI)
   find_package(nlohmann_json 3.10 REQUIRED)
-  add_executable(vpai_unit_tests unit/vpai_omci_codec_test.cpp unit/vpai_phy_test.cpp
-    ${PROJECT_SOURCE_DIR}/drivers/vpai/omci_codec.cpp ${PROJECT_SOURCE_DIR}/drivers/vpai/omci_me.cpp
+  add_executable(vpai_unit_tests unit/vpai_omci_codec_test.cpp unit/vpai_phy_test.cpp unit/vpai_onu_fleet_test.cpp
     ${PROJECT_SOURCE_DIR}/drivers/vpai/phy.cpp)
   set_target_properties(vpai_unit_tests PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
   target_include_directories(vpai_unit_tests PRIVATE ${PROJECT_SOURCE_DIR}/drivers/vpai ${PROJECT_SOURCE_DIR}/include)
-  target_link_libraries(vpai_unit_tests PRIVATE nlohmann_json::nlohmann_json GTest::gtest_main)
+  target_link_libraries(vpai_unit_tests PRIVATE vpai_sim GTest::gtest_main)
   gtest_discover_tests(vpai_unit_tests PROPERTIES LABELS unit)
 
   add_executable(pai_conformance conformance/conformance_test.cpp conformance/report.cpp)
@@ -87,7 +86,7 @@ if(PAI_BUILD_VPAI)
     target_link_libraries(pai_saivs_tests PRIVATE pai::hostpath GTest::gtest_main)
     add_dependencies(pai_saivs_tests pai_drv_vpai)
     gtest_discover_tests(pai_saivs_tests PROPERTIES LABELS saivs RUN_SERIAL TRUE
-      SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]")
+      SKIP_REGULAR_EXPRESSION "\\[  SKIPPED")
   endif()
 
   find_package(Python3 COMPONENTS Interpreter)
@@ -127,7 +126,7 @@ if(PAI_BUILD_TOOLS AND PAI_BUILD_VPAI)
             --pons 2 --onus 16 --timeout 60 --keepalive-ms 200 --fault-test --protection-test --warm-restart-test)
   set_tests_properties(paictl_loopback_multi_olt PROPERTIES LABELS tool TIMEOUT 120)
 
-  add_test(NAME e2e_gopon_1024
+  add_test(NAME e2e_onusim_1024
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/e2e/run.sh)
-  set_tests_properties(e2e_gopon_1024 PROPERTIES LABELS e2e TIMEOUT 1200 SKIP_RETURN_CODE 77)
+  set_tests_properties(e2e_onusim_1024 PROPERTIES LABELS e2e TIMEOUT 1200 SKIP_RETURN_CODE 77)
 endif()

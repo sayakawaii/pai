@@ -1,5 +1,6 @@
 # VOLTHA (rw-core, openolt and openonu adapters) managing PAI OLTs through
-# pai-openolt-agent, on gopon's compose network and Kafka (redpanda).
+# pai-openolt-agent, on the simulators' compose network and Kafka (redpanda,
+# tests/e2e/sim).
 # Started by tests/e2e/run.sh with CLIENT=voltha; see docs/openolt.md.
 name: pai-voltha
 
@@ -17,7 +18,7 @@ x-pai-agent: &pai-agent
     N1: ${N1:-}
   cap_add: [NET_ADMIN]
   devices: ["/dev/net/tun:/dev/net/tun"]
-  networks: [gopon]
+  networks: [sim]
 
 services:
   etcd:
@@ -29,7 +30,7 @@ services:
       - --data-dir=/tmp/etcd
       - --listen-client-urls=http://0.0.0.0:2379
       - --advertise-client-urls=http://etcd:2379
-    networks: [gopon]
+    networks: [sim]
 
   rw-core:
     image: voltha/voltha-rw-core:${VOLTHA_TAG:-master}
@@ -51,7 +52,7 @@ services:
       - -log_level=INFO
     ports: ["127.0.0.1:55555:55555"]
     depends_on: [etcd]
-    networks: [gopon]
+    networks: [sim]
 
   # Stands in for the SDN controller's port-status stream when ONOS is not
   # run. The core queues logical port events (100 deep) until someone reads
@@ -64,7 +65,7 @@ services:
     command: [-plaintext, -max-time, "0", "rw-core:55555", voltha.VolthaService/ReceiveChangeEvents]
     restart: on-failure
     depends_on: [rw-core]
-    networks: [gopon]
+    networks: [sim]
 
   # SDN controller: ONOS with the access apps, reached through ofagent.
   onos:
@@ -75,7 +76,7 @@ services:
       ONOS_APPS: drivers,openflow-base,org.opencord.sadis,org.opencord.olt
       JAVA_OPTS: -Xms512m -Xmx1g
     ports: ["127.0.0.1:8181:8181"]
-    networks: [gopon]
+    networks: [sim]
 
   ofagent:
     image: voltha/voltha-ofagent-go:${VOLTHA_OFAGENT_TAG:-master}
@@ -89,7 +90,7 @@ services:
       - -device-refresh-interval=10s
       - -log_level=INFO
     depends_on: [rw-core, onos]
-    networks: [gopon]
+    networks: [sim]
 
   openolt-adapter:
     image: voltha/voltha-openolt-adapter:${VOLTHA_OPENOLT_TAG:-master}
@@ -106,7 +107,7 @@ services:
       - -probe_address=:8080
       - -log_level=INFO
     depends_on: [rw-core]
-    networks: [gopon]
+    networks: [sim]
 
   openonu-adapter:
     image: ${VOLTHA_OPENONU_IMAGE:-voltha/voltha-openonu-adapter-go:master}
@@ -128,7 +129,7 @@ services:
       - -mib_audit_interval=${OPENONU_MIB_AUDIT_INTERVAL:-0s}
       - -log_level=INFO
     depends_on: [rw-core]
-    networks: [gopon]
+    networks: [sim]
 
   pai-olt-1:
     <<: *pai-agent
@@ -142,6 +143,6 @@ services:
     command: [sh, tests/e2e/voltha/agent.sh, "2"]
 
 networks:
-  gopon:
+  sim:
     external: true
-    name: ${GOPON_NETWORK:-gopon_default}
+    name: ${PAI_NETWORK:-pai-e2e}

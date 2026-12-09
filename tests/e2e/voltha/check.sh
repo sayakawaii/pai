@@ -103,7 +103,7 @@ if [[ -n "${ONOS:-}" ]]; then
   # EAPOL flow sends it) from the first ONU of the first OLT is lifted by the
   # OLT's EAPOL trap and reaches ONOS's aaa app through VOLTHA; aaa's
   # EAP-Request/Identity comes back down to that ONU through OnuPacketOut.
-  sim="${GOPON_SIM_REST:-http://127.0.0.1:7200}" sn=SIMS00000001
+  sim="${ONUSIM_REST:-http://127.0.0.1:7200}" sn=SIMS00000001
   eapol_start="0180c200000302000000000181000ffb888e01010000$(printf '%084d' 0)"
   eap_request() { curl -s "$sim/api/packets/sn/$sn" | python3 -c '
 import json, sys

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <memory>
@@ -44,8 +45,19 @@ public:
 
         // Assign every partition at the log end instead of joining a group:
         // no rebalance delay and no replay of stale history.
+        // consume_topics (comma separated) is for the ONU side.
+        std::vector<std::string> topics{topic::kPloamUs, topic::kOmciUs, topic::kDbaSr, topic::kCommands};
+        const std::string custom = opt(opts, "consume_topics", "");
+        if (!custom.empty()) {
+            topics.clear();
+            for (std::size_t pos = 0; pos <= custom.size();) {
+                const auto end = std::min(custom.find(',', pos), custom.size());
+                if (end > pos) topics.push_back(custom.substr(pos, end - pos));
+                pos = end + 1;
+            }
+        }
         std::vector<RdKafka::TopicPartition*> parts;
-        for (const auto& t : {topic::kPloamUs, topic::kOmciUs, topic::kDbaSr, topic::kCommands}) {
+        for (const auto& t : topics) {
             int count = 0;
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(wait_s);
             while (count == 0) {
@@ -62,13 +74,14 @@ public:
         }
         // Created together with the topics above by simulators that have a
         // packet path; without it traps never fire.
-        if (const int count = partition_count(topic::kPacketUs); count > 0) {
-            for (int p = 0; p < count; ++p)
+        const int packet_parts = custom.empty() ? partition_count(topic::kPacketUs) : -1;
+        if (packet_parts > 0) {
+            for (int p = 0; p < packet_parts; ++p)
                 parts.push_back(RdKafka::TopicPartition::create(topic::kPacketUs, p, RdKafka::Topic::OFFSET_END));
             // Downstream frames are rare; without cached metadata the first
             // one waits about a second for a lookup.
             partition_count(topic::kPacketDs);
-        } else {
+        } else if (packet_parts == 0) {
             std::fprintf(stderr, "vpai: no topic %s on %s, packet path disabled\n", topic::kPacketUs.c_str(),
                          brokers_.c_str());
         }

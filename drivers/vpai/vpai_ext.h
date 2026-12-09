@@ -8,7 +8,7 @@
 #include <pai/drv/pai_drv.h>
 
 /*
- * OLT, set-only, u8list: a gopon `commands` envelope (JSON) to publish, e.g.
+ * OLT, set-only, u8list: a `commands` envelope (JSON) to publish, e.g.
  *   {"kind":"onu_power_off","pon":0,"onu":3}
  * vpai fills in olt/id/ts. This is a test hook for injecting physical-layer
  * events (power loss, fibre cut) into the simulated ONUs, and subscriber
