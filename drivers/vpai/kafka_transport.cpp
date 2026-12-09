@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <thread>
@@ -90,6 +91,7 @@ public:
             error = "assign failed: " + RdKafka::err2str(rc);
             return false;
         }
+        if (std::find(topics.begin(), topics.end(), topic::kCommands) != topics.end()) wait_fetching();
         return true;
     }
 
@@ -111,22 +113,54 @@ public:
     void poll(int timeout_ms, std::vector<Message>& out) override {
         producer_->poll(0);
         int wait = timeout_ms;
+        if (!early_.empty()) {
+            std::move(early_.begin(), early_.end(), std::back_inserter(out));
+            early_.clear();
+            wait = 0;
+        }
         for (int i = 0; i < 4096; ++i) {
             std::unique_ptr<RdKafka::Message> m(consumer_->consume(wait));
             wait = 0;
             if (!m || m->err() == RdKafka::ERR__TIMED_OUT) break;
             if (m->err() != RdKafka::ERR_NO_ERROR) continue;
-            Message msg;
-            msg.topic = m->topic_name();
-            if (m->key()) msg.key = *m->key();
-            msg.value.assign(static_cast<const char*>(m->payload()), m->len());
-            out.push_back(std::move(msg));
+            out.push_back(to_message(*m));
         }
     }
 
     std::string describe() const override { return "kafka://" + brokers_; }
 
 private:
+    static Message to_message(const RdKafka::Message& m) {
+        Message msg;
+        msg.topic = m.topic_name();
+        if (m.key()) msg.key = *m.key();
+        msg.value.assign(static_cast<const char*>(m.payload()), m.len());
+        return msg;
+    }
+
+    // Returns once the consumer fetches: it sends itself a marker on the
+    // commands topic and waits for it. A fresh consumer takes a while to
+    // connect and fetch, and a request sent before then (a warm restart's
+    // first keepalive) can have its reply arrive late enough to look like
+    // LOS. The marker names no OLT, so every reader of the topic drops it;
+    // what arrives meanwhile goes to the first poll.
+    void wait_fetching() {
+        const std::string marker =
+            R"({"olt":"vpai-ready/)" + std::to_string(getpid()) + "/" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + R"("})";
+        send(topic::kCommands, "", marker);
+        producer_->flush(2000);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < deadline) {
+            std::unique_ptr<RdKafka::Message> m(consumer_->consume(100));
+            if (!m || m->err() != RdKafka::ERR_NO_ERROR) continue;
+            auto msg = to_message(*m);
+            if (msg.topic == topic::kCommands && msg.value == marker) return;
+            early_.push_back(std::move(msg));
+        }
+        std::fprintf(stderr, "vpai: %s: consumer not fetching after 10 s\n", brokers_.c_str());
+    }
+
     // The log end now. OFFSET_END would be resolved at the first fetch, which
     // can skip replies to requests sent right after start (a warm restart's
     // first keepalive).
@@ -152,6 +186,7 @@ private:
     std::string err_;
     std::unique_ptr<RdKafka::Producer> producer_;
     std::unique_ptr<RdKafka::KafkaConsumer> consumer_;
+    std::vector<Message> early_;  // consumed while waiting in wait_fetching
 };
 
 }  // namespace

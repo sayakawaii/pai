@@ -103,6 +103,13 @@ vcompose() {
 }
 
 cleanup() {
+  local rc=$?
+  if ((rc != 0)); then
+    echo "--- container logs (exit $rc) ---" >&2
+    [[ "$CLIENT" != voltha ]] ||
+      vcompose --profile multi-olt --profile onos --profile no-controller logs --no-color --tail 60 >&2 || true
+    scompose --profile multi-olt logs --no-color --tail 30 >&2 || true
+  fi
   if [[ -z "${KEEP_STACK:-}" ]]; then
     [[ "$CLIENT" != voltha ]] ||
       vcompose --profile multi-olt --profile onos --profile no-controller down >/dev/null 2>&1 || true
