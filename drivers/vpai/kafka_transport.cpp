@@ -69,15 +69,14 @@ public:
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
             }
-            for (int p = 0; p < count; ++p)
-                parts.push_back(RdKafka::TopicPartition::create(t, p, RdKafka::Topic::OFFSET_END));
+            for (int p = 0; p < count; ++p) parts.push_back(RdKafka::TopicPartition::create(t, p, log_end(t, p)));
         }
         // Created together with the topics above by simulators that have a
         // packet path; without it traps never fire.
         const int packet_parts = custom.empty() ? partition_count(topic::kPacketUs) : -1;
         if (packet_parts > 0) {
             for (int p = 0; p < packet_parts; ++p)
-                parts.push_back(RdKafka::TopicPartition::create(topic::kPacketUs, p, RdKafka::Topic::OFFSET_END));
+                parts.push_back(RdKafka::TopicPartition::create(topic::kPacketUs, p, log_end(topic::kPacketUs, p)));
             // Downstream frames are rare; without cached metadata the first
             // one waits about a second for a lookup.
             partition_count(topic::kPacketDs);
@@ -128,6 +127,15 @@ public:
     std::string describe() const override { return "kafka://" + brokers_; }
 
 private:
+    // The log end now. OFFSET_END would be resolved at the first fetch, which
+    // can skip replies to requests sent right after start (a warm restart's
+    // first keepalive).
+    std::int64_t log_end(const std::string& t, int partition) {
+        std::int64_t low = 0, high = 0;
+        if (consumer_->query_watermark_offsets(t, partition, &low, &high, 5000) == RdKafka::ERR_NO_ERROR) return high;
+        return RdKafka::Topic::OFFSET_END;
+    }
+
     int partition_count(const std::string& t) {
         std::unique_ptr<RdKafka::Topic> topic(RdKafka::Topic::create(producer_.get(), t, nullptr, err_));
         RdKafka::Metadata* md = nullptr;
