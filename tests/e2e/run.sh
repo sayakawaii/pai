@@ -26,6 +26,11 @@
 #                 virtual SAI switch, pai-saivs image) with a DHCP server and
 #                 a multicast router behind its NNI, relay DHCP through
 #                 ONOS's dhcpl2relay and proxy IGMP through its igmpproxy
+#                 Or conformance: run pai-conformance on vpai over Kafka, with
+#                 libpai_fixture_command.so driving the simulator as a lab
+#                 test bed (tests/fixture/onusim-bed); fleet default 8 ONUs
+#                 on 2 PONs; REPORT names the JSON report (default
+#                 BUILD_DIR/conformance-onusim.json)
 #   N1            with UPLINK: N:1 VLANs (one S-tag and C-tag for every
 #                 subscriber of an OLT); subscriber frames are lifted in the
 #                 switch, which tells GEM ports apart by their internal tag
@@ -35,6 +40,8 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+CLIENT="${CLIENT:-paictl}"
+if [[ "$CLIENT" == conformance ]]; then ONUS="${ONUS:-8}" PONS="${PONS:-2}"; fi
 ONUS="${ONUS:-1024}"
 PONS="${PONS:-16}"
 OLTS="${OLTS:-1}"
@@ -47,9 +54,10 @@ command -v docker >/dev/null || { echo "docker not available, skipping"; exit 77
 [[ -x "$REPO/$BUILD_DIR/tools/paictl/paictl" && -x "$REPO/$BUILD_DIR/tools/onusim/pai-onusim" ]] ||
   { echo "build $BUILD_DIR first"; exit 1; }
 [[ "$OLTS" == 1 || "$OLTS" == 2 ]] || { echo "OLTS must be 1 or 2"; exit 1; }
-CLIENT="${CLIENT:-paictl}"
+if [[ "$CLIENT" == openolt || "$CLIENT" == conformance ]]; then
+  [[ "$OLTS" == 1 ]] || { echo "CLIENT=$CLIENT runs one OLT"; exit 1; }
+fi
 if [[ "$CLIENT" == openolt ]]; then
-  [[ "$OLTS" == 1 ]] || { echo "CLIENT=openolt runs one OLT"; exit 1; }
   [[ -x "$REPO/$BUILD_DIR/adapters/openolt/pai-openolt-agent" ]] || { echo "build $BUILD_DIR with gRPC first"; exit 1; }
 fi
 if [[ "$CLIENT" == voltha ]]; then
@@ -134,6 +142,21 @@ if [[ "$CLIENT" == openolt ]]; then
       rc=\$?
       kill -INT \$agent; wait \$agent
       exit \$rc"
+  exit
+fi
+
+if [[ "$CLIENT" == conformance ]]; then
+  report="${REPORT:-$BUILD_DIR/conformance-onusim.json}"
+  echo "running pai-conformance on vpai over Kafka, olt-1 with $ONUS ONUs over $PONS PONs, network $NETWORK"
+  docker run --rm --network "$NETWORK" -u "$(id -u):$(id -g)" -v "$REPO:/src" -w /src \
+    -e PAI_DRIVER_PATH="/src/$BUILD_DIR/drivers/vpai" \
+    -e PAI_CONFORMANCE_CONFIG="transport=kafka,brokers=redpanda:9092,olt_id=olt-1,max_pon_ports=32,omci.format=g988" \
+    -e PAI_CONFORMANCE_FIXTURE="/src/$BUILD_DIR/fixtures/command/libpai_fixture_command.so" \
+    -e PAI_CONFORMANCE_FIXTURE_CONFIG=script=/src/tests/fixture/onusim-bed \
+    -e ONUSIM_REST=http://pai-onusim-1:7200 \
+    -e PAI_CONFORMANCE_TESTBED="${TESTBED:-/src/tests/fixture/onusim-bed.json}" \
+    -e PAI_CONFORMANCE_REPORT="/src/$report" \
+    "$IMAGE" "$BUILD_DIR/tests/pai-conformance" ${GTEST_FILTER:+--gtest_filter=$GTEST_FILTER}
   exit
 fi
 

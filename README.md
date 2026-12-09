@@ -63,7 +63,7 @@ suite (the Kafka end-to-end test adds what the simulator models):
 | `third_party/voltha-protos/` | OpenOLT protos, vendored unmodified (Apache-2.0) |
 | `tests/` | unit, conformance, package, e2e |
 | `examples/` | minimal C99 driver, C++ application, C and Python (ctypes) clients of the C API |
-| `docs/` | [driver spec](docs/spec.md), [design](docs/design.md), [object model](docs/object-model.md), [standards mapping](docs/standards-mapping.md), [SAI mapping](docs/sai-mapping.md), [OpenOLT agent](docs/openolt.md), [ABI policy](docs/abi-policy.md), [conformance](docs/conformance.md), [simulated ONUs](docs/simulator.md), [ADRs](docs/adr) |
+| `docs/` | [driver spec](docs/spec.md), [design](docs/design.md), [object model](docs/object-model.md), [standards mapping](docs/standards-mapping.md), [SAI mapping](docs/sai-mapping.md), [OpenOLT agent](docs/openolt.md), [ABI policy](docs/abi-policy.md), [conformance](docs/conformance.md), [certification](docs/certification.md), [simulated ONUs](docs/simulator.md), [ADRs](docs/adr) |
 
 ## Build
 
@@ -218,10 +218,19 @@ PAI_CONFORMANCE_DRIVER=/path/libpai_drv_mychip.so PAI_CONFORMANCE_CONFIG="k=v,k=
 ```
 
 It reports a verdict per tier (core, alarms, flow, protection, twdm,
-host-path, warm-restart). Tests that need a physical stimulus (an ONU losing power, a
-feeder cut) go through a test fixture library you provide for your lab; see
-[conformance](docs/conformance.md).
+host-path, multicast, warm-restart, multi-olt). Tests that need a physical
+stimulus (an ONU losing power, a feeder cut) go through a test fixture:
+`libpai_fixture_command.so` runs your lab's script for each one, or you
+write your own. See [conformance](docs/conformance.md) and, for the lab test
+bed and publishing a claim, [certification](docs/certification.md).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) (commits are signed off under the DCO),
+[GOVERNANCE.md](GOVERNANCE.md), [SECURITY.md](SECURITY.md) and the
+[code of conduct](CODE_OF_CONDUCT.md). Changes are listed in
+[CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
-Apache-2.0
+Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)).

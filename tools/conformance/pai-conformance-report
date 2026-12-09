@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+# Renders a pai-conformance JSON report (PAI_CONFORMANCE_REPORT) as Markdown
+# for publication with a conformance claim, after checking it against the
+# report schema's required fields (docs/certification.md).
+#
+#   pai-conformance-report report.json [-o claim.md]
+import argparse
+import json
+import sys
+
+SCHEMA = "pai-conformance-report/1"
+TIERS = ["core", "alarms", "flow", "protection", "twdm", "host-path", "multicast", "warm-restart", "multi-olt"]
+REQUIRED = ["schema", "generated", "runner", "pai_api_version", "tech", "driver", "tiers", "claim"]
+
+
+def check(r):
+    errors = [f"missing field {k}" for k in REQUIRED if k not in r]
+    if r.get("schema") != SCHEMA:
+        errors.append(f"schema is {r.get('schema')!r}, expected {SCHEMA!r}")
+    for name, t in r.get("tiers", {}).items():
+        counted = {s: sum(1 for x in t.get("tests", []) if x.get("status") == s) for s in ("passed", "failed", "skipped")}
+        if any(counted[s] != t.get(s) for s in counted):
+            errors.append(f"tier {name}: counts do not match its tests")
+        expected = ("FAIL" if t.get("failed") else "NOT TESTED" if not t.get("passed")
+                    else "PARTIAL" if t.get("skipped") else "PASS")
+        if t.get("verdict") != expected:
+            errors.append(f"tier {name}: verdict {t.get('verdict')} but counts give {expected}")
+    claimed = [n for n in TIERS if r.get("tiers", {}).get(n, {}).get("verdict") == "PASS"]
+    if r.get("claim", {}).get("tiers") != claimed:
+        errors.append("claim does not list exactly the PASS tiers")
+    return errors
+
+
+def render(r):
+    d = r["driver"]
+    out = [f"# PAI conformance: {d.get('vendor', '')} {d.get('model', '')}", ""]
+    claim = r["claim"]["tiers"]
+    out += [f"**Claim:** PAI API {r['claim']['api_version']}, tiers: {', '.join(claim) if claim else 'none'}", ""]
+    out += ["| | |", "| --- | --- |",
+            f"| Driver | `{d.get('name', '')}` {d.get('version', '')} |",
+            f"| Technology | {r['tech']} |",
+            f"| Runner | pai-conformance {r['runner'].get('pai_version', '')} |",
+            f"| Fixture | {r.get('fixture') or 'none'} |",
+            f"| Generated | {r['generated']} |", ""]
+    out += ["## Tiers", "", "| Tier | Verdict | Passed | Failed | Skipped |", "| --- | --- | --- | --- | --- |"]
+    for name in TIERS:
+        if name in r["tiers"]:
+            t = r["tiers"][name]
+            out.append(f"| {name} | {t['verdict']} | {t['passed']} | {t['failed']} | {t['skipped']} |")
+    out.append("")
+    if r.get("test_bed"):
+        out += ["## Test bed", "", "```json", json.dumps(r["test_bed"], indent=2), "```", ""]
+    for key, title in (("driver_config", "Driver configuration"), ("fixture_config", "Fixture configuration")):
+        if r.get(key):
+            out += [f"## {title}", "", "| Key | Value |", "| --- | --- |"]
+            out += [f"| `{k}` | `{v}` |" for k, v in r[key].items()] + [""]
+    out += ["## Tests", "", "| Test | Status | Clauses | Note |", "| --- | --- | --- | --- |"]
+    for name in TIERS:
+        for t in r["tiers"].get(name, {}).get("tests", []):
+            note = (t.get("note") or "").strip().splitlines()
+            out.append(f"| `{t['name']}` | {t['status']} | {t.get('clauses', '')} | {note[0].replace('|', '/') if note else ''} |")
+    return "\n".join(out) + "\n"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("report")
+    ap.add_argument("-o", "--output")
+    a = ap.parse_args()
+    with open(a.report) as f:
+        r = json.load(f)
+    errors = check(r)
+    for e in errors:
+        print(f"{a.report}: {e}", file=sys.stderr)
+    if errors:
+        return 1
+    text = render(r)
+    if a.output:
+        with open(a.output, "w") as f:
+            f.write(text)
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+# Lab script for libpai_fixture_command.so that treats pai-onusim as the test
+# bed: stimuli go to the simulator's HTTP interface (docs/simulator.md), as a
+# real bed's go to relays and optical switches. Used by
+# `CLIENT=conformance tests/e2e/run.sh`.
+#   ONUSIM_REST   simulator base URL (default http://127.0.0.1:7200)
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+BASE = os.environ.get("ONUSIM_REST", "http://127.0.0.1:7200")
+ACTIONS = {"onu-los": "los", "onu-power-off": "power-off", "onu-power-on": "power-on"}
+
+
+def post(path, body=None):
+    data = json.dumps(body).encode() if body is not None else b""
+    req = urllib.request.Request(BASE + path, data=data, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status < 300
+    except urllib.error.HTTPError as e:
+        print(f"onusim-bed: {path}: {e.code} {e.read().decode()}", file=sys.stderr)
+        return False
+
+
+def main(argv):
+    if argv[1] == "actions":
+        print("\n".join([*ACTIONS, "send-upstream"]))
+        return 0
+    action, sn = argv[1], argv[4]
+    if action in ACTIONS:
+        return 0 if post(f"/api/onus/{sn}/{ACTIONS[action]}") else 1
+    if action == "send-upstream":
+        return 0 if post(f"/api/packets/sn/{sn}", {"gem": int(argv[5]), "frame": argv[6]}) else 1
+    print(f"onusim-bed: unsupported action {action}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

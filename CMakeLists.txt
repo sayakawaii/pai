@@ -80,6 +80,7 @@ if(PAI_BUILD_TOOLS)
   if(PAI_BUILD_VPAI)
     add_subdirectory(tools/onusim)
   endif()
+  add_subdirectory(fixtures/command)
 endif()
 
 set(PAI_HAVE_OPENOLT OFF)

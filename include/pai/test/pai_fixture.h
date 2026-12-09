@@ -94,7 +94,9 @@ typedef struct pai_fixture_api_t {
     /* ---- version 2; may be NULL ---- */
 
     /* The ONU sends one Ethernet frame upstream on its GEM port gem_id, as a
-     * subscriber device behind a UNI would (host path tests, spec S-8.25). */
+     * subscriber device behind a UNI would (host path tests, spec S-8.25).
+     * Called with target NULL, returns PAI_STATUS_NOT_SUPPORTED when the
+     * fixture cannot send frames after all; any other status means it can. */
     pai_status_t (*send_upstream)(pai_fixture_ctx_t *ctx, const pai_fixture_target_t *target, uint16_t gem_id,
                                   const uint8_t *frame, uint32_t length);
 } pai_fixture_api_t;

@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Template lab script for libpai_fixture_command.so (docs/certification.md).
+# Copy it, fill in the three tables and the three device functions for your
+# test bed, and list only the actions the bed can perform.
+#
+#   lab-script actions
+#   lab-script <action> <pon index> <onu-id> <serial number>
+#   lab-script send-upstream <pon index> <onu-id> <serial number> <gem> <frame hex>
+set -euo pipefail
+
+# Serial number -> power relay outlet of that ONU.
+declare -A OUTLET=([ABCD00000001]=1 [ABCD00000002]=2 [ABCD00000003]=3 [ABCD00000004]=4)
+# Serial number -> variable optical attenuator channel in that ONU's drop.
+declare -A VOA=([ABCD00000001]=1 [ABCD00000002]=2 [ABCD00000003]=3 [ABCD00000004]=4)
+# PON port index -> optical switch port on its feeder.
+declare -A FEEDER=([0]=1 [1]=2)
+
+# Device access; replace with your relay, attenuator and switch tools.
+relay() { echo "relay outlet $1 $2" >&2; }            # relay <outlet> on|off
+voa() { echo "attenuator channel $1 $2 dB" >&2; }     # voa <channel> <dB>
+optical_switch() { echo "switch port $1 $2" >&2; }    # optical_switch <port> open|closed
+
+# Attenuation above the drop's nominal loss, chosen per bed so the ONU's
+# upstream reaches a pre-FEC BER of about 1e-7 (degrade) and 1e-4 (fail).
+DEGRADE_DB=6 FAIL_DB=9 LOS_DB=40
+
+action="$1"
+case "$action" in
+  actions)
+    printf '%s\n' onu-los onu-power-off onu-power-on feeder-cut feeder-restore \
+      onu-signal-degrade onu-signal-fail onu-signal-restore
+    exit 0 ;;
+esac
+pon="$2" sn="$4"
+
+case "$action" in
+  onu-los) voa "${VOA[$sn]}" "$LOS_DB"; sleep 0.5; voa "${VOA[$sn]}" 0 ;;
+  onu-power-off) relay "${OUTLET[$sn]}" off ;;
+  onu-power-on) relay "${OUTLET[$sn]}" on ;;
+  feeder-cut) optical_switch "${FEEDER[$pon]}" open ;;
+  feeder-restore) optical_switch "${FEEDER[$pon]}" closed ;;
+  onu-signal-degrade) voa "${VOA[$sn]}" "$DEGRADE_DB" ;;
+  onu-signal-fail) voa "${VOA[$sn]}" "$FAIL_DB" ;;
+  onu-signal-restore) voa "${VOA[$sn]}" 0 ;;
+  *) echo "unsupported action $action" >&2; exit 2 ;;
+esac

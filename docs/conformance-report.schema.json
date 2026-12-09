@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "pai-conformance-report/1",
+  "title": "PAI conformance report",
+  "description": "Written by pai-conformance when PAI_CONFORMANCE_REPORT is set; see docs/certification.md.",
+  "type": "object",
+  "required": ["schema", "generated", "runner", "pai_api_version", "tech", "driver", "tiers", "claim"],
+  "properties": {
+    "schema": {"const": "pai-conformance-report/1"},
+    "generated": {"type": "string", "format": "date-time", "description": "UTC time the run ended"},
+    "runner": {
+      "type": "object",
+      "required": ["pai_version"],
+      "properties": {"pai_version": {"type": "string", "description": "PAI release pai-conformance was built from"}}
+    },
+    "pai_api_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+$"},
+    "tech": {"enum": ["gpon", "xgpon", "xgspon", "ngpon2", "50gpon"]},
+    "driver_config": {
+      "type": "object",
+      "additionalProperties": {"type": "string"},
+      "description": "PAI_CONFORMANCE_CONFIG; values of credential-like keys are \"<redacted>\""
+    },
+    "fixture_config": {"type": "object", "additionalProperties": {"type": "string"}},
+    "test_bed": {
+      "type": ["object", "null"],
+      "description": "Contents of PAI_CONFORMANCE_TESTBED: the test bed description of docs/certification.md"
+    },
+    "driver": {
+      "type": "object",
+      "required": ["name", "vendor", "model", "version"],
+      "properties": {
+        "name": {"type": "string"},
+        "vendor": {"type": "string", "description": "PAI_OLT_ATTR_VENDOR"},
+        "model": {"type": "string", "description": "PAI_OLT_ATTR_MODEL"},
+        "version": {"type": "string", "description": "PAI_OLT_ATTR_DRIVER_VERSION"}
+      }
+    },
+    "fixture": {"type": ["string", "null"], "description": "path of the fixture library, or null"},
+    "tiers": {
+      "type": "object",
+      "propertyNames": {"enum": ["core", "alarms", "flow", "protection", "twdm", "host-path", "multicast", "warm-restart", "multi-olt"]},
+      "additionalProperties": {
+        "type": "object",
+        "required": ["verdict", "requires", "passed", "failed", "skipped", "tests"],
+        "properties": {
+          "verdict": {"enum": ["PASS", "PARTIAL", "NOT TESTED", "FAIL"]},
+          "requires": {"type": "string"},
+          "passed": {"type": "integer", "minimum": 0},
+          "failed": {"type": "integer", "minimum": 0},
+          "skipped": {"type": "integer", "minimum": 0},
+          "tests": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "status"],
+              "properties": {
+                "name": {"type": "string", "description": "Suite.Test"},
+                "status": {"enum": ["passed", "failed", "skipped"]},
+                "duration_ms": {"type": "integer", "minimum": 0},
+                "clauses": {"type": "string", "description": "spec clauses covered, space separated"},
+                "note": {"type": "string", "description": "reason for a skip or failure"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "claim": {
+      "type": "object",
+      "required": ["api_version", "tiers"],
+      "properties": {
+        "api_version": {"type": "string"},
+        "tiers": {"type": "array", "items": {"type": "string"}, "description": "exactly the tiers with verdict PASS"}
+      }
+    }
+  }
+}

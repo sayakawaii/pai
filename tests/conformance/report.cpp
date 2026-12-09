@@ -2,8 +2,10 @@
 // JSON report when PAI_CONFORMANCE_REPORT names a file.
 #include "report.h"
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <map>
 #include <string>
@@ -32,7 +34,7 @@ struct Tier {
 const std::map<std::string, Tier>& tiers() {
     static const std::map<std::string, Tier> t = {
         {"Core", {"core", "objects, activation, ID rules, OMCI passthrough, authentication"}},
-        {"MultiOlt", {"core", "objects, activation, ID rules, OMCI passthrough, authentication"}},
+        {"MultiOlt", {"multi-olt", "several instances of the default configuration"}},
         {"Alarms", {"alarms", "fixture: ONU LOS, ONU power, feeder cut"}},
         {"Flows", {"flow", "PAI_OBJECT_TYPE_FLOW"}},
         {"Protection", {"protection", "PAI_OBJECT_TYPE_PROTECTION_GROUP, fixture: feeder cut"}},
@@ -44,7 +46,49 @@ const std::map<std::string, Tier>& tiers() {
     return t;
 }
 
-const char* order[] = {"core", "alarms", "flow", "protection", "twdm", "host-path", "multicast", "warm-restart"};
+// "k=v,k=v" as an object, with values of keys that look like credentials
+// replaced: reports get published.
+nlohmann::json config_of(const char* env) {
+    nlohmann::json out = nlohmann::json::object();
+    const std::string s = env ? env : "";
+    for (std::size_t pos = 0; pos < s.size();) {
+        auto end = s.find(',', pos);
+        if (end == std::string::npos) end = s.size();
+        const auto kv = s.substr(pos, end - pos);
+        if (const auto eq = kv.find('='); eq != std::string::npos) {
+            std::string key = kv.substr(0, eq), lower = key;
+            for (auto& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            bool secret = false;
+            for (const char* w : {"password", "passwd", "secret", "token", "key", "credential"})
+                secret = secret || lower.find(w) != std::string::npos;
+            out[key] = secret ? "<redacted>" : kv.substr(eq + 1);
+        }
+        pos = end + 1;
+    }
+    return out;
+}
+
+// PAI_CONFORMANCE_TESTBED names a JSON file describing the test bed
+// (docs/certification.md).
+nlohmann::json test_bed() {
+    const char* path = std::getenv("PAI_CONFORMANCE_TESTBED");
+    if (!path) return nullptr;
+    std::ifstream in(path);
+    auto j = nlohmann::json::parse(in, nullptr, false);
+    if (j.is_discarded()) std::fprintf(stderr, "PAI_CONFORMANCE_TESTBED: %s is not JSON\n", path);
+    return j.is_discarded() ? nlohmann::json(nullptr) : j;
+}
+
+std::string utc_now() {
+    char buf[32];
+    const std::time_t t = std::time(nullptr);
+    std::tm tm{};
+    gmtime_r(&t, &tm);
+    std::strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%SZ", &tm);
+    return buf;
+}
+
+const char* order[] = {"core", "alarms", "flow", "protection", "twdm", "host-path", "multicast", "warm-restart", "multi-olt"};
 
 class Report : public ::testing::EmptyTestEventListener {
     void OnTestProgramEnd(const ::testing::UnitTest& unit) override {
@@ -72,7 +116,9 @@ class Report : public ::testing::EmptyTestEventListener {
                         break;
                     }
                 (status == "passed" ? r.passed : status == "failed" ? r.failed : r.skipped)++;
-                nlohmann::json tj = {{"name", std::string(suite->name()) + "." + info->name()}, {"status", status}};
+                nlohmann::json tj = {{"name", std::string(suite->name()) + "." + info->name()},
+                                     {"status", status},
+                                     {"duration_ms", res->elapsed_time()}};
                 for (int k = 0; k < res->test_property_count(); ++k)
                     if (const auto& p = res->GetTestProperty(k); std::string(p.key()) == "clauses")
                         tj["clauses"] = p.value();
@@ -82,8 +128,16 @@ class Report : public ::testing::EmptyTestEventListener {
         }
 
         const auto& d = driver_info();
-        nlohmann::json report = {{"pai_api_version", std::to_string(PAI_API_VERSION_MAJOR) + "." +
-                                                         std::to_string(PAI_API_VERSION_MINOR)},
+        const std::string api = std::to_string(PAI_API_VERSION_MAJOR) + "." + std::to_string(PAI_API_VERSION_MINOR);
+        const char* tech = std::getenv("PAI_CONFORMANCE_TECH");
+        nlohmann::json report = {{"schema", "pai-conformance-report/1"},
+                                 {"generated", utc_now()},
+                                 {"runner", {{"pai_version", PAI_PROJECT_VERSION}}},
+                                 {"pai_api_version", api},
+                                 {"tech", tech ? tech : "xgspon"},
+                                 {"driver_config", config_of(std::getenv("PAI_CONFORMANCE_CONFIG"))},
+                                 {"fixture_config", config_of(std::getenv("PAI_CONFORMANCE_FIXTURE_CONFIG"))},
+                                 {"test_bed", test_bed()},
                                  {"driver", {{"name", d.driver},
                                              {"vendor", d.vendor},
                                              {"model", d.model},
@@ -109,6 +163,10 @@ class Report : public ::testing::EmptyTestEventListener {
                                      {"skipped", r.skipped},
                                      {"tests", r.tests}};
         }
+        nlohmann::json claimed = nlohmann::json::array();
+        for (const char* name : order)
+            if (report["tiers"].contains(name) && report["tiers"][name]["verdict"] == "PASS") claimed.push_back(name);
+        report["claim"] = {{"api_version", api}, {"tiers", claimed}};
         if (const char* path = std::getenv("PAI_CONFORMANCE_REPORT")) {
             std::ofstream(path) << report.dump(2) << '\n';
             std::printf("  report written to %s\n", path);

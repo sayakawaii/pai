@@ -174,7 +174,8 @@ protected:
     // Opens the fixture if needed; true if it can make ONUs send frames.
     bool fixture_sends_frames() {
         fixture(PAI_FIXTURE_ONU_LOS);
-        return fx_ && fx_api_->version >= 2 && fx_api_->send_upstream;
+        return fx_ && fx_api_->version >= 2 && fx_api_->send_upstream &&
+               fx_api_->send_upstream(fx_, nullptr, 0, nullptr, 0) != PAI_STATUS_NOT_SUPPORTED;
     }
 
     void send_upstream(const pai::PonPort& p, const pai::Onu& onu, std::uint16_t gem_id,
@@ -1568,7 +1569,11 @@ TEST_F(WarmRestart, KeepsOnusOperationalAndObjectIds) {
     EXPECT_EQ(ctx_->type_of(dropped->id()), pai::ObjectType::Null);
 
     // Keepalive keeps running across the restart without any state change.
-    EXPECT_FALSE(run(expect_event(sub, [](const pai::Event&) { return true; }, 1s)));
+    std::string unexpected;
+    EXPECT_FALSE(run(expect_event(sub, [&](const pai::Event& e) {
+        unexpected = pai::describe(e);
+        return true;
+    }, 1s))) << unexpected;
     EXPECT_EQ(*kept2->state(), pai::OnuState::O5);
 }
 

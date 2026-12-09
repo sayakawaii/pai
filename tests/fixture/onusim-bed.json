@@ -1,0 +1,13 @@
+{
+  "description": "pai-onusim on Kafka as the test bed, driven by libpai_fixture_command.so and tests/fixture/onusim-bed",
+  "olt": {"pon_ports": "0 and 1 on the simulated splitter", "technology": "XGS-PON"},
+  "onus": {"count": "8 by default (ONUS)", "source": "pai-onusim", "serial_numbers": "SIMS00000001 and up"},
+  "stimuli": {
+    "onu-los": "simulator command inject_los",
+    "onu-power-off": "simulator command onu_power_off",
+    "onu-power-on": "simulator command onu_power_on",
+    "send-upstream": "simulator upstream frame injection"
+  },
+  "not_available": ["feeder-cut", "feeder-restore", "onu-signal-degrade", "onu-signal-fail", "onu-signal-restore",
+                    "onu-rogue-start", "onu-rogue-stop", "onu-ignore-deactivate", "onu-obey-deactivate"]
+}
