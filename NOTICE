@@ -1,0 +1,14 @@
+PAI - PON Abstraction Interface
+Copyright 2026 The PAI Authors
+
+This product is licensed under the Apache License, Version 2.0 (LICENSE).
+
+It includes unmodified third-party files, each under the Apache License,
+Version 2.0, with its copyright notices in the directory's LICENSE file:
+
+- third_party/sai: SAI headers from the Open Compute Project's SAI
+  repository, v1.19.2 (https://github.com/opencomputeproject/SAI).
+- third_party/voltha-protos: OpenOLT protobuf definitions from the
+  Open Networking Foundation's voltha-protos, v5.7.10
+  (https://github.com/opencord/voltha-protos), including its copy of the
+  googleapis HTTP annotations.
