@@ -126,6 +126,9 @@ scompose --profile multi-olt down >/dev/null 2>&1 || true
 scompose up -d --wait redpanda >/dev/null 2>&1
 docker exec pai-redpanda rpk topic create ploam.downstream ploam.upstream omci.downstream omci.upstream \
   dba.sr dba.grants commands pkt.upstream pkt.downstream >/dev/null
+# The VOLTHA adapters exit at start when their event topic is missing; a
+# metadata lookup does not auto-create it.
+[[ "$CLIENT" != voltha ]] || docker exec pai-redpanda rpk topic create voltha.events >/dev/null
 scompose up -d >/dev/null 2>&1
 for ((i = 0; i < 30; i++)); do
   curl -sf http://127.0.0.1:7200/api/onus >/dev/null && break
