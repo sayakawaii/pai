@@ -342,7 +342,7 @@ adapter would, through the PAI object model.
 
 ```sh
 PAI_CONFORMANCE_DRIVER=openolt PAI_CONFORMANCE_CONFIG=address=10.0.0.5:9191 \
-  PAI_CONFORMANCE_FIXTURE=none pai_conformance --gtest_filter='Core.*'
+  PAI_CONFORMANCE_FIXTURE=none pai_conformance --gtest_filter='Core.*:Flows.*:HostPath.*'
 ```
 
 | Key | Default | Meaning |
@@ -367,21 +367,27 @@ and disables every PON interface; a PON port object enables its interface.
 | ONU alarms | LOS, dying gasp, startup failure, SD, SF, rogue (transmission interference warning), deactivation failure |
 | ONU statistics | `GetOnuStatistics` (BIP, FEC, PLOAM, OMCI counters); activations, LOS events and OMCI messages counted by the driver |
 | GEM port statistics | `GetGemPortStatistics` |
+| flow on a GEM port | `FlowAdd` / `FlowRemove`, `upstream` or `downstream`, cookie = `flow_id`; untagged, single or double tagged classifier with p-bits and EtherType; push, pop or translate the outer tag with p-bit remark; admin down removes it |
+| trap (OLT, PON port, ONU or GEM port scope) | an upstream `trap_to_host` flow per PON port at priority 10000, classifying EAPOL, DHCPv4, DHCPv6, IGMP, PPPoE discovery, ARP, CFM or a custom EtherType / IP protocol / L4 port, and the outer VID; an OLT trap is placed on each PON port without a PON port trap of the same match |
+| `PACKET_RX` | `PacketIndication` `pon`, resolved through the trap flow's `flow_id` to the trap, ONU and GEM port; `RATE_PPS` is policed by the driver (`RATE_DROPS`) |
+| `pai_packet_send` | `OnuPacketOut` to the GEM port's ONU |
 
-OpenOLT provisions an ONU only by activating it, so an ONU created
-administratively down is activated and deactivated at once.
+OpenOLT knows an ONU only once it is activated, so an ONU created
+administratively down is kept by the driver: its T-CONTs, GEM ports,
+flows and traps are created on the agent when it is set admin up.
 
 Not supported, because OpenOLT cannot express it: registration ID
 (password) authentication, key rotation control, the PON port's serial
 number and PLOAM counters, the equalization delay, multicast GEM ports,
-TWDM channel terminations, protection and warm restart. Flows, traps and
-the host path are not implemented yet, so `paictl bringup` discovers and
-activates ONUs but stops at their flows.
+TWDM channel terminations, protection and warm restart; internal-tag
+flows, a flow on an inner VID without an outer one or a PCP 0 match,
+trap actions other than `TRAP` (OpenOLT has no copy or drop), MLD and ND
+traps, and traps on VID 0.
 
 `tests/openolt/driver_conformance.sh` (ctest `openolt_driver_conformance`)
-runs the conformance core tier through the driver against
-`pai-openolt-agent` on vpai's loopback. Eight of its eleven tests pass;
-the other three need password authentication and the PON port's PLOAM
-counters.
+runs the conformance core, flow and host-path tiers through the driver
+against `pai-openolt-agent` on vpai's loopback. All of them pass except
+password authentication, the PON port's PLOAM counters and the trap
+`COPY` action.
 
 The protos are vendored unmodified under `third_party/voltha-protos`.

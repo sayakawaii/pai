@@ -16,7 +16,7 @@ pid=$!
 # Not covered over OpenOLT: password authentication (the protocol has none) and
 # the PON port's SN/PLOAM counters (no statistic carries them).
 PAI_CONFORMANCE_DRIVER=$driver PAI_CONFORMANCE_CONFIG=address=127.0.0.1:$port PAI_CONFORMANCE_FIXTURE=none \
-  "$conformance" --gtest_filter='Core.*-Core.Password*:Core.DiscoversActivatesAndProvisions' || {
+  "$conformance" --gtest_filter='Core.*:Flows.*:HostPath.*-Core.Password*:Core.DiscoversActivatesAndProvisions:HostPath.CreateValidateAndReadBack' || {
   cat "$log"
   exit 1
 }

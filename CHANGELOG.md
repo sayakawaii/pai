@@ -31,8 +31,9 @@ ABI ([ABI policy](docs/abi-policy.md)).
   other entry `SAI_STATUS_NOT_IMPLEMENTED`
   ([SAI mapping](docs/sai-mapping.md#a-prototype-on-pai)).
 - `openolt` driver: PAI on an OLT running an OpenOLT agent (gRPC client);
-  PON ports, ONUs, T-CONTs, GEM ports, OMCI, alarms and statistics. Core
-  conformance tier except password authentication and PLOAM counters
+  PON ports, ONUs, T-CONTs, GEM ports, OMCI, alarms, statistics, flows,
+  traps and the host path. Core, flow and host-path conformance tiers
+  except password authentication, PLOAM counters and the trap `COPY` action
   ([OpenOLT](docs/openolt.md#pai-driver-over-an-openolt-agent)).
 
 ## 0.5.0
