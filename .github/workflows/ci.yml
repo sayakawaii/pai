@@ -129,4 +129,4 @@ jobs:
           chmod +x "$HOME/.local/bin/voltctl"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: VOLTHA, two OLTs, subscribers through ONOS
-        run: ONOS=1 CLIENT=voltha OLTS=2 ONUS=16 PONS=2 TIMEOUT=900 tests/e2e/run.sh
+        run: ONOS=1 LOS=1 CLIENT=voltha OLTS=2 ONUS=16 PONS=2 TIMEOUT=900 tests/e2e/run.sh

@@ -20,6 +20,9 @@
 #   ONU_DONE      ONU state CLIENT=voltha waits for (see voltha/check.sh)
 #   ONOS          with CLIENT=voltha: also run ONOS and ofagent, provision a
 #                 subscriber on every UNI and remove them again
+#   LOS           with CLIENT=voltha: power an ONU off in the simulator and
+#                 check VOLTHA's dying gasp and LOS events and the ONU
+#                 unreachable, then power it on and check both cleared
 #   KEEP_DEVICES  with CLIENT=voltha: stop before disabling and deleting the
 #                 OLTs in VOLTHA
 #   UPLINK        with CLIENT=voltha ONOS=1: give each OLT a switch (SONiC's

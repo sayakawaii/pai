@@ -55,7 +55,7 @@ def openolt(text):
 
 def voltha(text):
     lines_matching(text, r"(OLTs active, |logical devices:|subscribers provisioned|subscribers removed|"
-                         r"host path:|e2e passed)")
+                         r"host path:|LOS: |e2e passed)")
 
 
 def conformance(path):

@@ -283,6 +283,43 @@ s.send(bytes.fromhex(sys.argv[2]))' "swpon$pon" "$stream"
   done
   echo "[$((SECONDS - t0))s] subscribers removed; olt app flows $(olt_flows) (NNI traps and default EAPOL)"
 fi
+if [[ -n "${LOS:-}" ]]; then
+  # A fault seen in VOLTHA: the simulator powers an ONU off, vpai raises
+  # dying gasp and LOS, the agent sends them as alarm indications with the
+  # ONU down, and the openolt adapter publishes them on voltha.events while
+  # VOLTHA shows the ONU unreachable. Powered on, the ONU activates again,
+  # LOS clears and VOLTHA has it back where it was.
+  sim="${ONUSIM_REST:-http://127.0.0.1:7200}" lsn=SIMS00000002
+  onu_of() { v device list -o json | python3 -c '
+import json, sys
+for d in json.load(sys.stdin):
+    if d.get("serialNumber") == sys.argv[1]:
+        print(d.get("operStatus", ""), d.get("connectStatus", ""), d.get("reason", "") or "-")' "$1"; }
+  # How often each event in "$@" is on voltha.events.
+  events() { docker exec pai-redpanda rpk topic consume voltha.events -o :end -f '%v\n' 2>/dev/null |
+    python3 -c '
+import sys
+data = sys.stdin.buffer.read()
+print(" ".join(str(data.count(e.encode())) for e in sys.argv[1:]))' "$@"; }
+  alarms=(ONU_DYING_GASP_RAISE_EVENT ONU_LOSS_OF_SIGNAL_RAISE_EVENT ONU_DYING_GASP_CLEAR_EVENT ONU_LOSS_OF_SIGNAL_CLEAR_EVENT)
+  read -r gasp0 los0 gasp_clear0 los_clear0 < <(events "${alarms[@]}")
+  gasp=0 los=0 gasp_clear=0 los_clear=0 now=""
+  curl -sf -X POST "$sim/api/onus/$lsn/power-off" >/dev/null || fail "cannot power off $lsn"
+  until read -r gasp los _ < <(events "${alarms[@]}") && ((gasp > gasp0 && los > los0)) &&
+    [[ "$(onu_of "$lsn")" == *UNREACHABLE* ]]; do
+    ((SECONDS < deadline)) || fail "after power-off $lsn is $(onu_of "$lsn"), events (dying gasp, LOS raised): $gasp $los"
+    sleep 2
+  done
+  echo "[$((SECONDS - t0))s] LOS: $lsn powered off; voltha.events has ONU_DYING_GASP and ONU_LOSS_OF_SIGNAL raised," \
+    "VOLTHA has the ONU $(onu_of "$lsn")"
+  curl -sf -X POST "$sim/api/onus/$lsn/power-on" >/dev/null || fail "cannot power on $lsn"
+  until read -r _ _ gasp_clear los_clear < <(events "${alarms[@]}") &&
+    ((gasp_clear > gasp_clear0 && los_clear > los_clear0)) && now="$(onu_of "$lsn")" && [[ "$now" =~ ^$ONU_DONE$ ]]; do
+    ((SECONDS < deadline)) || fail "after power-on $lsn is $(onu_of "$lsn"), events (dying gasp, LOS cleared): $gasp_clear $los_clear"
+    sleep 3
+  done
+  echo "[$((SECONDS - t0))s] LOS: $lsn powered on; both cleared, VOLTHA has the ONU $now again"
+fi
 [[ -z "${KEEP_DEVICES:-}" ]] || exit 0
 
 # Disable and delete through VOLTHA; the agent removes the ONUs on the chip.

@@ -75,7 +75,14 @@ Markdown a vendor publishes with a claim in [docs/claims](claims/README.md).
 **5. VOLTHA and ONOS (`--voltha`).** Unmodified VOLTHA (rw-core, openolt and
 openonu adapters) manages two PAI OLTs through `pai-openolt-agent`, and ONOS
 with the access apps provisions a subscriber on every UNI and removes them
-again. It needs `voltctl` on `PATH` and access to the VOLTHA images.
+again. Then the simulator powers one ONU off: vpai raises dying gasp and
+LOS, the agent passes them on as OpenOLT alarm indications, and VOLTHA
+publishes `ONU_DYING_GASP_RAISE_EVENT` and `ONU_LOSS_OF_SIGNAL_RAISE_EVENT`
+on `voltha.events` and shows the ONU `UNREACHABLE`. Powered on, the ONU
+activates again, both alarms clear and VOLTHA has it `ACTIVE REACHABLE`.
+Protection switchover stays in act 1: OpenOLT has no protection, so VOLTHA
+cannot show it. Act 5 needs `voltctl` on `PATH` and access to the VOLTHA
+images.
 
 ## For a vendor
 

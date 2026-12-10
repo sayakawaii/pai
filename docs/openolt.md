@@ -220,6 +220,12 @@ Each ONU must reach `ACTIVE REACHABLE initial-mib-downloaded` (`ONU_DONE`
 picks another state). Two OLTs with 256 ONUs get there in about 30 s and
 the whole run takes about 55 s.
 
+With `LOS=1`, before the OLTs are deleted, the simulator powers
+`SIMS00000002` off. VOLTHA must publish `ONU_DYING_GASP_RAISE_EVENT` and
+`ONU_LOSS_OF_SIGNAL_RAISE_EVENT` on `voltha.events` and show the ONU
+`UNREACHABLE`; powered on, both `_CLEAR_EVENT`s must follow and the ONU must
+be back at `ONU_DONE`.
+
 With `ONOS=1` the stack adds ONOS (the `voltha-onos` image with the olt
 and sadis apps) and ofagent, and `check.sh` goes on to subscriber
 provisioning through `tests/e2e/voltha/onos.py`:

@@ -90,9 +90,10 @@ echo "   $logs/claim.md"
 if [[ -n "$VOLTHA" ]]; then
   act "5. VOLTHA and ONOS manage two PAI OLTs" \
     "Unmodified VOLTHA (rw-core, openolt and openonu adapters) and ONOS with the" \
-    "access apps provision a subscriber on every UNI of 2 x 16 ONUs."
+    "access apps provision a subscriber on every UNI of 2 x 16 ONUs; then an ONU" \
+    "loses power and VOLTHA reports dying gasp and LOS, cleared once it is back."
   command -v voltctl >/dev/null || { echo "act 5 needs voltctl on PATH" >&2; exit 1; }
-  run voltha env CLIENT=voltha ONOS=1 OLTS=2 ONUS=16 PONS=2 TIMEOUT=900 tests/e2e/run.sh
+  run voltha env CLIENT=voltha ONOS=1 LOS=1 OLTS=2 ONUS=16 PONS=2 TIMEOUT=900 tests/e2e/run.sh
   narrate voltha "$logs/voltha.log"
 fi
 
