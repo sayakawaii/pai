@@ -49,6 +49,18 @@ suite (the Kafka end-to-end test adds what the simulator models):
   flows onto them.
 - Disabled ONUs (0.6): `disabled` denies an ONU's serial number upstream
   access (Disable_Serial_Number, O7) until it is cleared.
+- OpenOLT driver (0.6): `libpai_drv_openolt` puts the PAI object model in
+  front of any OpenOLT agent (BBSim, a hardware OLT's agent, or
+  `pai-openolt-agent`): PON ports, ONUs, T-CONTs, GEM ports, OMCI, alarms,
+  statistics, flows, traps and the host path, checked by the conformance
+  suite against both `pai-openolt-agent` and BBSim
+  ([OpenOLT](docs/openolt.md#pai-driver-over-an-openolt-agent)).
+- Multicast replication in the switch (0.6): SAI L2MC groups on the
+  multicast VLAN, programmed by the OpenOLT agent from multicast flows
+  ([SAI mapping](docs/sai-mapping.md#multicast-replication-on-the-switch)).
+- SAI PON prototype (0.6): `libpai-sai-pon` implements SAI's experimental
+  PON API on PAI's C API for its core objects
+  ([SAI mapping](docs/sai-mapping.md#a-prototype-on-pai)).
 
 ## Layout
 
@@ -95,7 +107,9 @@ docker run --rm --cap-add NET_ADMIN --device /dev/net/tun -v "$PWD:/src" -w /src
 
 `demo/run.sh` runs the whole story in about a minute: an application, the
 OpenOLT agent and the conformance suite on one driver, ending in a
-publishable claim ([demo](docs/demo.md)).
+publishable claim ([demo](docs/demo.md)). `demo/run.sh --voltha` adds VOLTHA
+and ONOS on two OLTs, where an ONU's power-off shows up as dying gasp and
+LOS events and its power-on clears them.
 
 ```sh
 # In-process loopback, 64 ONUs on 2 PONs, with OMCI MIB upload and a LOS / dying-gasp check
@@ -108,6 +122,9 @@ tests/e2e/run.sh
 
 # Two OLTs at once (two simulators), one run loop
 OLTS=2 tests/e2e/run.sh
+
+# The OpenOLT driver against BBSim (Docker), conformance core, flow and host-path tiers
+tests/openolt/bbsim.sh
 ```
 
 Reference run (WSL2 laptop, pai-onusim, 1024 ONUs on 16 XGS-PON ports):

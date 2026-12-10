@@ -387,9 +387,9 @@ TEST_F(Core, OmciPassthroughMibUpload) {
                 auto nx = co_await req(o::request(static_cast<std::uint16_t>(3 + i), o::kMibUploadNext, 2, 0,
                                                   {static_cast<std::uint8_t>(i >> 8), static_cast<std::uint8_t>(i)}));
                 if (!nx) co_return std::format("MIB upload next {}", i);
-                ont_g |= nx->u16(0) == 256;
+                ont_g |= nx->u16(0) == 256 || nx->u16(0) == 257;
             }
-            if (!ont_g) co_return "no ONU-G (class 256) in the MIB upload";
+            if (!ont_g) co_return "no ONU-G or ONU2-G (class 256, 257) in the MIB upload";
             // ONU-G vendor ID (attribute 1).
             auto get = co_await req(o::request(0x7000, o::kGet, 256, 0, {0x80, 0x00}));
             if (!get || get->contents[0] != 0 || get->u16(1) != 0x8000) co_return "Get ONU-G vendor ID";
@@ -973,13 +973,15 @@ protected:
             auto o = pon_.create_onu({.serial = *pai::SerialNumber::parse(std::format("FLOW{:08X}", onu_id)),
                                       .onu_id = onu_id});
             EXPECT_TRUE(o) << o.error().describe();
+            if (!o) return {};
             onu = *o;
         }
         auto tc = onu.create_tcont({.alloc_id = gem_id, .dba_profile = profile_.id()});
         EXPECT_TRUE(tc) << tc.error().describe();
+        if (!tc) return {};
         auto g = tc->create_gem_port({.gem_id = gem_id, .direction = dir});
         EXPECT_TRUE(g) << g.error().describe();
-        return *g;
+        return g ? *g : pai::GemPort{};
     }
 
     static pai::FlowSpec upstream(std::uint16_t c_vid) {
@@ -1166,10 +1168,21 @@ Bytes eapol(std::optional<std::uint16_t> vid = std::nullopt) {
     return ethernet({0x01, 0x80, 0xc2, 0x00, 0x00, 0x03}, vid, 0x888E, {0x01, 0x01, 0x00, 0x00});
 }
 
-// The UDP header of a DHCPDISCOVER, client port 68 to server port 67.
+// DHCPDISCOVER, client port 68 to server port 67 (RFC 2131): BOOTP header,
+// magic cookie, message type option, end.
 Bytes dhcp(std::optional<std::uint16_t> vid = std::nullopt) {
-    return ethernet({0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, vid, 0x0800,
-                    ipv4(17, {0x00, 68, 0x00, 67, 0x00, 0x08, 0x00, 0x00}));
+    Bytes bootp(236);
+    bootp[0] = 1;  // BOOTREQUEST
+    bootp[1] = 1;  // Ethernet
+    bootp[2] = 6;
+    bootp[4] = 0x50;  // xid
+    const std::uint8_t chaddr[] = {0x02, 0x00, 0x5e, 0x00, 0x00, 0x01};
+    std::ranges::copy(chaddr, bootp.begin() + 28);
+    bootp.insert(bootp.end(), {0x63, 0x82, 0x53, 0x63, 53, 1, 1, 255});
+    const auto len = static_cast<std::uint16_t>(8 + bootp.size());
+    Bytes udp = {0x00, 68, 0x00, 67, static_cast<std::uint8_t>(len >> 8), static_cast<std::uint8_t>(len), 0x00, 0x00};
+    udp.insert(udp.end(), bootp.begin(), bootp.end());
+    return ethernet({0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, vid, 0x0800, ipv4(17, udp));
 }
 
 // IGMPv2 membership report.
@@ -1192,11 +1205,13 @@ protected:
         auto o = pon_.create_onu({.serial = *pai::SerialNumber::parse(std::format("TRAP{:08X}", onu_id)),
                                   .onu_id = onu_id});
         EXPECT_TRUE(o) << o.error().describe();
+        if (!o) return {};
         auto tc = o->create_tcont({.alloc_id = gem_id, .dba_profile = profile_.id()});
         EXPECT_TRUE(tc) << tc.error().describe();
+        if (!tc) return {};
         auto g = tc->create_gem_port({.gem_id = gem_id});
         EXPECT_TRUE(g) << g.error().describe();
-        return *g;
+        return g ? *g : pai::GemPort{};
     }
 
     // ONU 1 in O5 with GEM port 1025 on an assigned T-CONT.
@@ -1419,11 +1434,13 @@ protected:
         auto o = pon_.create_onu({.serial = *pai::SerialNumber::parse(std::format("MCST{:08X}", onu_id)),
                                   .onu_id = onu_id});
         EXPECT_TRUE(o) << o.error().describe();
+        if (!o) return {};
         auto tc = o->create_tcont({.alloc_id = gem_id, .dba_profile = profile_.id()});
         EXPECT_TRUE(tc) << tc.error().describe();
+        if (!tc) return {};
         auto g = tc->create_gem_port({.gem_id = gem_id});
         EXPECT_TRUE(g) << g.error().describe();
-        return *g;
+        return g ? *g : pai::GemPort{};
     }
 
     pai::Status create_status(const pai::AttrList& attrs) {

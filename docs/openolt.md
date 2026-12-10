@@ -390,4 +390,16 @@ against `pai-openolt-agent` on vpai's loopback. All of them pass except
 password authentication, the PON port's PLOAM counters and the trap
 `COPY` action.
 
+`tests/openolt/bbsim.sh` runs the same tiers against
+[BBSim](https://github.com/opencord/bbsim) 1.16.2, VOLTHA's OLT simulator,
+in Docker (CI job `e2e`). BBSim sizes its ONU-ID, Alloc-ID and GEM port
+ranges from its ONU and UNI counts, so the script gives it wider ones in a
+PON port configuration file. On top of the three gaps above, BBSim does
+not implement `DisableOnuSerialNumber` and answers `GetOnuStatistics` and
+`GetGemPortStatistics` with empty messages, so the disabled-ONU, upstream
+BIP counter and downstream frame counter tests are excluded; ten tests
+pass, and the five that lift frames need a fixture that BBSim's ONUs do not
+offer. Its downstream path accepts only frames it can decode (EAPOL, DHCP,
+IGMP, ICMP).
+
 The protos are vendored unmodified under `third_party/voltha-protos`.

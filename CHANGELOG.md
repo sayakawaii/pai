@@ -34,7 +34,13 @@ ABI ([ABI policy](docs/abi-policy.md)).
   PON ports, ONUs, T-CONTs, GEM ports, OMCI, alarms, statistics, flows,
   traps and the host path. Core, flow and host-path conformance tiers
   except password authentication, PLOAM counters and the trap `COPY` action
-  ([OpenOLT](docs/openolt.md#pai-driver-over-an-openolt-agent)).
+  ([OpenOLT](docs/openolt.md#pai-driver-over-an-openolt-agent)); verified
+  against BBSim (`tests/openolt/bbsim.sh`).
+- VOLTHA end-to-end and demo act 5 (`LOS=1`): an ONU's power-off is seen in
+  VOLTHA as dying gasp and LOS events with the ONU unreachable, and its
+  power-on as the clear events and the ONU back in service.
+- Conformance: the DHCP test frame is a complete DHCPDISCOVER, and the OMCI
+  MIB upload test accepts ONU2-G as well as ONU-G.
 
 ## 0.5.0
 

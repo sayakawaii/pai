@@ -62,7 +62,8 @@ jobs:
         run: gh release create "$GITHUB_REF_NAME" pai-*.tar.gz --title "$GITHUB_REF_NAME" --generate-notes
 
   # vpai over Kafka against pai-onusim: paictl on two OLTs, the OpenOLT
-  # client, and the conformance suite with the command fixture.
+  # client, and the conformance suite with the command fixture; the OpenOLT
+  # driver against BBSim.
   e2e:
     runs-on: ubuntu-24.04
     steps:
@@ -73,6 +74,8 @@ jobs:
         run: OLTS=2 ONUS=256 PONS=8 tests/e2e/run.sh
       - name: OpenOLT client
         run: CLIENT=openolt ONUS=256 PONS=8 tests/e2e/run.sh
+      - name: OpenOLT driver on BBSim
+        run: tests/openolt/bbsim.sh
       - name: Conformance on the simulated test bed
         run: |
           CLIENT=conformance tests/e2e/run.sh
