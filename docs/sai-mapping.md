@@ -179,6 +179,46 @@ channel) with an OMCI engine of its own on top, and on SAI's core API for the
 switch. The other way round does not work; the PON API has no discovery,
 raw OMCI, technology or per-ONU alarms for PAI to drive.
 
+### A prototype on PAI
+
+`adapters/sai_pon` builds `libpai-sai-pon`, a SAI library (`sai_api_initialize`,
+`sai_api_query`, ...) that implements the core of `SAI_API_PON` on the
+northbound C API, to try the stacking above. Its method table is generated
+from the vendored header at build time, so every entry exists; the ones
+below are implemented and every other returns `SAI_STATUS_NOT_IMPLEMENTED`.
+
+| SAI PON object | PAI | Notes |
+| --- | --- | --- |
+| `PON_CONTROLLER` | none | attributes stored; `ALLOW_UNPROVISIONED_ONUS` must stay false |
+| `PON_OLT_INTF` | PON port | `PORT_ID`: the PON port index in decimal; `PON_ENABLE`: `admin_state`; `ENCRYPTION`: `encryption` (downstream and bidirectional alike, broadcast not supported); `ENCRYPTION_KEY_TIME`: `key_rotate_sec`; settings PAI has no counterpart for accept only their default |
+| `PON_OLT_INTF_ONU` | ONU | `ONU_SERIAL_NUMBER`: vendor ID and VSSN in hex, e.g. `ABCD0000002A`; `DISABLE`: `disabled` |
+| `PON_OLT_INTF_ONU_SERVICE_TCONT` | T-CONT | one best-effort DBA profile for all, its maximum from the profile |
+| `PON_OLT_INTF_ONU_SERVICE_GEMPORT` | GEM port | `TCONT_REF`: the Alloc-ID of a T-CONT of the same ONU; encrypted when its interface is |
+| `PON_OLT_INTF_STATE` | PON port, read back | `LOSS_OF_SIGNAL`: enabled and operationally down; `PROTECTION_ROLE` unknown |
+| `PON_OLT_INTF_ONU_STATE`, `..._OPERATIONAL_STATE` | ONU, read back | `OPERATIONAL_STATE`: the activation state number, 5 for O5 |
+| `..._TCONT_STATE`, `..._GEMPORT_STATE` | T-CONT, GEM port, read back | |
+
+Objects are joined by name as the API intends: an ONU names its OLT
+interface, a T-CONT or GEM port its interface and ONU serial number, and
+each must exist when the object is created; removal goes from the GEM ports
+up. The library creates one state object per configuration object (two per
+ONU), reports their creation, changes and removal through
+`SAI_SWITCH_ATTR_PON_STATE_CHANGE_NOTIFY` from its own thread, and lists
+them through `sai_get_object_key`.
+
+Of `SAI_API_SWITCH` there are create, remove, set and get. Creating the
+switch opens the driver; its profile keys are `PAI_DRIVER` (default
+`vpai`), `PAI_CONFIG` (driver configuration, `key=value,key=value`),
+`PAI_PON_TECH` (`gpon`, `xgpon`, `xgspon` (default), `ngpon2`, `50gpon`) and
+`PAI_DBA_MAX_BPS` (default 1000000000). The header leaves the meaning of
+several attributes open (`PORT_ID`, `TCONT_REF`, `OPERATIONAL_STATE`); the
+readings above are this prototype's. `tests/sai_pon` runs an ONU to O5 with
+a T-CONT and a GEM port through the method tables, on vpai's loopback.
+
+What the prototype leaves out is what the API does above a PON MAC: the
+OMCI side (`PON_ONU*`, service configuration profiles, firmware), SLA
+profiles, protection groups, networks and counters.
+
 PAI keeps its own names and model while that API is experimental. What would
 let the two meet cleanly is on SAI's side: object-ID references between PON
 objects, a link from PON and GEM port objects to SAI ports and bridge ports,

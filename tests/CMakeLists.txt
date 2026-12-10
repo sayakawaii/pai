@@ -92,6 +92,17 @@ if(PAI_BUILD_VPAI)
       SKIP_REGULAR_EXPRESSION "\\[  SKIPPED")
   endif()
 
+  if(PAI_HAVE_SAI_PON)
+    add_executable(pai_sai_pon_tests sai_pon/sai_pon_test.cpp)
+    set_target_properties(pai_sai_pon_tests PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+    target_include_directories(pai_sai_pon_tests PRIVATE
+      ${PROJECT_SOURCE_DIR}/third_party/sai/inc ${PROJECT_SOURCE_DIR}/third_party/sai/experimental)
+    target_link_libraries(pai_sai_pon_tests PRIVATE pai_sai_pon GTest::gtest_main)
+    add_dependencies(pai_sai_pon_tests pai_drv_vpai)
+    gtest_discover_tests(pai_sai_pon_tests PROPERTIES LABELS unit
+      ENVIRONMENT "PAI_DRIVER_PATH=$<TARGET_FILE_DIR:pai_drv_vpai>")
+  endif()
+
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
     add_test(NAME capi_python_example

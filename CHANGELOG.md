@@ -26,6 +26,10 @@ ABI ([ABI policy](docs/abi-policy.md)).
   `--switch-multicast` programs them from multicast flows and groups.
 - Documentation: PAI placed against SAI's experimental PON API
   ([SAI mapping](docs/sai-mapping.md)).
+- `libpai-sai-pon` (prototype): SAI's experimental PON API on the C API;
+  OLT interfaces, ONUs, T-CONTs and GEM ports and their state objects, every
+  other entry `SAI_STATUS_NOT_IMPLEMENTED`
+  ([SAI mapping](docs/sai-mapping.md#a-prototype-on-pai)).
 
 ## 0.5.0
 
