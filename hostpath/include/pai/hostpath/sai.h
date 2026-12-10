@@ -19,6 +19,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -138,6 +139,67 @@ private:
     int stop_fd_ = -1;
     std::atomic<bool> running_{false};
     std::thread reader_;
+};
+
+// Multicast replication in the switch (SAI L2MC). A stream entering on an
+// uplink in a multicast VLAN is copied, by its (*,G) entry, out of each
+// switch port facing a PON port with members; the PON MAC sends it once
+// there, on the PON port's multicast GEM port. Unknown groups are not
+// flooded. Ports join the VLAN tagged.
+class SaiMulticast {
+public:
+    struct Group {
+        uint16_t vid = 0;
+        uint32_t address = 0;        // IPv4 group address, host byte order
+        std::set<uint64_t> uplinks;  // SAI ports the stream enters on
+        std::set<uint64_t> outputs;  // SAI ports facing PON ports with members
+        bool operator==(const Group&) const = default;
+    };
+
+    explicit SaiMulticast(SaiSwitch& sw);
+    // Removes what it created.
+    ~SaiMulticast();
+    SaiMulticast(const SaiMulticast&) = delete;
+    SaiMulticast& operator=(const SaiMulticast&) = delete;
+
+    // Makes the switch's groups those of `want`, one per VID and address:
+    // what is no longer wanted goes first. A VLAN the switch already has is
+    // refused (ITEM_ALREADY_EXISTS): this class owns its multicast VLANs.
+    pai_status_t sync(const std::vector<Group>& want);
+    std::vector<Group> groups() const;
+
+    // SAI objects, for inspection: the VLAN of `vid`, the L2MC group of a VID
+    // and address (0 if none) and its members.
+    uint64_t vlan(uint16_t vid) const;
+    uint64_t l2mc_group(uint16_t vid, uint32_t address) const;
+    std::vector<uint64_t> l2mc_members(uint16_t vid, uint32_t address) const;
+
+private:
+    struct Vlan {
+        uint64_t oid = 0;
+        std::map<uint64_t, uint64_t> members;  // SAI port -> VLAN member
+    };
+    struct Installed {
+        Group group;
+        uint64_t oid = 0;                      // L2MC group
+        std::map<uint64_t, uint64_t> members;  // SAI port -> L2MC group member
+        bool entry = false;
+    };
+    using Key = std::pair<uint16_t, uint32_t>;
+    pai_status_t bridge_port(uint64_t port, uint64_t* out);
+    pai_status_t remove_group(Installed& in);
+    pai_status_t entry(const Installed& in, bool create);
+    // Dynamic FDB entries learnt on the VLAN (and bridge port) hold it.
+    void flush(uint64_t vlan, uint64_t bridge_port);
+    pai_status_t remove_vlan_member(uint64_t vlan, uint64_t port, uint64_t member);
+    void clear();
+
+    SaiSwitch& sw_;
+    mutable std::mutex m_;
+    std::map<uint64_t, uint64_t> bridge_ports_;  // SAI port -> bridge port
+    std::set<uint64_t> own_bridge_ports_;        // created here
+    std::map<uint16_t, Vlan> vlans_;
+    std::map<Key, Installed> groups_;
 };
 
 }  // namespace pai::hostpath

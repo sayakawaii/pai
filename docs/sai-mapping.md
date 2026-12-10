@@ -36,6 +36,7 @@ flowchart LR
 | Downstream QoS | none | `SAI_OBJECT_TYPE_QUEUE`, `SCHEDULER`, `POLICER` on the PON port |
 | NNI, S-tag, forwarding | none | `PORT`, `VLAN`, `VLAN_MEMBER`, `BRIDGE` |
 | ACLs, protocol traps (DHCP, PPPoE, IGMP) | none | `ACL_TABLE` / `ACL_ENTRY`, `HOSTIF_TRAP` |
+| Multicast | multicast GEM port on a `PonPort` (one copy per PON port) | `L2MC_GROUP` / `L2MC_ENTRY` on the multicast VLAN: copies to the PON ports with members ([below](#multicast-replication-on-the-switch)) |
 | Protection | `ProtectionGroup` (Type-B, G.808.1 commands) | the PON port's SAI port follows the active PAI port |
 | ONU management | OMCI channel (raw or JSON), alarms | none |
 
@@ -110,6 +111,27 @@ The netdev does not say which trap lifted a frame, so the backend matches
 the frame again against its rules for that port. A rule it cannot express
 (a scope that is not one of its ports, a custom match with no EtherType) is
 refused with `NOT_SUPPORTED`; it is never widened.
+
+## Multicast replication on the switch
+
+A multicast stream crosses the PON once per PON port, on its multicast GEM
+port (S-8.29); getting it to the PON ports that have members is the
+switch's job. `hostpath`'s `SaiMulticast` keeps one L2MC group per
+multicast VLAN and IPv4 group address:
+
+| Multicast | SAI |
+| --- | --- |
+| multicast VLAN | `VLAN` with `IPV4_MCAST_LOOKUP_KEY_TYPE` `XG` and `UNKNOWN_MULTICAST_FLOOD_CONTROL_TYPE` `NONE`: groups nobody joined are not flooded |
+| the uplink the stream enters on, a PON port it leaves on | `VLAN_MEMBER` `TAGGED` on the port's `BRIDGE_PORT` (type `PORT`, in the default .1Q bridge; created if the port has none) |
+| group and its PON ports | `L2MC_GROUP`, one `L2MC_GROUP_MEMBER` per PON-facing port (`L2MC_OUTPUT_ID` its bridge port) |
+| (VLAN, group address) | `L2MC_ENTRY` type `XG`, `bv_id` the VLAN, `PACKET_ACTION` `FORWARD`, `OUTPUT_GROUP_ID` the group |
+
+It syncs to a wanted set: entries, members and VLANs no longer wanted go
+first, then new ones come. Before a VLAN member or VLAN is removed, the
+dynamic FDB entries learnt there are flushed (`flush_fdb_entries` by VLAN and
+bridge port), since they hold it. A VLAN with that ID created by anyone else
+is refused. The OpenOLT agent derives the set from multicast flows and
+groups ([OpenOLT](openolt.md#multicast)).
 
 ## Rules
 

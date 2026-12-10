@@ -21,6 +21,9 @@ ABI ([ABI policy](docs/abi-policy.md)).
   `GetNniPortStatistics` (SAI port counters) and `GetAllocIdStatistics`.
 - vpai: the Kafka transport resolves the log end when it reopens, so replies
   are not lost across a warm restart.
+- Multicast replication in the switch: `hostpath::SaiMulticast` (SAI L2MC
+  groups and entries on the multicast VLAN); the OpenOLT agent's
+  `--switch-multicast` programs them from multicast flows and groups.
 - Documentation: PAI placed against SAI's experimental PON API
   ([SAI mapping](docs/sai-mapping.md)).
 

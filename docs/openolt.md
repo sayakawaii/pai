@@ -26,6 +26,7 @@ pai-openolt-agent --listen 0.0.0.0:9191 --driver vpai \
 | `--sai-nni I=LANE[:NETDEV]` | | NNI `I` is the SAI port with lane `LANE`, its host interface netdev `NETDEV` (default `nni<I>`), repeatable |
 | `--sai-pon I=LANE[:NETDEV]` | | PON port `I` is the SAI port with lane `LANE`, its host interface netdev `NETDEV` (default `pon<I>`), repeatable |
 | `--subscriber-traps pon\|switch` | `pon` if the driver has traps, else `switch` when `--sai-pon` is given | where subscriber frames (DHCP, EAPOL, ...) are lifted. `switch` gives every GEM port an internal tag (lowest free VID per PON port) and binds it, with the line VID of each upstream flow that pushes or translates a tag, to its UNI |
+| `--switch-multicast` | off | replicate multicast streams in the switch (SAI L2MC) to the `--sai-pon` ports of the PON ports a group has members on; needs `--sai-nni` and `--sai-pon` |
 
 The driver must carry G.988 binary OMCI (`PAI_OLT_ATTR_OMCI_FORMAT`); the
 agent refuses to start otherwise, since OpenOLT passes OMCI through
@@ -172,6 +173,15 @@ change: flows and GEM ports nobody needs go first. Without multicast GEM
 ports in the driver (`pai_supports_multicast_gem`) groups and multicast
 flows are accepted with nothing programmed.
 
+With `--switch-multicast` the switch replicates the stream as well: every
+multicast flow that classifies on a VLAN and a group address
+(`classifier.dst_ip`, which VOLTHA's adapter sets from the IPv4 destination
+of the ONOS flow) gives that VLAN and address an L2MC group, entered from
+the flow's `network_intf_id` and sent out of the `--sai-pon` port of every
+PON port the flow's group has members on ([SAI mapping](sai-mapping.md#multicast-replication-on-the-switch)).
+The agent logs the switch's groups on stderr after every change, e.g.
+`pai-openolt-agent: switch multicast: VLAN 4000 239.1.1.1 to PON 0;`.
+
 ## Testing
 
 `tests/openolt/agent_test.cpp` runs the agent in-process on vpai's loopback
@@ -260,12 +270,16 @@ provisioning through `tests/e2e/voltha/onos.py`:
   `configuredMacAddress`, so ONOS's downstream flows differ). Each PON
   port is a port of the virtual switch, wired to vpai's port towards the
   switch (`switch.netdev.<index>`), and the agent runs with
-  `--subscriber-traps switch`. EAPOL, DHCP and IGMP are lifted in the switch.
+  `--subscriber-traps switch --switch-multicast`. EAPOL, DHCP and IGMP are
+  lifted in the switch.
   The DHCP check runs for the first ONU and the next one on the same PON
-  port, and each OFFER has to come back to its own ONU. A frame for
-  239.1.1.1 on VLAN 4000, put on the joined ONU's PON port link in place
-  of the switch replicating the router's stream, has to reach that ONU on
-  GEM 4069 untagged, and no ONU on another PON port.
+  port, and each OFFER has to come back to its own ONU. After the join the
+  agent has to have given VLAN 4000 and 239.1.1.1 an L2MC group with the
+  joined ONU's PON port. libsaivs keeps L2MC objects but forwards nothing
+  between ports (in SONiC the kernel's bridge does), so a frame for
+  239.1.1.1 on VLAN 4000 is put on that PON port's link in place of the
+  replicated stream; it has to reach that ONU on GEM 4069 untagged, and no
+  ONU on another PON port.
 
 ```sh
 ONOS=1 CLIENT=voltha OLTS=2 ONUS=128 PONS=4 VOLTCTL=voltctl tests/e2e/run.sh

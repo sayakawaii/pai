@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <pai/hostpath/sai.h>
 
-extern "C" {
-#include <sai.h>
-}
+#include "sai_util.h"
 
 #include <dlfcn.h>
 #include <linux/if_packet.h>
@@ -25,6 +23,10 @@ extern "C" {
 namespace pai::hostpath {
 
 namespace {
+
+using detail::attr;
+using detail::query;
+using detail::to_pai;
 
 // The service method table has no user pointer: one SAI per process.
 std::mutex g_mutex;
@@ -55,37 +57,6 @@ const sai_service_method_table_t g_services = {profile_get_value, profile_get_ne
 using api_initialize_fn = sai_status_t (*)(uint64_t, const sai_service_method_table_t*);
 using api_query_fn = sai_status_t (*)(sai_api_t, void**);
 using api_uninitialize_fn = sai_status_t (*)();
-
-pai_status_t to_pai(sai_status_t s) {
-    switch (s) {
-    case SAI_STATUS_SUCCESS: return PAI_STATUS_SUCCESS;
-    case SAI_STATUS_NOT_SUPPORTED:
-    case SAI_STATUS_NOT_IMPLEMENTED: return PAI_STATUS_NOT_SUPPORTED;
-    case SAI_STATUS_NO_MEMORY: return PAI_STATUS_NO_MEMORY;
-    case SAI_STATUS_INSUFFICIENT_RESOURCES:
-    case SAI_STATUS_TABLE_FULL: return PAI_STATUS_TABLE_FULL;
-    case SAI_STATUS_INVALID_PARAMETER: return PAI_STATUS_INVALID_PARAMETER;
-    case SAI_STATUS_ITEM_ALREADY_EXISTS: return PAI_STATUS_ITEM_ALREADY_EXISTS;
-    case SAI_STATUS_ITEM_NOT_FOUND: return PAI_STATUS_ITEM_NOT_FOUND;
-    case SAI_STATUS_OBJECT_IN_USE: return PAI_STATUS_OBJECT_IN_USE;
-    default:
-        if (SAI_STATUS_IS_ATTR_NOT_SUPPORTED(s) || SAI_STATUS_IS_ATTR_NOT_IMPLEMENTED(s))
-            return PAI_STATUS_NOT_SUPPORTED;
-        if (SAI_STATUS_IS_INVALID_ATTR_VALUE(s)) return PAI_STATUS_INVALID_ATTR_VALUE;
-        return PAI_STATUS_FAILURE;
-    }
-}
-
-template <class T>
-T* query(const SaiSwitch& sw, sai_api_t api) {
-    return static_cast<T*>(sw.api(api));
-}
-
-sai_attribute_t attr(sai_attr_id_t id) {
-    sai_attribute_t a{};
-    a.id = id;
-    return a;
-}
 
 // One ACL classifier of a protocol; -1: not matched.
 struct Classifier {

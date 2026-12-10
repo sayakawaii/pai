@@ -37,7 +37,9 @@ void usage(const char* argv0) {
                  "  --sai-pon I=LANE[:NETDEV]  PON port I faces the SAI port with lane LANE, its host\n"
                  "                      interface NETDEV (default pon<I>); repeatable\n"
                  "  --subscriber-traps pon|switch  where subscriber traps go (default: pon when the\n"
-                 "                      driver has traps, else switch)\n",
+                 "                      driver has traps, else switch)\n"
+                 "  --switch-multicast  replicate multicast streams in the switch (SAI L2MC) to the\n"
+                 "                      --sai-pon ports of member PON ports\n",
                  argv0);
 }
 
@@ -123,6 +125,8 @@ int main(int argc, char** argv) {
             }
             opt.subscriber_traps = v == "pon" ? pai::openolt::Options::SubscriberTraps::Pon
                                               : pai::openolt::Options::SubscriberTraps::Switch;
+        } else if (arg == "--switch-multicast") {
+            opt.switch_multicast = true;
         } else if (arg == "--pon-ports") {
             opt.pon_ports = static_cast<uint32_t>(std::stoul(value()));
         } else if (arg == "--nni-ports") {

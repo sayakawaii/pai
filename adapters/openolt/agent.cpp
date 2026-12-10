@@ -294,6 +294,10 @@ struct Agent::Impl {
     // nothing programmed.
     std::unique_ptr<hostpath::SaiSwitch> sai_switch;
     std::unique_ptr<hostpath::SaiBackend> sai_backend;
+#ifdef PAI_HOSTPATH_HAS_SAI
+    std::unique_ptr<hostpath::SaiMulticast> switch_mc;
+    std::map<uint32_t, uint64_t> pon_switch_ports;  // OpenOLT PON intf -> SAI port
+#endif
     std::unique_ptr<hostpath::PonBackend> pon_backend;
     std::unique_ptr<hostpath::HostPath> host;
     std::map<uint32_t, uint64_t> nni_ports;  // OpenOLT NNI intf -> SAI port
@@ -314,6 +318,8 @@ struct Agent::Impl {
         uint32_t group = 0;
         uint16_t outer = PAI_VLAN_ANY, inner = PAI_VLAN_ANY;
         uint32_t priority = 0;
+        uint32_t address = 0;  // classifier.dst_ip, the group address
+        uint32_t nni = 0;
     };
     std::map<FlowKey, McastFlow> mcast_flows;
     std::map<std::pair<uint32_t, uint32_t>, pai_object_id_t> mcast_gems;  // (intf, GEM ID)
@@ -721,6 +727,44 @@ struct Agent::Impl {
                 return rc;
             mcast_rules[rule] = oid;
         }
+        return sync_switch_multicast();
+    }
+
+    // The switch's L2MC groups for the multicast flows: one per VLAN and
+    // group address, from the flows' NNIs to the ports facing member PONs.
+    pai_status_t sync_switch_multicast() {
+#ifdef PAI_HOSTPATH_HAS_SAI
+        if (!switch_mc) return PAI_STATUS_SUCCESS;
+        std::map<std::pair<uint16_t, uint32_t>, hostpath::SaiMulticast::Group> want;
+        for (const auto& [_, f] : mcast_flows) {
+            auto g = groups.find(f.group);
+            if (g == groups.end() || !f.address || f.outer == PAI_VLAN_ANY || f.outer == PAI_VLAN_UNTAGGED) continue;
+            auto& w = want[{f.outer, f.address}];
+            w.vid = f.outer;
+            w.address = f.address;
+            if (auto n = nni_ports.find(f.nni); n != nni_ports.end()) w.uplinks.insert(n->second);
+            for (const auto& [intf, _] : g->second)
+                if (auto p = pon_switch_ports.find(intf); p != pon_switch_ports.end()) w.outputs.insert(p->second);
+        }
+        std::vector<hostpath::SaiMulticast::Group> v;
+        for (auto& [_, g] : want) v.push_back(std::move(g));
+        if (v == switch_mc->groups()) return PAI_STATUS_SUCCESS;
+        if (auto rc = switch_mc->sync(v); rc != PAI_STATUS_SUCCESS) return rc;
+        std::string line = "pai-openolt-agent: switch multicast:";
+        if (v.empty()) line += " none";
+        for (const auto& g : v) {
+            char buf[64];
+            std::snprintf(buf, sizeof buf, " VLAN %u %u.%u.%u.%u to", g.vid, g.address >> 24, (g.address >> 16) & 0xff,
+                          (g.address >> 8) & 0xff, g.address & 0xff);
+            line += buf;
+            std::string pons;
+            for (const auto& [intf, port] : pon_switch_ports)
+                if (g.outputs.contains(port)) pons += (pons.empty() ? " PON " : ",") + std::to_string(intf);
+            line += pons.empty() ? " no PON" : pons;
+            line += ";";
+        }
+        std::fprintf(stderr, "%s\n", line.c_str());
+#endif
         return PAI_STATUS_SUCCESS;
     }
 
@@ -1027,10 +1071,29 @@ std::unique_ptr<Agent> Agent::create(const Options& options, std::string* error)
             return nullptr;
         }
         backends.push_back(s->sai_backend.get());
+        if (s->opt.switch_multicast) {
+            if (s->opt.sai.nni.empty() || s->opt.sai.pon.empty()) {
+                if (error) *error = "switch multicast needs the SAI ports of the NNIs and the PON ports";
+                return nullptr;
+            }
+            for (const auto& p : s->opt.sai.pon) {
+                const auto port = s->sai_switch->port_by_lane(p.lane);
+                if (!port) {
+                    if (error) *error = "SAI: no port with lane " + std::to_string(p.lane);
+                    return nullptr;
+                }
+                s->pon_switch_ports[p.intf] = port;
+            }
+            s->switch_mc = std::make_unique<hostpath::SaiMulticast>(*s->sai_switch);
+        }
 #else
         if (error) *error = "built without the SAI host path backend";
         return nullptr;
 #endif
+    }
+    if (s->opt.switch_multicast && s->opt.sai.library.empty()) {
+        if (error) *error = "switch multicast needs a SAI library";
+        return nullptr;
     }
     if (!backends.empty()) {
         s->host = std::make_unique<hostpath::HostPath>(std::move(backends));
@@ -1580,7 +1643,9 @@ Status Agent::FlowAdd(Ctx*, const oo::Flow* in, Empty*) {
         s.mcast_flows[key] = {.group = in->group_id(),
                               .outer = outer,
                               .inner = inner,
-                              .priority = in->priority() > 0 ? static_cast<uint32_t>(in->priority()) : 0};
+                              .priority = in->priority() > 0 ? static_cast<uint32_t>(in->priority()) : 0,
+                              .address = in->classifier().dst_ip(),
+                              .nni = in->network_intf_id() >= 0 ? static_cast<uint32_t>(in->network_intf_id()) : 0};
         return to_status(s.sync_multicast(), "multicast flow " + std::to_string(in->flow_id()));
     }
 

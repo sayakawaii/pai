@@ -238,11 +238,18 @@ print(sum(1 for g in json.load(sys.stdin) or [] if g.get("buckets")))'; }
     done
     echo "[$((SECONDS - t0))s] multicast: $(mcast_groups) group(s) with members on pai-olt-1"
     if [[ -n "${N1:-}" ]]; then
-      # The switch would replicate the router's stream to the PON port; a
-      # frame for 239.1.1.1 on the multicast VLAN put on that link in its
-      # place goes onto the PON once, on GEM 4069 without the VLAN, to every
-      # ONU with that GEM port: the joined one and not one on another PON.
+      # The switch replicates the router's stream to the PON port: the agent
+      # gives the multicast flow's VLAN and group an L2MC group with that
+      # port. libsaivs forwards nothing between ports, so a frame for
+      # 239.1.1.1 on the multicast VLAN is put on that link in its place; it
+      # goes onto the PON once, on GEM 4069 without the VLAN, to every ONU
+      # with that GEM port: the joined one and not one on another PON.
       pon=$(((16#${dsn:4} - 1) % PONS))
+      until docker logs pai-olt-1 2>&1 | grep -q "switch multicast: VLAN 4000 239.1.1.1 to PON $pon;"; do
+        ((SECONDS < deadline)) || fail "no L2MC group for 239.1.1.1 to PON $pon: $(docker logs pai-olt-1 2>&1 | grep 'switch multicast' | tail -1)"
+        sleep 2
+      done
+      echo "[$((SECONDS - t0))s] switch multicast: VLAN 4000 239.1.1.1 replicated to PON $pon (SAI L2MC)"
       stream="$(python3 -c '
 import struct
 udp = struct.pack("!HHHH", 5000, 5000, 8 + 32, 0) + bytes(32)

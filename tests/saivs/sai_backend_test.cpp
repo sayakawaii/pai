@@ -8,6 +8,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <pai/hostpath/sai.h>
 
+extern "C" {
+#include <sai.h>
+}
+
 #include <gtest/gtest.h>
 
 #include <linux/if_packet.h>
@@ -23,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <set>
 #include <thread>
 #include <utility>
 
@@ -317,6 +322,102 @@ TEST_F(SaiBackendTest, RulesTheSwitchCannotHonourAreRefused) {
     ASSERT_EQ(hp_->add(Rule{.match = {.protocol = Protocol::Mld}, .scope = kPon, .action = Action::Drop}, &id),
               PAI_STATUS_SUCCESS);
     EXPECT_EQ(hp_->remove(id), PAI_STATUS_SUCCESS);
+}
+
+// IPv4 UDP to a multicast group, with its multicast MAC.
+std::vector<uint8_t> mcast(std::initializer_list<uint16_t> vids, uint32_t group) {
+    auto f = udp(vids, 5000, 5000);
+    const uint8_t mac[6] = {0x01, 0x00, 0x5e, static_cast<uint8_t>((group >> 16) & 0x7f),
+                            static_cast<uint8_t>(group >> 8), static_cast<uint8_t>(group)};
+    std::copy(mac, mac + 6, f.begin());
+    const size_t ip = 14 + 4 * vids.size();
+    for (int i = 0; i < 4; ++i) f[ip + 16 + i] = static_cast<uint8_t>(group >> (24 - 8 * i));
+    return f;
+}
+
+TEST_F(SaiBackendTest, MulticastGroupsBecomeL2mcEntriesOnTheirVlan) {
+    const auto up = sw_->port_by_lane(kUplinkLane), pon = sw_->port_by_lane(kPonLane);
+    constexpr uint32_t kGroup = 0xEF010101, kOther = 0xEF010102;  // 239.1.1.1, 239.1.1.2
+    auto* vlan_api = static_cast<sai_vlan_api_t*>(sw_->api(SAI_API_VLAN));
+    auto* group_api = static_cast<sai_l2mc_group_api_t*>(sw_->api(SAI_API_L2MC_GROUP));
+    auto* l2mc_api = static_cast<sai_l2mc_api_t*>(sw_->api(SAI_API_L2MC));
+    ASSERT_TRUE(vlan_api && group_api && l2mc_api);
+    const auto vlan_members = [&](uint64_t vlan) {
+        std::vector<sai_object_id_t> v(16);
+        sai_attribute_t a{};
+        a.id = SAI_VLAN_ATTR_MEMBER_LIST;
+        a.value.objlist = {static_cast<uint32_t>(v.size()), v.data()};
+        return vlan_api->get_vlan_attribute(vlan, 1, &a) == SAI_STATUS_SUCCESS ? int(a.value.objlist.count) : -1;
+    };
+    auto* bridge_api = static_cast<sai_bridge_api_t*>(sw_->api(SAI_API_BRIDGE));
+    ASSERT_TRUE(bridge_api);
+    SaiMulticast mc(*sw_);
+    // The SAI ports a group's members send to, read back from the switch.
+    const auto outputs = [&](uint32_t address) {
+        std::set<uint64_t> ports;
+        for (auto m : mc.l2mc_members(4000, address)) {
+            sai_attribute_t a[2] = {};
+            a[0].id = SAI_L2MC_GROUP_MEMBER_ATTR_L2MC_GROUP_ID;
+            a[1].id = SAI_L2MC_GROUP_MEMBER_ATTR_L2MC_OUTPUT_ID;
+            EXPECT_EQ(group_api->get_l2mc_group_member_attribute(m, 2, a), SAI_STATUS_SUCCESS);
+            EXPECT_EQ(a[0].value.oid, mc.l2mc_group(4000, address));
+            sai_attribute_t p{};
+            p.id = SAI_BRIDGE_PORT_ATTR_PORT_ID;
+            EXPECT_EQ(bridge_api->get_bridge_port_attribute(a[1].value.oid, 1, &p), SAI_STATUS_SUCCESS);
+            ports.insert(p.value.oid);
+        }
+        return ports;
+    };
+
+    EXPECT_EQ(mc.sync({{.vid = 4000, .address = 0x0A000001, .uplinks = {up}}}), PAI_STATUS_INVALID_PARAMETER);
+    ASSERT_EQ(mc.sync({{.vid = 4000, .address = kGroup, .uplinks = {up}, .outputs = {pon}}}), PAI_STATUS_SUCCESS);
+    const auto vlan = mc.vlan(4000);
+    const auto group = mc.l2mc_group(4000, kGroup);
+    ASSERT_NE(vlan, 0u);
+    ASSERT_NE(group, 0u);
+    EXPECT_EQ(vlan_members(vlan), 2);
+    EXPECT_EQ(outputs(kGroup), std::set<uint64_t>{pon});
+    sai_attribute_t key{};
+    key.id = SAI_VLAN_ATTR_IPV4_MCAST_LOOKUP_KEY_TYPE;
+    ASSERT_EQ(vlan_api->get_vlan_attribute(vlan, 1, &key), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(key.value.s32, SAI_VLAN_MCAST_LOOKUP_KEY_TYPE_XG);
+    sai_l2mc_entry_t e{};
+    e.switch_id = sw_->id();
+    e.bv_id = vlan;
+    e.type = SAI_L2MC_ENTRY_TYPE_XG;
+    e.destination.addr_family = e.source.addr_family = SAI_IP_ADDR_FAMILY_IPV4;
+    e.destination.addr.ip4 = htonl(kGroup);
+    sai_attribute_t out{};
+    out.id = SAI_L2MC_ENTRY_ATTR_OUTPUT_GROUP_ID;
+    ASSERT_EQ(l2mc_api->get_l2mc_entry_attribute(&e, 1, &out), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(out.value.oid, group);
+
+    // libsaivs forwards nothing between ports (in SONiC the kernel's bridge
+    // does), so the stream is not checked at the PON port; its source MAC,
+    // learnt on the VLAN, has to be flushed before the VLAN can go.
+    uplink_->send(mcast({4000}, kGroup));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    // A second group on the VLAN without members yet, then the first loses its output.
+    ASSERT_EQ(mc.sync({{.vid = 4000, .address = kGroup, .uplinks = {up}, .outputs = {pon}},
+                       {.vid = 4000, .address = kOther, .uplinks = {up}}}),
+              PAI_STATUS_SUCCESS);
+    EXPECT_EQ(mc.vlan(4000), vlan);
+    EXPECT_NE(mc.l2mc_group(4000, kOther), 0u);
+    EXPECT_TRUE(outputs(kOther).empty());
+    ASSERT_EQ(mc.sync({{.vid = 4000, .address = kGroup, .uplinks = {up}}}), PAI_STATUS_SUCCESS);
+    EXPECT_EQ(mc.l2mc_group(4000, kGroup), group);
+    EXPECT_TRUE(outputs(kGroup).empty());
+    EXPECT_EQ(mc.l2mc_group(4000, kOther), 0u);
+    EXPECT_EQ(vlan_members(vlan), 1);
+
+    ASSERT_EQ(mc.sync({}), PAI_STATUS_SUCCESS);
+    EXPECT_EQ(mc.vlan(4000), 0u);
+    EXPECT_EQ(vlan_members(vlan), -1);
+    sai_attribute_t gone{};
+    gone.id = SAI_L2MC_GROUP_ATTR_L2MC_OUTPUT_COUNT;
+    EXPECT_NE(group_api->get_l2mc_group_attribute(group, 1, &gone), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(l2mc_api->get_l2mc_entry_attribute(&e, 1, &out) == SAI_STATUS_SUCCESS, false);
 }
 
 }  // namespace

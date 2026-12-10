@@ -47,6 +47,11 @@ struct Options {
     // internal tag the agent gives each. Auto: the PON MAC when the driver
     // has traps, else the switch.
     enum class SubscriberTraps { Auto, Pon, Switch } subscriber_traps = SubscriberTraps::Auto;
+    // Replicate multicast in the switch (SAI L2MC): a multicast flow's
+    // stream, entering on its NNI in the flow's VLAN to the flow's group
+    // address, goes out of the sai.pon ports of the PON ports its group
+    // has members on. Needs sai.nni and sai.pon.
+    bool switch_multicast = false;
 };
 
 class Agent final : public ::openolt::Openolt::Service {

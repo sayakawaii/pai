@@ -7,7 +7,8 @@
 # /tmp/uplink.json.
 # With N1 set as well: PON port i is the switch's port on lane 33 + 4i, wired
 # through a veth to vpai's port towards the switch, and subscriber frames
-# are lifted in the switch (--subscriber-traps switch).
+# are lifted in the switch (--subscriber-traps switch) and multicast is
+# replicated there (--switch-multicast).
 set -e
 n="$1"
 config="transport=kafka,brokers=redpanda:9092,olt_id=olt-$n,max_pon_ports=32,omci.format=g988"
@@ -37,7 +38,7 @@ if [ -n "${UPLINK:-}" ]; then
       set -- "$@" --sai-pon "$i=$lane"
       i=$((i + 1))
     done
-    set -- "$@" --subscriber-traps switch
+    set -- "$@" --subscriber-traps switch --switch-multicast
   fi
 fi
 exec "$@" --config "$config"
