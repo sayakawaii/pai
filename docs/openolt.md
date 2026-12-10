@@ -326,4 +326,56 @@ Notes on the stack:
   openonu adapter can fail on its shared MIB template ("Unlock of unlocked
   RWMutex") and exit; this happened in one of several 2 × 128 runs.
 
+## PAI driver over an OpenOLT agent
+
+The other direction: `drivers/openolt` (`libpai_drv_openolt.so`, driver name
+`openolt`) is a PAI driver whose chip is an OLT running any OpenOLT agent,
+BBSim or a hardware OLT's agent as well as `pai-openolt-agent`. A PAI
+application then manages an existing OpenOLT OLT the way VOLTHA's openolt
+adapter would, through the PAI object model.
+
+```sh
+PAI_CONFORMANCE_DRIVER=openolt PAI_CONFORMANCE_CONFIG=address=10.0.0.5:9191 \
+  PAI_CONFORMANCE_FIXTURE=none pai_conformance --gtest_filter='Core.*'
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `address` | `127.0.0.1:9191` | the agent's gRPC address |
+| `connect_timeout_ms` | 10000 | wait for the channel at initialization |
+| `rpc_timeout_ms` | 10000 | deadline of each RPC |
+
+At initialization the driver reads `GetDeviceInfo` (technology, ONU-ID,
+Alloc-ID and GEM port ranges, firmware version), opens `EnableIndication`
+and disables every PON interface; a PON port object enables its interface.
+
+| PAI | OpenOLT |
+| --- | --- |
+| PON port, admin state | `EnablePonIf`, `DisablePonIf`; `IntfOperIndication` |
+| ONU discovered | `OnuDiscIndication` for a serial number without an ONU object, on an enabled PON port |
+| ONU create, admin state, remove | `ActivateOnu`, `DeactivateOnu`, `DeleteOnu`; `OnuIndication` up is O5, down O1 (O7 when disabled) |
+| ONU disabled | `DisableOnuSerialNumber`, `EnableOnuSerialNumber` |
+| T-CONT with its DBA profile | `CreateTrafficSchedulers` (one upstream and one downstream scheduler, tech profile 64 and up per ONU; fixed, assured and maximum rates as GIR, CIR and PIR in kbit/s) |
+| GEM port | `CreateTrafficQueues` (all p-bits); encryption change re-creates the queues |
+| OMCI | `OmciMsg` (hex) and `OmciIndication` |
+| ONU alarms | LOS, dying gasp, startup failure, SD, SF, rogue (transmission interference warning), deactivation failure |
+| ONU statistics | `GetOnuStatistics` (BIP, FEC, PLOAM, OMCI counters); activations, LOS events and OMCI messages counted by the driver |
+| GEM port statistics | `GetGemPortStatistics` |
+
+OpenOLT provisions an ONU only by activating it, so an ONU created
+administratively down is activated and deactivated at once.
+
+Not supported, because OpenOLT cannot express it: registration ID
+(password) authentication, key rotation control, the PON port's serial
+number and PLOAM counters, the equalization delay, multicast GEM ports,
+TWDM channel terminations, protection and warm restart. Flows, traps and
+the host path are not implemented yet, so `paictl bringup` discovers and
+activates ONUs but stops at their flows.
+
+`tests/openolt/driver_conformance.sh` (ctest `openolt_driver_conformance`)
+runs the conformance core tier through the driver against
+`pai-openolt-agent` on vpai's loopback. Eight of its eleven tests pass;
+the other three need password authentication and the PON port's PLOAM
+counters.
+
 The protos are vendored unmodified under `third_party/voltha-protos`.

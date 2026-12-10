@@ -30,6 +30,10 @@ ABI ([ABI policy](docs/abi-policy.md)).
   OLT interfaces, ONUs, T-CONTs and GEM ports and their state objects, every
   other entry `SAI_STATUS_NOT_IMPLEMENTED`
   ([SAI mapping](docs/sai-mapping.md#a-prototype-on-pai)).
+- `openolt` driver: PAI on an OLT running an OpenOLT agent (gRPC client);
+  PON ports, ONUs, T-CONTs, GEM ports, OMCI, alarms and statistics. Core
+  conformance tier except password authentication and PLOAM counters
+  ([OpenOLT](docs/openolt.md#pai-driver-over-an-openolt-agent)).
 
 ## 0.5.0
 

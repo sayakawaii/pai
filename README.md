@@ -59,6 +59,7 @@ suite (the Kafka end-to-end test adds what the simulator models):
 | `modules/pai/` | the `pai` module interface |
 | `src/core/` | metadata, driver loading, validation, event dispatch |
 | `drivers/vpai/` | virtual chip driver (C++17) |
+| `drivers/openolt/` | driver for an OLT running an OpenOLT agent ([OpenOLT](docs/openolt.md#pai-driver-over-an-openolt-agent)) |
 | `tools/paictl/` | command line client |
 | `tools/onusim/` | `pai-onusim`: simulated ONUs on Kafka for vpai ([simulator](docs/simulator.md)) |
 | `adapters/openolt/` | OpenOLT gRPC agent on the C API |

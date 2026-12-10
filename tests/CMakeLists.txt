@@ -121,6 +121,13 @@ if(PAI_HAVE_OPENOLT AND PAI_BUILD_VPAI)
   add_dependencies(pai_openolt_tests pai_drv_vpai)
   gtest_discover_tests(pai_openolt_tests PROPERTIES LABELS openolt
     ENVIRONMENT "PAI_DRIVER_PATH=$<TARGET_FILE_DIR:pai_drv_vpai>")
+
+  if(TARGET pai_drv_openolt AND TARGET pai_conformance)
+    add_test(NAME openolt_driver_conformance
+      COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/openolt/driver_conformance.sh $<TARGET_FILE:pai-openolt-agent>
+              $<TARGET_FILE_DIR:pai_drv_vpai> $<TARGET_FILE:pai_drv_openolt> $<TARGET_FILE:pai_conformance>)
+    set_tests_properties(openolt_driver_conformance PROPERTIES LABELS openolt TIMEOUT 120)
+  endif()
 endif()
 
 if(PAI_BUILD_TOOLS AND PAI_BUILD_VPAI)
